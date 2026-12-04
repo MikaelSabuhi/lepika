@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import shlex
 import signal
@@ -922,22 +923,47 @@ def test_latest_release_never_asks_an_unknown_host() -> None:
 
 
 @pytest.mark.parametrize(
-    "answer",
+    ("answer", "reason"),
     [
-        urllib.error.URLError("offline"),
-        TimeoutError(),
-        None,
-        "http://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
-        "https://github.com/ollama/ollama/releases/download/latest/x",
-        "https://[bad",
+        (urllib.error.URLError("offline"), "URLError"),
+        (TimeoutError(), "TimeoutError"),
+        (http.client.RemoteDisconnected("x"), "RemoteDisconnected"),
+        (None, "no_redirect"),
+        (
+            "http://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
+            "unexpected_redirect",
+        ),
+        ("https://github.com/ollama/ollama/releases/download/latest/x", "unexpected_redirect"),
+        (_tagged("0.40.21-beta"), "unreadable_version"),
+        ("https://[bad", "unexpected_redirect"),
     ],
-    ids=["offline", "timeout", "no-location", "plain-http", "garbled", "malformed"],
+    ids=[
+        "offline",
+        "timeout",
+        "disconnected",
+        "no-location",
+        "plain-http",
+        "garbled",
+        "unreadable-tag",
+        "malformed",
+    ],
 )
-def test_latest_release_is_none_when_the_probe_fails(answer: str | BaseException | None) -> None:
+def test_latest_release_is_none_when_the_probe_fails(
+    answer: str | BaseException | None, reason: str
+) -> None:
     sys = FakeSystem(locations={_FIRST: answer})
     assert ollama.latest_linux_release("x86_64", sys=sys) is None
     entry = json.loads((logs_dir() / "lepika.log").read_text().splitlines()[-1])
     assert entry["event"] == "ollama.update.latest_unknown"
+    assert entry["reason"] == reason
+
+
+def test_latest_release_gives_up_after_two_hops_of_the_same_alias() -> None:
+    sys = FakeSystem(locations={_FIRST: _LATEST, _LATEST: _LATEST})
+    assert ollama.latest_linux_release("x86_64", sys=sys) is None
+    assert len(sys.head_requests) == 2
+    entry = json.loads((logs_dir() / "lepika.log").read_text().splitlines()[-1])
+    assert entry["reason"] == "too_many_redirects"
 
 
 @pytest.mark.parametrize(

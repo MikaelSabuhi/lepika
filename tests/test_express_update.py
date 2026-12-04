@@ -530,6 +530,12 @@ def test_update_on_linux_skips_the_installer_when_ollama_is_the_latest_release(
     # Nothing re-enabled the unit, so nothing is read or put back: no sudo prompt.
     assert not any("systemctl" in c for c in machine.called + machine.ran)
     assert steps[0] == UpdateStep("Ollama", "current", "0.40.21")
+    skipped = [
+        json.loads(line)
+        for line in (paths.logs_dir() / "lepika.log").read_text().splitlines()
+        if "ollama.update.skipped" in line
+    ]
+    assert [(e["installed"], e["target"]) for e in skipped] == [("0.40.21", "0.40.21")]
     assert "Ollama service" not in [s.component for s in steps]
     assert _UNCHECKED not in steps
 

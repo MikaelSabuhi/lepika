@@ -531,7 +531,7 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
         target, asked = _update_target(info, sys=sys)
         due = release_due(before, target)
         if not due:
-            log.get_logger().info("ollama.update.skipped", installed=before, latest=target)
+            log.get_logger().info("ollama.update.skipped", installed=before, target=target)
     # Read before the install script runs: it re-enables and starts the unit. A
     # script that will not run changes nothing, so there is nothing to put back.
     systemd = due and info.os == "linux" and sys.which("systemctl") is not None

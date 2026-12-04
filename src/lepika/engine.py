@@ -81,7 +81,8 @@ def _request(
         request.add_header("Content-Type", "application/octet-stream")
         request.add_header("Content-Length", str(upload.size))
     if key:
-        request.add_header("Authorization", f"Bearer {key}")
+        # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
+        request.add_unredirected_header("Authorization", f"Bearer {key}")
     return request
 
 

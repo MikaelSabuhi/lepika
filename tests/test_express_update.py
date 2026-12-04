@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -86,6 +88,19 @@ def _update(
 
 _UNIT_STATE = {0: "enabled\n", 1: "disabled\n", 4: "not-found\n"}
 
+# Newer than any binary the tests below start from, so the installer runs unless a
+# test says otherwise.
+_NEWEST = "0.35.0"
+_PROBE = "https://ollama.com/download/ollama-linux-amd64.tar.zst"
+
+
+def _released(version: str) -> dict[str, str | BaseException | None]:
+    """Ollama's download redirect, naming `version` as the latest release."""
+    tagged = (
+        f"https://github.com/ollama/ollama/releases/download/v{version}/ollama-linux-amd64.tar.zst"
+    )
+    return {_PROBE: tagged}
+
 
 def _linux_run(
     enabled: int,
@@ -94,16 +109,21 @@ def _linux_run(
     state: str | None = None,
     *,
     codes: dict[str, int] | None = None,
+    latest: str = _NEWEST,
+    locations: Mapping[str, str | BaseException | None] | None = None,
     **kwargs: Any,
 ) -> FakeSystem:
     """`state` is what `is-enabled` prints; by default the token its exit code means.
-    `codes` adds the exit codes of other commands (the install script's, say)."""
+    `codes` adds the exit codes of other commands (the install script's, say).
+    `latest` is the release Ollama's download redirect names; `locations` replaces
+    that redirect outright."""
     return _machine(
         {
             "systemctl is-enabled": _UNIT_STATE.get(enabled, "") if state is None else state,
             "ollama --version": [_version(v) for v in (versions or ["0.34.0"])],
         },
         codes={"systemctl is-enabled": enabled, "systemctl is-active": active, **(codes or {})},
+        locations=_released(latest) if locations is None else locations,
         **kwargs,
     )
 
@@ -115,7 +135,7 @@ def _ran_with(machine: FakeSystem) -> list[tuple[list[str], dict[str, Any]]]:
 def test_update_leaves_an_enabled_systemd_unit_enabled(restarts: list[str]) -> None:
     machine = _linux_run(0, 0)
     _update(_info("linux"), machine, engine=_serving("0.34.0"))
-    assert any("install.sh" in " ".join(c) for c in machine.called)
+    assert ollama.install_command(_NEWEST) in machine.called
     assert not any("disable" in c or "stop" in c for c in machine.called)
 
 
@@ -159,7 +179,7 @@ def test_update_without_sudo_still_upgrades_openwebui_and_reports_the_unit(
     machine = _linux_run(1, 3, missing={"sudo"})
     machine.stdout["uv tool list"] = ["open-webui v0.6.5\n", "open-webui v0.6.6\n"]
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
-    assert any("install.sh" in " ".join(c) for c in machine.called)
+    assert ollama.install_command(_NEWEST) in machine.called
     assert ["sudo", "systemctl", "disable", "--now", "ollama.service"] in machine.called
     assert _service_warning(steps) == _RESTORE_FAILED
     assert UpdateStep("OpenWebUI", "upgraded", "0.6.5 → 0.6.6") in steps
@@ -204,7 +224,7 @@ def test_update_accepts_a_failed_optional_step_once_the_binary_moved(
 def test_update_without_systemctl_touches_no_unit(restarts: list[str]) -> None:
     machine = _linux_run(1, 3, which=())
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
-    assert any("install.sh" in " ".join(c) for c in machine.called)
+    assert ollama.install_command(_NEWEST) in machine.called
     assert not any("systemctl" in " ".join(c) for c in machine.called + machine.ran)
     assert "Ollama service" not in [s.component for s in steps]
 
@@ -304,7 +324,7 @@ def test_update_restores_nothing_when_is_enabled_fails_without_a_state(
     """systemctl folds errors such as a refused bus into exit 1, with no state printed."""
     machine = _linux_run(1, 3, state="")
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
-    assert any("install.sh" in " ".join(c) for c in machine.called)
+    assert ollama.install_command(_NEWEST) in machine.called
     assert not any("systemctl" in c for c in machine.called)
     assert _service_warning(steps).outcome == "note"
 
@@ -329,7 +349,7 @@ def test_update_restores_nothing_when_systemd_does_not_answer(
     """`systemctl` on PATH with no running systemd answers outside its documented codes."""
     machine = _linux_run(1, 1)
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
-    assert any("install.sh" in " ".join(c) for c in machine.called)
+    assert ollama.install_command(_NEWEST) in machine.called
     assert not any("systemctl" in c for c in machine.called)
     warning = _service_warning(steps)
     assert warning == UpdateStep(
@@ -490,3 +510,102 @@ def test_update_reports_an_unread_unit_even_when_the_script_failed_after_install
     steps = _update(_info("linux"), machine, engine=_DOWN)
     assert steps[0] == UpdateStep("Ollama", "upgraded", "0.33.2 → 0.34.0")
     assert _service_warning(steps).outcome == "note"
+
+
+def _installer_ran(machine: FakeSystem) -> bool:
+    return any(c[:2] == ["sh", "-c"] for c in machine.called)
+
+
+_UNCHECKED = UpdateStep(
+    "Ollama", "note", "could not check for a newer Ollama, so the installer ran anyway"
+)
+
+
+def test_update_on_linux_skips_the_installer_when_ollama_is_the_latest_release(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(1, 3, ["0.40.21"], latest="0.40.21")
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert not _installer_ran(machine)
+    # Nothing re-enabled the unit, so nothing is read or put back: no sudo prompt.
+    assert not any("systemctl" in c for c in machine.called + machine.ran)
+    assert steps[0] == UpdateStep("Ollama", "current", "0.40.21")
+    assert "Ollama service" not in [s.component for s in steps]
+    assert _UNCHECKED not in steps
+
+
+def test_update_on_linux_runs_the_pinned_installer_when_a_newer_release_exists(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(1, 3, ["0.40.20", "0.40.21"], latest="0.40.21")
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert ollama.install_command("0.40.21") in machine.called
+    assert ["sudo", "systemctl", "disable", "--now", "ollama.service"] in machine.called
+    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.40.20 → 0.40.21")
+    assert _UNCHECKED not in steps
+
+
+def test_update_on_linux_runs_the_installer_when_the_latest_release_is_unknown(
+    restarts: list[str],
+) -> None:
+    offline = urllib.error.URLError("offline")
+    machine = _linux_run(0, 0, ["0.40.20", "0.40.21"], locations={_PROBE: offline})
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert ollama.install_command() in machine.called
+    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.40.20 → 0.40.21")
+    assert _UNCHECKED in steps
+
+
+def test_update_on_linux_never_downgrades_a_newer_preview(restarts: list[str]) -> None:
+    machine = _linux_run(0, 0, ["0.40.22-rc1"], latest="0.40.21")
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.22-rc1"))
+    assert not _installer_ran(machine)
+    assert steps[0] == UpdateStep("Ollama", "current", "0.40.22-rc1")
+
+
+def test_update_on_linux_runs_the_installer_when_ollama_is_missing_or_unreadable(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(0, 0, latest="0.40.21")
+    machine.stdout["ollama --version"] = ["", _version("0.40.21")]
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert ollama.install_command("0.40.21") in machine.called
+    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.40.21")
+
+
+def test_update_restarts_a_stale_engine_even_when_the_binary_is_current(
+    restarts: list[str], isolated_home: Path
+) -> None:
+    _pid_file()
+    machine = _linux_run(0, 0, ["0.40.21"], latest="0.40.21")
+    machine.stdout["ps -p 4242"] = "ollama\n"
+    # Our engine still serves the build it was started on, until it is restarted.
+    engine = [*[_serving("0.40.20")] * 4, _serving("0.40.21")]
+    steps = _update(_info("linux"), machine, engine=engine)
+    assert not _installer_ran(machine)
+    assert restarts[:2] == ["stop", "start"]
+    assert steps[0] == UpdateStep("Ollama", "current", "0.40.21")
+
+
+def test_update_uses_a_pinned_ollama_version_without_asking(restarts: list[str]) -> None:
+    machine = _linux_run(0, 0, ["0.40.21"], locations={}, environ={"OLLAMA_VERSION": "0.40.21"})
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert machine.head_requests == []
+    assert not _installer_ran(machine)
+    assert steps[0] == UpdateStep("Ollama", "current", "0.40.21")
+
+
+def test_update_on_a_preview_channel_runs_the_installer_without_asking(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(0, 0, ["0.40.21"], locations={}, environ={"OLLAMA_CHANNEL": "preview"})
+    _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert machine.head_requests == []
+    assert ollama.install_command() in machine.called
+
+
+def test_update_on_macos_and_windows_never_probes(restarts: list[str]) -> None:
+    for os_name in ("macos", "windows"):
+        machine = _machine({"ollama --version": _version("0.34.0")})
+        _update(_info(os_name), machine, engine=_serving("0.34.0"))
+        assert machine.head_requests == []

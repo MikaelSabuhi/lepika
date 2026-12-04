@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import http.client
 import re
+import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
@@ -63,6 +65,20 @@ _UNIT_FILE_STATES = frozenset(
 
 
 _OLLAMA_VERSION = re.compile(r"version is (\S+)")
+
+# A release as Ollama tags it and as `ollama --version` prints it. Anything else — a
+# dev build's `0.0.0-g1234abc` — is not comparable, and then the installer runs.
+_RELEASE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?")
+
+# The install script downloads `ollama.com/download/ollama-linux-<arch>.tar.zst`, which
+# redirects to GitHub's "latest" alias and from there to the tagged release. Only those
+# two shapes are read; a redirect anywhere else is never asked.
+_RELEASE_ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+_LATEST_ALIAS = re.compile(r"https://github\.com/ollama/ollama/releases/latest/download/[^/?#]+")
+_TAGGED_DOWNLOAD = re.compile(
+    r"https://github\.com/ollama/ollama/releases/download/v([^/?#]+)/[^/?#]+"
+)
+_PROBE_TIMEOUT = 5.0
 
 
 def _systemctl(*args: str, sys: System) -> list[str]:
@@ -372,11 +388,84 @@ def _restore_unit(state: tuple[bool, bool] | None, *, sys: System) -> bool:
         return False
 
 
-def upgrade_ollama(info: Machine, *, sys: System) -> None:
+def _release_key(version: str | None) -> tuple[int, int, int, int, int] | None:
+    found = _RELEASE.fullmatch(version) if version else None
+    if found is None:
+        return None
+    major, minor, patch, rc = found.groups()
+    # A stable release outranks every release candidate of the same number.
+    stage = (1, 0) if rc is None else (0, int(rc))
+    return int(major), int(minor), int(patch), *stage
+
+
+def release_due(installed: str | None, target: str | None) -> bool:
+    """Should the installer run? Only a readable `installed` at or past `target` says no:
+    an unknown version on either side runs it, and a newer preview is never downgraded."""
+    have, want = _release_key(installed), _release_key(target)
+    return have is None or want is None or have < want
+
+
+def latest_linux_release(arch: str, *, sys: System) -> str | None:
+    """The release Ollama's install script would download for `arch`, or None.
+
+    Read from the download's redirects, never followed (`System.head_location`): the
+    request carries only the arch, which the script itself sends. Never raises — an
+    unknown answer means the installer runs, as it always did.
+    """
+
+    def unknown(reason: str, host: str | None) -> None:
+        # The host only: a redirect elsewhere can carry a session in its query.
+        log.get_logger().info("ollama.update.latest_unknown", reason=reason, host=host)
+
+    archive = _RELEASE_ARCH.get(arch)
+    if archive is None:
+        unknown("arch", None)
+        return None
+    url = f"https://ollama.com/download/ollama-linux-{archive}.tar.zst"
+    for _hop in range(2):
+        host = urllib.parse.urlsplit(url).hostname
+        try:
+            location = sys.head_location(url, timeout=_PROBE_TIMEOUT)
+        except (OSError, http.client.HTTPException, ValueError) as exc:
+            unknown(type(exc).__name__, host)
+            return None
+        if location is None:
+            unknown("no_redirect", host)
+            return None
+        tagged = _TAGGED_DOWNLOAD.fullmatch(location)
+        if tagged is not None:
+            version = tagged.group(1)
+            if _RELEASE.fullmatch(version) is None:
+                unknown("unreadable_version", urllib.parse.urlsplit(location).hostname)
+                return None
+            return version
+        if _LATEST_ALIAS.fullmatch(location) is None:
+            unknown("unexpected_redirect", urllib.parse.urlsplit(location).hostname)
+            return None
+        url = location
+    unknown("too_many_redirects", urllib.parse.urlsplit(url).hostname)
+    return None
+
+
+def _update_target(info: Machine, *, sys: System) -> str | None:
+    """The release `lepika update` aims for on Linux, or None when it cannot say."""
+    # The install script reads both from the environment; a user who set them chose
+    # the release, so nothing is asked.
+    pinned = sys.environ.get("OLLAMA_VERSION")
+    if pinned:
+        return pinned if _RELEASE.fullmatch(pinned) else None
+    channel = sys.environ.get("OLLAMA_CHANNEL")
+    if channel and channel != "stable":
+        return None
+    return latest_linux_release(info.arch, sys=sys)
+
+
+def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
     """Upgrade the native Ollama in place, each OS through its own package manager.
 
     On Linux the install script re-enables and starts `ollama.service`; the caller
     puts the unit back (`_restore_unit`) whether or not the script succeeded.
+    `version` pins the release the script installs there; empty, it takes the latest.
     """
     if info.os == "macos":
         # No Homebrew means the Ollama.app installer, which updates itself.
@@ -391,8 +480,9 @@ def upgrade_ollama(info: Machine, *, sys: System) -> None:
         if "ollama" in str(outdated.stdout or "").split():
             sys.run(["brew", "upgrade", "ollama"], check=True)
     elif info.os == "linux":
-        # Streamed, not captured: the script may prompt for sudo.
-        if sys.call(install_command()) != 0:
+        # Streamed, not captured: the script may prompt for sudo. Pinned to the
+        # release just compared, so a release published in between is not taken.
+        if sys.call(install_command(version)) != 0:
             raise FriendlyError(
                 "Ollama upgrade failed.",
                 "See https://ollama.com/download/linux for manual install steps.",
@@ -422,11 +512,30 @@ def upgrade_ollama(info: Machine, *, sys: System) -> None:
 def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     """The Ollama steps of `lepika update` in Express mode, for an engine LePika manages."""
     steps: list[UpdateStep] = []
-    # Read before the install script runs: it re-enables and starts the unit.
-    systemd = info.os == "linux" and sys.which("systemctl") is not None
+    before = ollama_binary_version(sys=sys)
+    target: str | None = None
+    due = True
+    if info.os == "linux":
+        # The script downloads Ollama in full (1-2 GB) and asks for sudo every time
+        # it runs, so it runs only for a newer release, or when that is unknown.
+        target = _update_target(info, sys=sys)
+        due = release_due(before, target)
+        if not due:
+            log.get_logger().info("ollama.update.skipped", installed=before, latest=target)
+    # Read before the install script runs: it re-enables and starts the unit. A
+    # script that will not run changes nothing, so there is nothing to put back.
+    systemd = due and info.os == "linux" and sys.which("systemctl") is not None
     unit = _unit_state(sys=sys) if systemd else None
-    step, restored = _update_ollama(info, cfg, unit, sys=sys)
+    step, restored = _update_ollama(
+        info, cfg, unit, before, upgrade=due, version=target or "", sys=sys
+    )
     steps.append(step)
+    if due and info.os == "linux" and target is None:
+        steps.append(
+            UpdateStep(
+                "Ollama", "note", "could not check for a newer Ollama, so the installer ran anyway"
+            )
+        )
     if systemd and unit is None:
         # Left alone rather than restored from a guess: wrongly disabling a
         # user's own service is the worse mistake. But a unit the script just
@@ -453,13 +562,21 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
 
 
 def _update_ollama(
-    info: Machine, cfg: Config, unit: tuple[bool, bool] | None, *, sys: System
+    info: Machine,
+    cfg: Config,
+    unit: tuple[bool, bool] | None,
+    before: str | None,
+    *,
+    upgrade: bool,
+    version: str,
+    sys: System,
 ) -> tuple[UpdateStep, bool]:
     """The Ollama step, and whether `ollama.service` is back as `unit` recorded it.
 
     `unit` is the unit's (enabled, active) as read before the upgrade (`_unit_state`);
     None leaves it as the install script sets it — there is none, or its state could
-    not be read.
+    not be read. `before` is the binary's version as read then. Without `upgrade` the
+    binary is left alone, and only an engine of ours still on an older build moves.
     """
 
     def answering() -> bool:
@@ -479,17 +596,18 @@ def _update_ollama(
     # Decided before anything changes: the upgrade may stop the process, and then
     # the pid file can no longer be vouched for by a running Ollama.
     ours_and_up = answering() and _ours(info.os, sys=sys)
-    before = ollama_binary_version(sys=sys)
     failure: FriendlyError | None = None
-    try:
-        upgrade_ollama(info, sys=sys)
-    except FriendlyError as exc:
-        failure = exc
-    finally:
-        # Before anything below starts an engine: a unit the script started holds
-        # port 11434. `_restore_unit` never raises, so it cannot mask `failure`.
-        restored = _restore_unit(unit, sys=sys)
-    after = ollama_binary_version(sys=sys)
+    restored = True
+    if upgrade:
+        try:
+            upgrade_ollama(info, version=version, sys=sys)
+        except FriendlyError as exc:
+            failure = exc
+        finally:
+            # Before anything below starts an engine: a unit the script started holds
+            # port 11434. `_restore_unit` never raises, so it cannot mask `failure`.
+            restored = _restore_unit(unit, sys=sys)
+    after = ollama_binary_version(sys=sys) if upgrade else before
     if failure is not None:
         # On Linux the binary, not the script's exit code, says whether the upgrade
         # happened: the script aborts on its optional systemd steps with the new

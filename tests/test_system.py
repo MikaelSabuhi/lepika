@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.server
 import inspect
 import io
 import os
@@ -10,15 +11,19 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
-from conftest import RealNetworkCall
+from conftest import REAL_OPENER_OPEN, RealNetworkCall
 from fakes import FakeResponse, FakeSystem, UnansweredURL, routes
 
 from lepika import proc, system
@@ -44,6 +49,7 @@ _METHODS = (
     "host_addresses",
     "platform",
     "architecture",
+    "head_location",
 )
 
 
@@ -278,6 +284,83 @@ def test_open_url_cannot_reach_the_network_under_the_suite_guard() -> None:
     request = urllib.request.Request("http://example.invalid/api/version")
     with pytest.raises(RealNetworkCall, match=re.escape("example.invalid")):
         REAL.open_url(request, timeout=0.1)
+
+
+@contextmanager
+def _local_server(status: int, location: str = "") -> Iterator[tuple[str, list[tuple[str, str]]]]:
+    """An HTTP server on 127.0.0.1 answering every request with `status`; yields its
+    URL and the (method, User-Agent) of each request it saw."""
+    seen: list[tuple[str, str]] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def _answer(self) -> None:
+            seen.append((self.command, self.headers.get("User-Agent", "")))
+            self.send_response(status)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_HEAD = _answer
+        do_GET = _answer
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/download", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+def _allow_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hand this test alone the real opener back: it talks only to its own local server.
+    No proxy either, so a developer's proxy settings cannot carry the request off-box."""
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", REAL_OPENER_OPEN)
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("NO_PROXY", "*")
+
+
+def test_head_location_returns_the_redirect_without_following_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _allow_loopback(monkeypatch)
+    with _local_server(302, "http://127.0.0.1:9/elsewhere") as (url, seen):
+        assert RealSystem().head_location(url, timeout=5.0) == "http://127.0.0.1:9/elsewhere"
+    # One HEAD, never a GET: Python 3.11/3.12 turn a followed HEAD into a GET.
+    assert seen == [("HEAD", "lepika")]
+
+
+def test_head_location_is_none_for_a_plain_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    _allow_loopback(monkeypatch)
+    for status in (200, 429):
+        with _local_server(status) as (url, seen):
+            assert RealSystem().head_location(url, timeout=5.0) is None
+        assert seen == [("HEAD", "lepika")]
+
+
+def test_fake_head_location_answers_records_and_refuses_the_unknown() -> None:
+    offline = urllib.error.URLError("offline")
+    fake = FakeSystem(
+        locations={"https://a/x": "https://b/y", "https://a/z": None, "https://a/e": offline}
+    )
+    assert fake.head_location("https://a/x", timeout=5.0) == "https://b/y"
+    assert fake.head_location("https://a/z", timeout=2.0) is None
+    with pytest.raises(urllib.error.URLError):
+        fake.head_location("https://a/e", timeout=5.0)
+    with pytest.raises(AssertionError, match="unexpected HEAD"):
+        fake.head_location("https://a/unknown", timeout=5.0)
+    assert fake.head_requests == [
+        ("https://a/x", 5.0),
+        ("https://a/z", 2.0),
+        ("https://a/e", 5.0),
+        ("https://a/unknown", 5.0),
+    ]
 
 
 def test_which_sleep_signal_browser_and_disk_free_delegate(

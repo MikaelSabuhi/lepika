@@ -20,6 +20,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - On Linux, a setup or `lepika update` whose download of Ollama's install script fails
   now says so, instead of reporting success.
+- `lepika update` on Linux no longer re-downloads Ollama (1–2 GB) or asks for sudo when
+  Ollama is already current.
 - A mistyped `~/.lepika/config.toml` setting now stops LePika with the setting's
   name and what it accepts, instead of silently changing behaviour (`mode = "sever"`
   ran Express; `exposed = "no"` counted as yes). A file written by a newer LePika is

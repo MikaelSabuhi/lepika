@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import shlex
 import signal
+import urllib.error
 import urllib.request
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -871,3 +872,87 @@ def test_install_command_is_one_fixed_program_with_the_version_as_an_argument() 
     # Passed as $1, never spliced into the program, so it cannot inject shell.
     assert "0.40.21" not in script
     assert ollama.install_command() == ["sh", "-c", script, "sh", ""]
+
+
+_FIRST = "https://ollama.com/download/ollama-linux-amd64.tar.zst"
+_LATEST = "https://github.com/ollama/ollama/releases/latest/download/ollama-linux-amd64.tar.zst"
+
+
+def _tagged(version: str, arch: str = "amd64") -> str:
+    return (
+        f"https://github.com/ollama/ollama/releases/download/v{version}/ollama-linux-{arch}.tar.zst"
+    )
+
+
+def test_latest_release_follows_the_scripts_download_redirect() -> None:
+    sys = FakeSystem(locations={_FIRST: _LATEST, _LATEST: _tagged("0.40.21")})
+    assert ollama.latest_linux_release("x86_64", sys=sys) == "0.40.21"
+    assert sys.head_requests == [(_FIRST, 5.0), (_LATEST, 5.0)]
+
+
+def test_latest_release_reads_a_direct_tag_redirect() -> None:
+    sys = FakeSystem(locations={_FIRST: _tagged("0.41.0")})
+    assert ollama.latest_linux_release("x86_64", sys=sys) == "0.41.0"
+    assert sys.head_requests == [(_FIRST, 5.0)]
+
+
+@pytest.mark.parametrize("arch", ["aarch64", "arm64"])
+def test_latest_release_asks_for_the_machines_archive(arch: str) -> None:
+    first = "https://ollama.com/download/ollama-linux-arm64.tar.zst"
+    sys = FakeSystem(locations={first: _tagged("0.40.21", "arm64")})
+    assert ollama.latest_linux_release(arch, sys=sys) == "0.40.21"
+    assert [url for url, _ in sys.head_requests] == [first]
+
+
+def test_latest_release_is_none_without_a_request_for_an_unknown_arch() -> None:
+    sys = FakeSystem()
+    assert ollama.latest_linux_release("riscv64", sys=sys) is None
+    assert sys.head_requests == []
+
+
+def test_latest_release_never_asks_an_unknown_host() -> None:
+    sys = FakeSystem(locations={_FIRST: "https://portal.example/login?session=abc"})
+    assert ollama.latest_linux_release("x86_64", sys=sys) is None
+    assert len(sys.head_requests) == 1
+    text = (logs_dir() / "lepika.log").read_text()
+    entry = json.loads(text.splitlines()[-1])
+    assert entry["event"] == "ollama.update.latest_unknown"
+    assert entry["host"] == "portal.example"
+    assert "session=abc" not in text
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        urllib.error.URLError("offline"),
+        TimeoutError(),
+        None,
+        "http://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
+        "https://github.com/ollama/ollama/releases/download/latest/x",
+        "https://[bad",
+    ],
+    ids=["offline", "timeout", "no-location", "plain-http", "garbled", "malformed"],
+)
+def test_latest_release_is_none_when_the_probe_fails(answer: str | BaseException | None) -> None:
+    sys = FakeSystem(locations={_FIRST: answer})
+    assert ollama.latest_linux_release("x86_64", sys=sys) is None
+    entry = json.loads((logs_dir() / "lepika.log").read_text().splitlines()[-1])
+    assert entry["event"] == "ollama.update.latest_unknown"
+
+
+@pytest.mark.parametrize(
+    ("installed", "target", "due"),
+    [
+        ("0.40.21", "0.40.21", False),
+        ("0.40.20", "0.40.21", True),
+        ("0.40.22-rc1", "0.40.21", False),
+        ("0.40.21-rc1", "0.40.21", True),
+        ("0.40.21", "0.40.21-rc2", False),
+        ("v0.40.21", "0.40.21", False),
+        (None, "0.40.21", True),
+        ("0.40.21", None, True),
+        ("0.0.0-g1234abc", "0.40.21", True),
+    ],
+)
+def test_release_due(installed: str | None, target: str | None, due: bool) -> None:
+    assert ollama.release_due(installed, target) is due

@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
@@ -194,6 +195,19 @@ class System(Protocol):
         read without starting a process."""
         ...
 
+    def head_location(self, url: str, *, timeout: float) -> str | None:
+        """One HEAD to `url`, never redirected: the `Location` of a 3xx answer, None for
+        any other. A failed connection raises (`OSError`, `http.client.HTTPException`)."""
+        ...
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Never follow: Python 3.11/3.12 turn a redirected HEAD into a GET, and the
+    redirect's target is what the caller wants to read, not fetch."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
 
 class RealSystem:
     """The machine itself. Each method delegates to the module that owns the effect,
@@ -308,6 +322,20 @@ class RealSystem:
         return os.environ.get("PROCESSOR_ARCHITEW6432") or os.environ.get(
             "PROCESSOR_ARCHITECTURE", ""
         )
+
+    def head_location(self, url: str, *, timeout: float) -> str | None:
+        # A generic User-Agent replaces urllib's, which names the Python version.
+        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "lepika"})
+        opener = urllib.request.build_opener(_NoRedirect())
+        try:
+            # B310 suppressed: every caller passes a fixed https URL.
+            with opener.open(request, timeout=timeout):  # nosec B310
+                return None
+        except urllib.error.HTTPError as exc:
+            # An unfollowed redirect surfaces as an HTTPError carrying its headers.
+            with exc:
+                location = exc.headers.get("Location") if 300 <= exc.code < 400 else None
+            return str(location) if location else None
 
 
 REAL: System = RealSystem()

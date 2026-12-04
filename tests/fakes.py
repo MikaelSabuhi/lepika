@@ -125,6 +125,9 @@ class FakeSystem:
     as the real ones: by default it has no route and its hostname resolves to nothing.
     Every `which` is recorded in `looked_up`, found or not.
     `platform` and `architecture` describe the machine: Linux on x86_64 by default.
+    `locations` answers `head_location` by URL: a Location, None, or an exception to
+    raise. A URL it does not list fails the test; every HEAD is recorded in
+    `head_requests` with its timeout.
     """
 
     def __init__(
@@ -151,7 +154,10 @@ class FakeSystem:
         host_addresses: Sequence[str] = (),
         platform: str = "linux",
         architecture: str = "x86_64",
+        locations: Mapping[str, str | BaseException | None] | None = None,
     ) -> None:
+        self.locations = dict(locations or {})
+        self.head_requests: list[tuple[str, float]] = []
         self.platform_tag = platform
         self.machine = architecture
         self.route = route_address
@@ -322,6 +328,15 @@ class FakeSystem:
 
     def architecture(self) -> str:
         return self.machine
+
+    def head_location(self, url: str, *, timeout: float) -> str | None:
+        self.head_requests.append((url, timeout))
+        if url not in self.locations:
+            raise AssertionError(f"unexpected HEAD {url}")
+        found = self.locations[url]
+        if isinstance(found, BaseException):
+            raise found
+        return found
 
 
 class UnansweredQuestion(BaseException):

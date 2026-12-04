@@ -29,6 +29,8 @@ def test_update_upgrades_engine_and_webui(monkeypatch: pytest.MonkeyPatch) -> No
         gpu="nvidia",
         ram_gb=32.0,
     )
+    # Unknown, so the installer runs: which release is latest is not this test's question.
+    monkeypatch.setattr(ollama, "latest_linux_release", lambda arch, **k: None)
     monkeypatch.setattr(ollama, "upgrade_ollama", lambda i, **k: installed.append(i))
     monkeypatch.setattr(health, "api_up", lambda url, **k: False)
     monkeypatch.setattr(health, "webui_up", lambda port, **k: False)
@@ -60,6 +62,7 @@ def test_update_restarts_openwebui_rather_than_probing_the_dying_one(
         ram_gb=32.0,
     )
     restarts: list[tuple[int, str]] = []
+    monkeypatch.setattr(ollama, "latest_linux_release", lambda arch, **k: None)
     monkeypatch.setattr(ollama, "upgrade_ollama", lambda i, **k: None)
     monkeypatch.setattr(health, "api_up", lambda url, **k: False)
     monkeypatch.setattr(

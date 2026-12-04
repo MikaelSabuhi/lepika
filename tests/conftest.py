@@ -14,6 +14,9 @@ from lepika.system import System
 
 # Saved before any fixture patches it, so the guard's own test can tell the two apart.
 REAL_URLOPEN = urllib.request.urlopen
+# Saved the same way, for the tests that talk to their own server on 127.0.0.1 and
+# hand it back to themselves alone.
+REAL_OPENER_OPEN = urllib.request.OpenerDirector.open
 
 
 class RealNetworkCall(BaseException):
@@ -58,8 +61,11 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def guard_network(node: pytest.Item, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Replace the real `urlopen` for every test except a `canary` one.
+    """Replace the real `urlopen`, and every opener's `open`, for every test except a
+    `canary` one.
 
+    A private opener (`urllib.request.build_opener`) never goes through `urlopen`, so
+    `OpenerDirector.open` is refused on the class as well.
     The canary exists to talk to the real upstreams; it is opted out by marker only,
     and the default run deselects it (`addopts` in pyproject.toml).
     """
@@ -70,7 +76,11 @@ def guard_network(node: pytest.Item, monkeypatch: pytest.MonkeyPatch) -> None:
         target = args[0] if args else kwargs.get("url", "<unknown>")
         raise RealNetworkCall(f"test reached the network: {getattr(target, 'full_url', target)}")
 
+    def refuse_open(opener: Any, *args: Any, **kwargs: Any) -> Any:
+        return refuse(*args, url=kwargs.get("fullurl", "<unknown>"))
+
     monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", refuse_open)
 
 
 @pytest.fixture(autouse=True)

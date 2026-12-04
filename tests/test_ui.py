@@ -231,6 +231,8 @@ def _warning_getpass(state: dict[str, bool]) -> Any:
 def test_read_secret_refuses_before_the_fallback_reads(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    # POSIX: getpass is asked whatever stdin is (pytest's captured stdin is no tty).
+    monkeypatch.setattr(ui._sys, "platform", "linux")
     state = {"read_called": False}
     monkeypatch.setattr(ui.getpass, "getpass", _warning_getpass(state))
     assert ui.read_secret("Token") is None
@@ -243,6 +245,7 @@ def test_read_secret_refuses_before_the_fallback_reads(
 def test_read_secret_refuses_even_when_warnings_are_ignored(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(ui._sys, "platform", "linux")
     state = {"read_called": False}
     monkeypatch.setattr(ui.getpass, "getpass", _warning_getpass(state))
     with warnings.catch_warnings():
@@ -255,6 +258,7 @@ def test_read_secret_treats_eof_as_empty(monkeypatch: pytest.MonkeyPatch) -> Non
     def eof(prompt: str = "Password: ", stream: Any = None) -> str:
         raise EOFError
 
+    monkeypatch.setattr(ui._sys, "platform", "linux")
     monkeypatch.setattr(ui.getpass, "getpass", eof)
     assert ui.read_secret("Token") == ""
 
@@ -266,6 +270,30 @@ def test_read_secret_asks_getpass_with_the_prompt(monkeypatch: pytest.MonkeyPatc
         prompts.append(prompt)
         return " hf_x "
 
+    monkeypatch.setattr(ui._sys, "platform", "linux")
+    monkeypatch.setattr(ui.getpass, "getpass", fake)
+    assert ui.read_secret("Token") == " hf_x "
+    assert prompts == ["Token: "]
+
+
+class _Console(io.StringIO):
+    """A stdin that says it is a console, as a real Windows terminal's does."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def test_read_secret_on_windows_asks_getpass_at_a_console(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prompts: list[str] = []
+
+    def fake(prompt: str = "Password: ", stream: Any = None) -> str:
+        prompts.append(prompt)
+        return " hf_x "
+
+    monkeypatch.setattr(ui._sys, "platform", "win32")
+    monkeypatch.setattr(ui._sys, "stdin", _Console())
     monkeypatch.setattr(ui.getpass, "getpass", fake)
     assert ui.read_secret("Token") == " hf_x "
     assert prompts == ["Token: "]

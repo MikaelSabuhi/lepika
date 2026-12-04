@@ -65,9 +65,9 @@ def read_secret(prompt: str) -> str | None:
     fallback raises its `GetPassWarning` before it prints or reads, so turning the
     warning into an error stops it there, whatever `-W`/`PYTHONWARNINGS` say: the
     filter set here goes first. `catch_warnings` swaps process-global state, which is
-    safe only because LePika runs no threads. On Windows getpass reads the console
-    with `msvcrt` whether or not one is attached, so a stdin that is not a console is
-    refused before getpass is asked at all.
+    safe only because no other thread runs while the prompt is open. On Windows
+    getpass reads the console with `msvcrt` whether or not one is attached, so a stdin
+    that is not a console is refused before getpass is asked at all.
     """
     if _sys.platform == "win32" and (_sys.stdin is None or not _sys.stdin.isatty()):
         return None

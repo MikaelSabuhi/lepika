@@ -465,15 +465,21 @@ def download(
     # arrives from the caller and travels only in the child's environment.
     token: str = "",  # nosec B107
     *,
+    files: Sequence[str] = (),
     sys: System,
 ) -> None:
-    """Fetch the weights, resumably: `hf` skips every file that is already complete."""
+    """Fetch the weights, resumably: `hf` skips every file that is already complete.
+
+    `files` names exactly what to fetch (one GGUF build); without it, the whole repo
+    minus `EXCLUDES`.
+    """
     dest.mkdir(parents=True, exist_ok=True)
-    excludes = [arg for pattern in EXCLUDES for arg in ("--exclude", pattern)]
-    code, _tail = sys.stream(
-        [*HF_CMD, "download", repo, "--local-dir", str(dest), *excludes],
-        env=_env(token, sys.environ),
-    )
+    if files:
+        cmd = [*HF_CMD, "download", repo, *files, "--local-dir", str(dest)]
+    else:
+        excludes = [arg for pattern in EXCLUDES for arg in ("--exclude", pattern)]
+        cmd = [*HF_CMD, "download", repo, "--local-dir", str(dest), *excludes]
+    code, _tail = sys.stream(cmd, env=_env(token, sys.environ))
     logger = log.get_logger()
     if code != 0:
         logger.warning("hf.download", repo=repo, dest=str(dest), result="failed")

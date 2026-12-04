@@ -3,27 +3,30 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.resources
 import json
 import re
 import tempfile
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from lepika import log
 from lepika.errors import FriendlyError
 from lepika.models import ModelRef
-from lepika.system import System
-from lepika.ui import UI
+from lepika.system import Response, System
+from lepika.ui import UI, ProgressFn
 
 _TAGS_TIMEOUT = 5.0
 _DELETE_TIMEOUT = 30.0
 # A pull streams for as long as the download takes; only silence is a failure.
 _PULL_IDLE_TIMEOUT = 300.0
 _LOAD_TIMEOUT = 600  # a 27B read from disk into memory
+_PROBE_TIMEOUT = 30.0  # a blob HEAD: a lookup, never a transfer
+_REPORT_EVERY = 1 << 20
 
 IMPORT_QUANT = "nvfp4"  # what Ollama's own MLX library builds use
 IMPORT_QUANTS: tuple[str, ...] = ("nvfp4", "int4")  # what its MLX runner accepts for `-q`
@@ -36,17 +39,47 @@ MLX_HINT = (
 )
 
 
+class _Upload:
+    """A file read for urllib in chunks: never held whole in memory.
+
+    Progress is reported once per MiB sent, and at the end: http.client reads 8 KiB
+    at a time, so reporting every read would redraw the bar millions of times.
+    """
+
+    def __init__(self, file: BinaryIO, size: int, report: ProgressFn) -> None:
+        self.file = file
+        self.size = size
+        self.report = report
+        self.sent = 0
+        self.reported = 0
+
+    def read(self, n: int = -1) -> bytes:
+        chunk = self.file.read(n)
+        self.sent += len(chunk)
+        if self.sent - self.reported >= _REPORT_EVERY or (not chunk and self.sent > self.reported):
+            self.reported = self.sent
+            self.report(self.sent, self.size)
+        return chunk
+
+
 def _request(
     url: str,
     path: str,
     key: str,
     method: str = "GET",
     body: dict[str, Any] | None = None,
+    *,
+    upload: _Upload | None = None,
 ) -> urllib.request.Request:
-    data = json.dumps(body).encode() if body is not None else None
+    """One engine request: a JSON `body`, or a file `upload` streamed with its length."""
+    data: bytes | _Upload | None = json.dumps(body).encode() if body is not None else upload
     request = urllib.request.Request(f"{url}{path}", data=data, method=method)
-    if data is not None:
+    if body is not None:
         request.add_header("Content-Type", "application/json")
+    if upload is not None:
+        # Without a length urllib falls back to a chunked body.
+        request.add_header("Content-Type", "application/octet-stream")
+        request.add_header("Content-Length", str(upload.size))
     if key:
         request.add_header("Authorization", f"Bearer {key}")
     return request
@@ -224,6 +257,158 @@ def pull_model(
         logger.warning("engine.pull", model=ref.raw, result="stream ended early")
         raise _pull_failed(ref, "the download ended before it completed")
     logger.info("engine.pull", model=ref.raw, result="success")
+
+
+_CHUNK = 1 << 20
+
+
+def _create_failed(name: str, detail: str) -> FriendlyError:
+    return FriendlyError(
+        f"Ollama could not build '{name}': {detail}",
+        "Check `lepika doctor`, then run the same command again.",
+    )
+
+
+def _open(
+    request: urllib.request.Request,
+    url: str,
+    lost: FriendlyError,
+    *,
+    sys: System,
+    timeout: float = _PULL_IDLE_TIMEOUT,
+) -> Response:
+    """Open an engine request: a refused key is `_rejected`; no answer raises `lost`.
+
+    An `HTTPError` other than 401/403 passes through for the caller to read.
+    """
+    try:
+        return sys.open_url(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            exc.close()
+            raise _rejected(url) from exc
+        raise
+    except Exception as exc:
+        raise lost from exc
+
+
+def _http_detail(exc: urllib.error.HTTPError) -> str:
+    """Ollama's own `{"error": ...}` from an error answer, else its status."""
+    with exc:
+        try:
+            error = json.loads(exc.read().decode("utf-8", "replace")).get("error")
+        except Exception:
+            error = None
+    return str(error) if error else f"HTTP {exc.code}"
+
+
+def _sha256(file: Path, *, ui: UI) -> str:
+    digest = hashlib.sha256()
+    size = file.stat().st_size
+    done = 0
+    with ui.progress(f"Checking {file.name}") as report, file.open("rb") as f:
+        while chunk := f.read(_CHUNK):
+            digest.update(chunk)
+            done += len(chunk)
+            report(done, size)
+    return digest.hexdigest()
+
+
+def _ensure_blob(
+    url: str, name: str, file: Path, key: str, lost: FriendlyError, *, sys: System, ui: UI
+) -> str:
+    """Hash `file`, then upload it as blob `sha256:<hex>` unless the engine holds it.
+
+    Returns the hex digest. A HEAD 404 is urllib's exception for "absent"; a HEAD
+    that gets no answer raises `lost`.
+    """
+    digest = _sha256(file, ui=ui)
+    path = f"/api/blobs/sha256:{digest}"
+    try:
+        head = _request(url, path, key, "HEAD")
+        with _open(head, url, lost, sys=sys, timeout=_PROBE_TIMEOUT):
+            return digest  # already there: a rerun never sends gigabytes twice
+    except urllib.error.HTTPError as exc:
+        with exc:
+            if exc.code != 404:
+                detail = f"the engine answered HTTP {exc.code} for {file.name}"
+                raise _create_failed(name, detail) from exc
+    size = file.stat().st_size
+    cut = _create_failed(name, f"the upload of {file.name} was interrupted")
+    with ui.progress(f"Uploading {file.name}") as report, file.open("rb") as f:
+        request = _request(url, path, key, "POST", upload=_Upload(f, size, report))
+        try:
+            with _open(request, url, cut, sys=sys) as response:
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            with exc:
+                status = exc.code
+    if status not in (200, 201):
+        raise _create_failed(name, f"the engine refused {file.name} (HTTP {status})")
+    return digest
+
+
+def create_from_gguf(
+    url: str,
+    name: str,
+    files: Sequence[Path],
+    key: str = "",
+    managed: bool = True,
+    *,
+    sys: System,
+    ui: UI,
+) -> None:
+    """Build model `name` from local GGUF files: upload each blob, then `POST /api/create`."""
+    logger = log.get_logger()
+    logger.info("engine.create", model=name, url=url)
+    try:
+        blobs: dict[str, str] = {}
+        # Only the first request can honestly say the engine is unreachable: once it
+        # has answered, a lost connection is an interrupted build.
+        for i, file in enumerate(files):
+            lost = (
+                _unreachable(url, managed)
+                if i == 0
+                else _create_failed(name, f"the check of {file.name} was interrupted")
+            )
+            digest = _ensure_blob(url, name, file, key, lost, sys=sys, ui=ui)
+            blobs[file.name] = f"sha256:{digest}"
+        body = {"model": name, "files": blobs, "stream": True}
+        cut = _create_failed(name, "the build was interrupted")
+        try:
+            response = _open(_request(url, "/api/create", key, "POST", body), url, cut, sys=sys)
+        except urllib.error.HTTPError as exc:
+            # Ollama refuses a bad name or files map with a 400 and a JSON reason.
+            raise _create_failed(name, _http_detail(exc)) from exc
+        _read_create(name, response)
+    except FriendlyError as exc:
+        logger.warning("engine.create", model=name, result=exc.problem)
+        raise
+    logger.info("engine.create", model=name, result="success")
+
+
+def _read_create(name: str, response: Response) -> None:
+    """Consume `/api/create`'s JSON lines, as `pull_model` does `/api/pull`'s."""
+    finished = False
+    # The whole stream is guarded: the timeout governs every read, so a stall or a
+    # truncated line surfaces here, long after the request succeeded.
+    try:
+        with response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", "replace").strip()
+                if not line:
+                    continue
+                event = json.loads(line)
+                if "error" in event:
+                    raise _create_failed(name, str(event["error"]))
+                if event.get("status") == "success":
+                    finished = True
+    except FriendlyError:
+        raise
+    except Exception as exc:
+        raise _create_failed(name, "the connection dropped mid-build") from exc
+    if not finished:
+        raise _create_failed(name, "the build ended before it completed")
 
 
 def version(url: str, key: str = "", *, sys: System) -> str:

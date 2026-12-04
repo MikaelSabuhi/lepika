@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.resources
 import io
 import json
 import urllib.error
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -534,3 +536,250 @@ def test_import_model_only_promises_a_kept_download_for_its_own_staging(
         engine.import_model("http://x", "o/r", tmp_path, owned=owned, sys=failing)
     assert ("the download is kept" in exc.value.fix) is kept
     assert "Run the same command again" in exc.value.fix
+
+
+BLOB_BYTES = b"GGUF\x03\x00\x00\x00 a few bytes of weights"
+BLOB_HEX = hashlib.sha256(BLOB_BYTES).hexdigest()
+BLOB_URL = f"http://x/api/blobs/sha256:{BLOB_HEX}"
+
+
+def _http_error(url: str, code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, code, "status", {}, None)  # type: ignore[arg-type]
+
+
+class GgufEngine:
+    """An engine at http://x for `create_from_gguf`: HEAD and POST share the blob URL.
+
+    The upload body is read while the request is "sent", as urllib would, and its
+    digest kept: the reader is closed once the call returns.
+    """
+
+    def __init__(
+        self,
+        head: Response | BaseException,
+        create: Response | BaseException | None = None,
+        *,
+        upload: Response | BaseException | None = None,
+        known: Collection[str] = (),
+    ) -> None:
+        self.head = head  # every blob's HEAD answer, except the `known` digests' 200
+        self.known = known
+        self.create = create or FakeResponse(b'{"status":"success"}\n')
+        self.upload = upload or FakeResponse(status=201)
+        self.uploaded: list[str] = []
+        self.sys = FakeSystem(urls=self.answer)
+
+    def answer(self, request: Any) -> Response:
+        found: Response | BaseException
+        blob = request.full_url.startswith("http://x/api/blobs/sha256:")
+        if blob and request.get_method() == "HEAD":
+            known = request.full_url.rsplit(":", 1)[1] in self.known
+            found = FakeResponse() if known else self.head
+        elif blob and request.get_method() == "POST":
+            # Read as http.client sends it: in blocks, until an empty read.
+            sent = b"".join(iter(lambda: request.data.read(8192), b""))
+            digest = hashlib.sha256(sent).hexdigest()
+            assert request.full_url.endswith(digest)
+            self.uploaded.append(digest)
+            found = self.upload
+        elif request.full_url == "http://x/api/create":
+            found = self.create
+        else:
+            raise AssertionError(f"unexpected {request.get_method()} {request.full_url}")
+        if isinstance(found, BaseException):
+            raise found
+        return found
+
+
+def _gguf(tmp_path: Path, name: str = "m.gguf", data: bytes = BLOB_BYTES) -> Path:
+    path = tmp_path / name
+    path.write_bytes(data)
+    return path
+
+
+def _build(fake: GgufEngine, tmp_path: Path, *, managed: bool = True) -> FriendlyError:
+    """The FriendlyError `create_from_gguf` raises for one file against `fake`."""
+    with pytest.raises(FriendlyError) as exc:
+        engine.create_from_gguf(
+            "http://x",
+            "hf.co/a/b:q4",
+            [_gguf(tmp_path)],
+            managed=managed,
+            sys=fake.sys,
+            ui=FakeUI(),
+        )
+    return exc.value
+
+
+def _http_error_with(code: int, body: bytes) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://x", code, "status", {}, io.BytesIO(body))  # type: ignore[arg-type]
+
+
+def test_two_files_are_each_uploaded_unless_known_and_both_named(tmp_path: Path) -> None:
+    other = b"GGUF second shard"
+    other_hex = hashlib.sha256(other).hexdigest()
+    fake = GgufEngine(head=_http_error(BLOB_URL, 404), known={BLOB_HEX})
+    files = [_gguf(tmp_path), _gguf(tmp_path, "m-2.gguf", other)]
+    engine.create_from_gguf("http://x", "hf.co/a/b:q4", files, sys=fake.sys, ui=FakeUI())
+    assert fake.uploaded == [other_hex]
+    assert json.loads(fake.sys.requested[-1].data)["files"] == {  # type: ignore[arg-type]
+        "m.gguf": f"sha256:{BLOB_HEX}",
+        "m-2.gguf": f"sha256:{other_hex}",
+    }
+
+
+def test_the_blob_probe_has_a_short_timeout(tmp_path: Path) -> None:
+    fake = GgufEngine(head=_http_error(BLOB_URL, 404))
+    engine.create_from_gguf(
+        "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], sys=fake.sys, ui=FakeUI()
+    )
+    assert fake.sys.request_timeouts == [30.0, engine._PULL_IDLE_TIMEOUT, engine._PULL_IDLE_TIMEOUT]
+
+
+def test_a_blob_probe_the_engine_errors_on_names_the_status(tmp_path: Path) -> None:
+    problem = _build(GgufEngine(head=_http_error(BLOB_URL, 500)), tmp_path).problem
+    assert (
+        problem == "Ollama could not build 'hf.co/a/b:q4': the engine answered HTTP 500 for m.gguf"
+    )
+
+
+@pytest.mark.parametrize("closed_by", ["status", "error"])
+def test_an_upload_the_engine_refuses_is_friendly(tmp_path: Path, closed_by: str) -> None:
+    refusal: Response | BaseException
+    if closed_by == "status":
+        refusal = FakeResponse(status=204)
+        detail, code = "HTTP 204", None
+    else:
+        refusal = _http_error_with(400, b'{"error": "digest mismatch"}')
+        detail, code = "HTTP 400", refusal
+    fake = GgufEngine(head=_http_error(BLOB_URL, 404), upload=refusal)
+    problem = _build(fake, tmp_path).problem
+    assert problem == f"Ollama could not build 'hf.co/a/b:q4': the engine refused m.gguf ({detail})"
+    if code is not None:
+        assert code.fp.closed  # type: ignore[union-attr]
+
+
+def test_an_upload_cut_off_midway_says_so_not_unreachable(tmp_path: Path) -> None:
+    fake = GgufEngine(head=_http_error(BLOB_URL, 404), upload=ConnectionResetError("reset"))
+    error = _build(fake, tmp_path)
+    assert (
+        error.problem
+        == "Ollama could not build 'hf.co/a/b:q4': the upload of m.gguf was interrupted"
+    )
+    assert error.fix == "Check `lepika doctor`, then run the same command again."
+
+
+def test_a_create_cut_off_says_so_not_unreachable(tmp_path: Path) -> None:
+    fake = GgufEngine(head=FakeResponse(), create=urllib.error.URLError("reset"))
+    error = _build(fake, tmp_path)
+    assert error.problem == "Ollama could not build 'hf.co/a/b:q4': the build was interrupted"
+
+
+@pytest.mark.parametrize(
+    ("body", "detail"),
+    [(b'{"error": "invalid model name"}', "invalid model name"), (b"", "HTTP 400")],
+)
+def test_a_create_the_engine_refuses_keeps_its_reason(
+    tmp_path: Path, body: bytes, detail: str
+) -> None:
+    fake = GgufEngine(head=FakeResponse(), create=_http_error_with(400, body))
+    error = _build(fake, tmp_path)
+    assert error.problem == f"Ollama could not build 'hf.co/a/b:q4': {detail}"
+    assert "lepika up" not in error.fix
+
+
+def test_upload_progress_is_reported_at_most_once_a_mib() -> None:
+    size = 3 * 2**20 + 5
+    reports: list[tuple[int, int]] = []
+    upload = engine._Upload(io.BytesIO(b"\0" * size), size, lambda c, t: reports.append((c, t)))
+    assert len(b"".join(iter(lambda: upload.read(8192), b""))) == size
+    assert reports == [(2**20, size), (2 * 2**20, size), (3 * 2**20, size), (size, size)]
+
+
+def test_create_from_gguf_uploads_then_creates(tmp_path: Path, isolated_home: Path) -> None:
+    fake = GgufEngine(head=_http_error(BLOB_URL, 404))
+    ui = FakeUI()
+    engine.create_from_gguf(
+        "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], key="k", sys=fake.sys, ui=ui
+    )
+    seen = fake.sys.requested
+    assert [(r.get_method(), r.full_url) for r in seen] == [
+        ("HEAD", BLOB_URL),
+        ("POST", BLOB_URL),
+        ("POST", "http://x/api/create"),
+    ]
+    assert fake.uploaded == [BLOB_HEX]
+    assert seen[1].get_header("Content-length") == str(len(BLOB_BYTES))
+    assert json.loads(seen[2].data) == {  # type: ignore[arg-type]
+        "model": "hf.co/a/b:q4",
+        "files": {"m.gguf": f"sha256:{BLOB_HEX}"},
+        "stream": True,
+    }
+    assert all(r.get_header("Authorization") == "Bearer k" for r in seen)
+    assert ui.progress_labels == ["Checking m.gguf", "Uploading m.gguf"]
+    assert ui.reports[-1] == (len(BLOB_BYTES), len(BLOB_BYTES))
+    entry = json.loads((paths.logs_dir() / "lepika.log").read_text().splitlines()[-1])
+    assert entry["event"] == "engine.create"
+    assert entry["model"] == "hf.co/a/b:q4"
+    assert entry["result"] == "success"
+
+
+def test_known_blob_is_not_uploaded_again(tmp_path: Path) -> None:
+    fake = GgufEngine(head=FakeResponse())
+    engine.create_from_gguf(
+        "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], sys=fake.sys, ui=FakeUI()
+    )
+    assert [(r.get_method(), r.full_url) for r in fake.sys.requested] == [
+        ("HEAD", BLOB_URL),
+        ("POST", "http://x/api/create"),
+    ]
+    assert fake.uploaded == []
+
+
+def test_create_error_event_is_friendly(tmp_path: Path) -> None:
+    fake = GgufEngine(
+        head=FakeResponse(), create=FakeResponse(b'{"error": "invalid file magic"}\n')
+    )
+    with pytest.raises(FriendlyError) as exc:
+        engine.create_from_gguf(
+            "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], sys=fake.sys, ui=FakeUI()
+        )
+    assert exc.value.problem == "Ollama could not build 'hf.co/a/b:q4': invalid file magic"
+    assert exc.value.fix == "Check `lepika doctor`, then run the same command again."
+
+
+def test_create_stream_without_success_is_friendly(tmp_path: Path) -> None:
+    fake = GgufEngine(head=FakeResponse(), create=FakeResponse(b'{"status":"parsing GGUF"}\n'))
+    with pytest.raises(FriendlyError) as exc:
+        engine.create_from_gguf(
+            "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], sys=fake.sys, ui=FakeUI()
+        )
+    assert exc.value.problem == (
+        "Ollama could not build 'hf.co/a/b:q4': the build ended before it completed"
+    )
+
+
+def test_create_rejected_key_is_rejected(tmp_path: Path) -> None:
+    fake = GgufEngine(head=_http_error(BLOB_URL, 401))
+    with pytest.raises(FriendlyError) as exc:
+        engine.create_from_gguf(
+            "http://x", "hf.co/a/b:q4", [_gguf(tmp_path)], key="bad", sys=fake.sys, ui=FakeUI()
+        )
+    assert exc.value.problem == engine._rejected("http://x").problem
+    assert fake.uploaded == []
+
+
+def test_create_unreachable_engine_is_friendly(tmp_path: Path) -> None:
+    fake = GgufEngine(head=urllib.error.URLError("refused"))
+    with pytest.raises(FriendlyError) as exc:
+        engine.create_from_gguf(
+            "http://x",
+            "hf.co/a/b:q4",
+            [_gguf(tmp_path)],
+            managed=False,
+            sys=fake.sys,
+            ui=FakeUI(),
+        )
+    assert exc.value.problem == "Could not reach the engine at http://x."
+    assert exc.value.fix == engine._unreachable("http://x", False).fix
+    assert "lepika up" not in exc.value.fix

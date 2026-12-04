@@ -929,8 +929,9 @@ def test_latest_release_never_asks_an_unknown_host() -> None:
         None,
         "http://github.com/ollama/ollama/releases/download/v0.40.21/ollama-linux-amd64.tar.zst",
         "https://github.com/ollama/ollama/releases/download/latest/x",
+        "https://[bad",
     ],
-    ids=["offline", "timeout", "no-location", "plain-http", "garbled"],
+    ids=["offline", "timeout", "no-location", "plain-http", "garbled", "malformed"],
 )
 def test_latest_release_is_none_when_the_probe_fails(answer: str | BaseException | None) -> None:
     sys = FakeSystem(locations={_FIRST: answer})

@@ -599,9 +599,32 @@ def test_update_on_a_preview_channel_runs_the_installer_without_asking(
     restarts: list[str],
 ) -> None:
     machine = _linux_run(0, 0, ["0.40.21"], locations={}, environ={"OLLAMA_CHANNEL": "preview"})
-    _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
     assert machine.head_requests == []
     assert ollama.install_command() in machine.called
+    # Nothing was asked, so nothing failed to answer.
+    assert _UNCHECKED not in steps
+
+
+def test_update_with_an_invalid_pin_runs_the_installer_without_a_note(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(0, 0, ["0.40.21"], locations={}, environ={"OLLAMA_VERSION": "latest"})
+    steps = _update(_info("linux"), machine, engine=_serving("0.40.21"))
+    assert machine.head_requests == []
+    assert ollama.install_command() in machine.called
+    assert _UNCHECKED not in steps
+
+
+def test_update_on_an_unknown_arch_runs_the_installer_without_a_note(
+    restarts: list[str],
+) -> None:
+    machine = _linux_run(0, 0, ["0.40.21"], locations={})
+    info = detect.Machine(os="linux", arch="riscv64", gpu="none", ram_gb=32.0)
+    steps = _update(info, machine, engine=_serving("0.40.21"))
+    assert machine.head_requests == []
+    assert ollama.install_command() in machine.called
+    assert _UNCHECKED not in steps
 
 
 def test_update_on_macos_and_windows_never_probes(restarts: list[str]) -> None:

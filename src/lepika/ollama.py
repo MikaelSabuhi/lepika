@@ -405,6 +405,14 @@ def release_due(installed: str | None, target: str | None) -> bool:
     return have is None or want is None or have < want
 
 
+def _host(url: str) -> str | None:
+    """The host of `url`, or None: `urlsplit` raises on a malformed one ("https://[x")."""
+    try:
+        return urllib.parse.urlsplit(url).hostname
+    except ValueError:
+        return None
+
+
 def latest_linux_release(arch: str, *, sys: System) -> str | None:
     """The release Ollama's install script would download for `arch`, or None.
 
@@ -423,7 +431,7 @@ def latest_linux_release(arch: str, *, sys: System) -> str | None:
         return None
     url = f"https://ollama.com/download/ollama-linux-{archive}.tar.zst"
     for _hop in range(2):
-        host = urllib.parse.urlsplit(url).hostname
+        host = _host(url)
         try:
             location = sys.head_location(url, timeout=_PROBE_TIMEOUT)
         except (OSError, http.client.HTTPException, ValueError) as exc:
@@ -436,28 +444,29 @@ def latest_linux_release(arch: str, *, sys: System) -> str | None:
         if tagged is not None:
             version = tagged.group(1)
             if _RELEASE.fullmatch(version) is None:
-                unknown("unreadable_version", urllib.parse.urlsplit(location).hostname)
+                unknown("unreadable_version", _host(location))
                 return None
             return version
         if _LATEST_ALIAS.fullmatch(location) is None:
-            unknown("unexpected_redirect", urllib.parse.urlsplit(location).hostname)
+            unknown("unexpected_redirect", _host(location))
             return None
         url = location
-    unknown("too_many_redirects", urllib.parse.urlsplit(url).hostname)
+    unknown("too_many_redirects", _host(url))
     return None
 
 
-def _update_target(info: Machine, *, sys: System) -> str | None:
-    """The release `lepika update` aims for on Linux, or None when it cannot say."""
+def _update_target(info: Machine, *, sys: System) -> tuple[str | None, bool]:
+    """The release `lepika update` aims for on Linux, or None when it cannot say; and
+    whether Ollama was asked, so only an unanswered question is reported."""
     # The install script reads both from the environment; a user who set them chose
-    # the release, so nothing is asked.
+    # the release, so nothing is asked. Nor for an arch Ollama ships no archive for.
     pinned = sys.environ.get("OLLAMA_VERSION")
     if pinned:
-        return pinned if _RELEASE.fullmatch(pinned) else None
+        return (pinned if _RELEASE.fullmatch(pinned) else None), False
     channel = sys.environ.get("OLLAMA_CHANNEL")
-    if channel and channel != "stable":
-        return None
-    return latest_linux_release(info.arch, sys=sys)
+    if (channel and channel != "stable") or info.arch not in _RELEASE_ARCH:
+        return None, False
+    return latest_linux_release(info.arch, sys=sys), True
 
 
 def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
@@ -514,11 +523,12 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     steps: list[UpdateStep] = []
     before = ollama_binary_version(sys=sys)
     target: str | None = None
+    asked = False
     due = True
     if info.os == "linux":
         # The script downloads Ollama in full (1-2 GB) and asks for sudo every time
         # it runs, so it runs only for a newer release, or when that is unknown.
-        target = _update_target(info, sys=sys)
+        target, asked = _update_target(info, sys=sys)
         due = release_due(before, target)
         if not due:
             log.get_logger().info("ollama.update.skipped", installed=before, latest=target)
@@ -530,7 +540,7 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
         info, cfg, unit, before, upgrade=due, version=target or "", sys=sys
     )
     steps.append(step)
-    if due and info.os == "linux" and target is None:
+    if asked and target is None:
         steps.append(
             UpdateStep(
                 "Ollama", "note", "could not check for a newer Ollama, so the installer ran anyway"

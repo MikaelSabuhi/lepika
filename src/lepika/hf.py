@@ -225,12 +225,6 @@ def _parse_listing(stdout: str) -> list[dict[str, str]]:
     return listing
 
 
-def _bearer(request: urllib.request.Request, token: str) -> urllib.request.Request:
-    # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
-    request.add_unredirected_header("Authorization", f"Bearer {token}")
-    return request
-
-
 def _status(request: urllib.request.Request, *, sys: System) -> int | None:
     """The HTTP status the Hub answers `request` with; None when it did not answer."""
     try:
@@ -248,7 +242,9 @@ def token_valid(token: str, *, sys: System) -> bool | None:
     Asked of whoami-v2: the model API answers a gated repo's metadata with 200 even
     to an invalid token, so it cannot tell a bad token from a missing licence.
     """
-    status = _status(_bearer(urllib.request.Request(WHOAMI), token), sys=sys)
+    request = urllib.request.Request(WHOAMI)
+    gguf.bearer(request, token)
+    status = _status(request, sys=sys)
     if status == 401:
         return False
     return True if status is not None and 200 <= status < 300 else None
@@ -278,7 +274,9 @@ def _gated_with_token(repo: str, token: str, files: Sequence[str], *, sys: Syste
     if name is None:
         return licence_not_accepted(repo)
     url = f"{_HUB}/{repo}/resolve/main/{urllib.parse.quote(name)}"
-    status = _status(_bearer(urllib.request.Request(url, method="HEAD"), token), sys=sys)
+    request = urllib.request.Request(url, method="HEAD")
+    gguf.bearer(request, token)
+    status = _status(request, sys=sys)
     if status is None:
         return hub_unreachable(repo)
     if status in (401, 403):

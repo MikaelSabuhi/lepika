@@ -7,6 +7,11 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The quantization picker lists GGUF builds whose file names carry no standard
+  quantization (e.g. `…-Mix-31G.gguf`) under their file name, instead of hiding them.
+
 ### Fixed
 
 - A mistyped `~/.lepika/config.toml` setting now stops LePika with the setting's

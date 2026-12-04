@@ -82,14 +82,67 @@ def test_parse_builds_reads_the_quant_from_the_stem(name: str, quant: str) -> No
     assert quants(gguf.parse_builds({"siblings": [{"rfilename": name, "size": 1}]})) == [quant]
 
 
-def test_parse_builds_skips_files_with_no_recognisable_quant() -> None:
+def test_parse_builds_skips_projectors_and_non_gguf_files_whatever_their_name() -> None:
     payload = {
         "siblings": [
-            {"rfilename": "model.gguf", "size": 1},
+            {"rfilename": "mmproj-model.gguf", "size": 1},  # no quant in the stem either
+            {"rfilename": ".gguf", "size": 1},  # an empty stem is no tag
             {"rfilename": "x-Q4_K_M.bin", "size": 1},
         ]
     }
     assert gguf.parse_builds(payload) == []
+
+
+MIX = {
+    "siblings": [
+        {"rfilename": ".gitattributes", "size": 10},
+        {"rfilename": "Qwen4-35B-A3B-abliterated-Mix-31G.gguf", "size": 31_000_000_000},
+        {"rfilename": "Qwen4-35B-A3B-abliterated-Mix-33G.gguf", "size": 33_000_000_000},
+        {"rfilename": "README.md", "size": 5},
+    ]
+}
+
+
+def test_an_unrecognised_stem_is_a_build_named_by_its_stem() -> None:
+    builds = gguf.parse_builds(MIX)
+    assert [(b.quant, b.size_bytes, b.files) for b in builds] == [
+        (
+            "Qwen4-35B-A3B-abliterated-Mix-31G",
+            31_000_000_000,
+            ("Qwen4-35B-A3B-abliterated-Mix-31G.gguf",),
+        ),
+        (
+            "Qwen4-35B-A3B-abliterated-Mix-33G",
+            33_000_000_000,
+            ("Qwen4-35B-A3B-abliterated-Mix-33G.gguf",),
+        ),
+    ]
+
+
+def test_unrecognised_shards_and_folder_files_stay_skipped() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "big-Mix-00001-of-00002.gguf", "size": 1},
+            {"rfilename": "big-Mix-00002-of-00002.gguf", "size": 1},
+            {"rfilename": "extra/odd-name.gguf", "size": 1},
+        ]
+    }
+    assert gguf.parse_builds(payload) == []
+
+
+def test_a_build_lists_its_files_shards_in_order() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "BF16/m-BF16-00002-of-00002.gguf", "size": 2},
+            {"rfilename": "BF16/m-BF16-00001-of-00002.gguf", "size": 3},
+            {"rfilename": "m-Q4_K_M.gguf", "size": 1},
+        ]
+    }
+    builds = {b.quant: b.files for b in gguf.parse_builds(payload)}
+    assert builds == {
+        "Q4_K_M": ("m-Q4_K_M.gguf",),
+        "BF16": ("BF16/m-BF16-00001-of-00002.gguf", "BF16/m-BF16-00002-of-00002.gguf"),
+    }
 
 
 def test_parse_builds_skips_malformed_entries() -> None:

@@ -468,8 +468,11 @@ def _pull_gguf(
         if not pre.has_gguf and pre.has_safetensors:
             # Ollama could not open the repo, so it never saw the format: a gated
             # safetensors repo lands here, not in NotGGUF.
-            if listed or not serving.import_allowed(cfg, info):
+            if listed:
                 raise
+            if not serving.import_allowed(cfg, info):
+                # Ollama's 'realm host' refusal would hide what the listing showed.
+                raise engine.not_gguf(ref) from None
             return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
         # Any GGUF in the listing, beside safetensors or not: the token downloads it.
         return cfg, fetch_gguf(info, cfg, ref, token, sys=sys, ui=ui)

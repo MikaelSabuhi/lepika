@@ -71,6 +71,12 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;
   the context-length note on `lepika up` follows `engine_url`.
 
+### Security
+
+- LePika's log now scrubs anything shaped like a Hugging Face token or a Bearer
+  credential from every line — including command output and crash tracebacks — and
+  is readable only by you.
+
 ## [0.2.0] - 2026-11-10
 
 ### Added

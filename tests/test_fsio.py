@@ -59,3 +59,31 @@ def test_write_private_tightens_a_stale_world_readable_temp_file(tmp_path: Path)
     fsio.write_private(path, "s3cret\n")
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
     assert path.read_text(encoding="utf-8") == "s3cret\n"
+
+
+def test_write_private_does_not_leak_the_file_handle_when_chmod_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def refuse(fd: int, mode: int) -> None:
+        raise OSError("chmod refused")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "fchmod", refuse, raising=False)
+    with pytest.raises(OSError, match="chmod refused"):
+        fsio.write_private(tmp_path / "config.toml", "s3cret\n")
+    assert opened
+    assert opened == closed

@@ -287,3 +287,43 @@ def test_recommend_nothing_when_nothing_runs() -> None:
     assert gguf.recommend([gguf.Build("Q8_0", int(30e9))], gpu_gb=8.0, ram_gb=16.0) is None
     assert gguf.recommend([gguf.Build("F16", int(4e9))], gpu_gb=8.0, ram_gb=16.0) is None
     assert gguf.recommend([], gpu_gb=8.0, ram_gb=16.0) is None
+
+
+def test_a_stem_that_is_not_a_valid_tag_is_skipped() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "model v2.gguf", "size": 1},  # space
+            {"rfilename": "model+mix.gguf", "size": 1},
+            {"rfilename": "-model.gguf", "size": 1},  # a tag cannot start with "-"
+            {"rfilename": "m" * 81 + ".gguf", "size": 1},  # over Ollama's tag length
+        ]
+    }
+    assert gguf.parse_builds(payload) == []
+
+
+def test_a_stem_of_eighty_tag_characters_is_a_build() -> None:
+    stem = "m" * 79 + "."  # dots are fine after the first character
+    payload = {"siblings": [{"rfilename": stem + ".gguf", "size": 1}]}
+    assert quants(gguf.parse_builds(payload)) == [stem]
+
+
+def test_recommend_picks_a_stem_build_when_the_repo_has_nothing_else() -> None:
+    best = gguf.recommend(gguf.parse_builds(MIX), gpu_gb=48.0, ram_gb=64.0)
+    assert best is not None and best.quant == "Qwen4-35B-A3B-abliterated-Mix-33G"
+
+
+def test_recommend_never_picks_a_stem_build_beside_a_recognised_quant() -> None:
+    def listing(stem_size: float, quant_size: float) -> list[gguf.Build]:
+        payload = {
+            "siblings": [
+                {"rfilename": "model.gguf", "size": int(stem_size)},
+                {"rfilename": "model-Q4_K_M.gguf", "size": int(quant_size)},
+            ]
+        }
+        return gguf.parse_builds(payload)
+
+    # The stem build fits and is the largest: the recognised quant still wins.
+    best = gguf.recommend(listing(12e9, 5e9), gpu_gb=24.0, ram_gb=64.0)
+    assert best is not None and best.quant == "Q4_K_M"
+    # Only the stem build runs: it is not the fallback either.
+    assert gguf.recommend(listing(3e9, 30e9), gpu_gb=0.0, ram_gb=8.0) is None

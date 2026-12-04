@@ -18,6 +18,8 @@ _QUANT = re.compile(
     re.IGNORECASE,
 )
 _SHARD = re.compile(r"-\d{5}-of-\d{5}$")
+# What Ollama accepts as a tag; a stem outside it would make a pull fail on its name.
+_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}")
 # Not chat models: vision projectors, importance matrices, speculative-decoding drafts.
 _SKIP_PREFIXES = ("mmproj", "imatrix", "mtp-")
 _UNQUANTIZED = frozenset({"BF16", "F16", "F32"})
@@ -47,13 +49,13 @@ class Build:
 
 
 def parse_builds(payload: Any) -> list[Build]:
-    """Every GGUF build in a Hub model listing — shards summed, one row per quant.
+    """Every GGUF build in a Hub model listing — shards summed, one row per tag.
 
     Shards may sit in a folder named after their quant (`BF16/…-00001-of-00002.gguf`);
     any other folder is skipped, because Ollama resolves a tag against the root.
     A root-level file beats a folder twin of the same quant. A root-level, unsharded
     file whose stem carries no recognisable quant is a build named by its stem, which
-    the Hub resolves as a tag.
+    the Hub resolves as a tag — when the stem is a valid Ollama tag.
     """
     if not isinstance(payload, dict) or not isinstance(payload.get("siblings"), list):
         raise Unavailable("not a model listing")
@@ -73,7 +75,7 @@ def parse_builds(payload: Any) -> list[Build]:
         match = _QUANT.search(_SHARD.sub("", stem))
         if match is not None:
             quant = match.group(1)
-        elif stem and not folder and not _SHARD.search(stem):
+        elif not folder and _TAG.fullmatch(stem) and not _SHARD.search(stem):
             quant = stem
         else:
             continue
@@ -169,11 +171,14 @@ def recommend(builds: list[Build], gpu_gb: float, ram_gb: float) -> Build | None
     """The largest quantized build in the best tier that has one; None when nothing runs.
 
     F16/BF16/F32 are never recommended: on a consumer GPU they cost twice the memory
-    of Q8_0 for no visible difference in a chat.
+    of Q8_0 for no visible difference in a chat. A build named by its file stem says
+    nothing about its quantization, so it competes only when no build has a quant.
     """
+    named = [b for b in builds if _QUANT.search(b.quant)]
+    candidates = named or builds
     wanted: tuple[Tier, ...] = ("gpu", "mixed", "cpu")
     for t in wanted:
-        fitting = [b for b in builds if b.quantized and tier(b, gpu_gb, ram_gb) == t]
+        fitting = [b for b in candidates if b.quantized and tier(b, gpu_gb, ram_gb) == t]
         if fitting:
             return max(fitting, key=lambda b: b.size_bytes)
     return None

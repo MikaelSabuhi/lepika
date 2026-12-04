@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -216,3 +217,26 @@ def test_an_expected_exit_code_passes_check(isolated_home: Path) -> None:
 def test_an_unexpected_exit_code_still_fails_check(isolated_home: Path) -> None:
     with pytest.raises(FriendlyError):
         proc.run_logged([sys.executable, "-c", "raise SystemExit(2)"], ok=(0, 3))
+
+
+# A failing child's output is logged as it printed it, so a token in it is masked by
+# its shape: the same `hf_` + 34 alphanumerics a real Hugging Face token has.
+TOKEN = "hf_" + "Ab1" * 11 + "z"
+
+
+def test_a_token_a_streamed_child_prints_never_reaches_the_log(isolated_home: Path) -> None:
+    child = FakePopen(f"401 Unauthorized for token {TOKEN}\n".encode(), code=1)
+    code, _tail = proc.stream(["hf", "download"], popen=child, sink=io.BytesIO())
+    assert code == 1
+    assert TOKEN not in (paths.logs_dir() / "lepika.log").read_text()
+    assert _log_entries()[-1]["output"] == "401 Unauthorized for token hf_***"
+
+
+@pytest.mark.real_subprocess
+def test_a_token_a_captured_child_prints_never_reaches_the_log(isolated_home: Path) -> None:
+    # The child reads the token from its environment, as `hf` does: never argv.
+    cmd = [sys.executable, "-c", "import os; print('bad token', os.environ['T']); exit(1)"]
+    result = proc.run_logged(cmd, check=False, env={**os.environ, "T": TOKEN})
+    assert TOKEN in result.stdout  # the child really printed it
+    assert TOKEN not in (paths.logs_dir() / "lepika.log").read_text()
+    assert _log_entries()[-1]["output"] == "bad token hf_***"

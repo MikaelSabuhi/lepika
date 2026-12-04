@@ -32,8 +32,17 @@ print(f"none={r is None} unread={rest == canary + chr(10)}")
 """
 
 
-def test_a_piped_token_with_no_terminal_is_neither_read_nor_shown() -> None:
+@pytest.mark.parametrize(
+    "warnings_env",
+    [{}, {"PYTHONWARNINGS": "ignore"}],
+    ids=["default-warnings", "warnings-ignored"],
+)
+def test_a_piped_token_with_no_terminal_is_neither_read_nor_shown(
+    warnings_env: dict[str, str],
+) -> None:
+    """Also with every warning ignored: the refusal must not rest on the warning filter."""
     extra: dict[str, Any] = {} if sys.platform == "win32" else {"start_new_session": True}
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONWARNINGS"} | warnings_env
     done = subprocess.run(
         [sys.executable, "-c", _NO_TTY_CHILD, CANARY],
         input=CANARY + "\n",
@@ -41,6 +50,7 @@ def test_a_piped_token_with_no_terminal_is_neither_read_nor_shown() -> None:
         text=True,
         timeout=30,
         check=False,
+        env=env,
         **extra,
     )
     both = done.stdout + done.stderr
@@ -185,5 +195,8 @@ def test_terminal_is_asked_even_with_stdin_piped() -> None:
 
 @posix_only
 def test_ctrl_c_restores_echo() -> None:
-    report, _ = _run_on_a_pty("interrupt", b"\x03")
+    report, shown = _run_on_a_pty("interrupt", b"\x03")
+    # With echo on, the terminal shows the interrupt as `^C` (ECHOCTL); with echo off
+    # it shows nothing. So no `^C` proves echo was off while the user was typing.
+    assert b"^C" not in shown, "echo was on when Ctrl-C was typed"
     assert report == "interrupted echo=True"

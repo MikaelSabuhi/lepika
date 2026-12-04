@@ -251,7 +251,7 @@ def test_split_build_is_refused_on_the_token_path(gated: Gated) -> None:
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem == (
         "'o/r-GGUF' ships this build as split GGUF files, which LePika can't install "
-        "from a gated repo yet."
+        "from a gated or private repo yet."
     )
     assert result.exception.fix == "Pick an unsplit build of it."
     assert gated.downloaded == []

@@ -267,7 +267,7 @@ def fetch_gguf(
         # Ollama's create over the API with several shards is not yet proven here.
         raise FriendlyError(
             f"'{repo}' ships this build as split GGUF files, which LePika can't install "
-            "from a gated repo yet.",
+            "from a gated or private repo yet.",
             "Pick an unsplit build of it.",
         )
     installed = engine.list_models(

@@ -36,9 +36,8 @@ Pick a number [2]:
 "Fits your GPU" leaves a fifth of the GPU's memory for the 16k context window.
 The ★ is the largest quantized build that fits there (F16/BF16 are listed, never
 recommended). Builds too big for your RAM are hidden. If the Hub cannot be reached
-(offline), Ollama picks its own default, as before. A gated or private repo LePika
-cannot list without a token asks for one, then asks you to name a build if it has
-several.
+(offline), Ollama picks its own default, as before. A gated repo's file list is
+public, so its picker works the same way.
 Know the tag you want? `hf.co/<org>/<repo>:Q4_K_M` skips the question entirely.
 Running without a terminal, say in a script? The ★ is taken for you.
 
@@ -77,7 +76,9 @@ only read, never modified or deleted.
 Gated Hugging Face repos need two things: the licence accepted on the repo's page
 (signed in to Hugging Face), and a read token from
 [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) — export
-`HF_TOKEN` or answer the one-time prompt. A private repo needs a token that can read it.
+`HF_TOKEN` or answer the one-time prompt. A private repo needs a token that can read
+it, set beforehand as `HF_TOKEN` or already saved: LePika can't tell a private repo
+from a typo, so it never prompts for one.
 The token is stored in `~/.lepika/config.toml` (mode `0600`); Server mode keeps it in
 `stack/.env` (also `0600`). It is never written to logs.
 

@@ -50,6 +50,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   while a first download that outlasts the wait still resumes on `lepika up`. A
   wizard switch to Server mode with such a model that fails before then no longer
   leaves Server mode saved, and the containers it created are removed.
+- A Hugging Face repo LePika cannot read now says why — licence not accepted, token
+  rejected (and whether it was `HF_TOKEN`), not found or private, or Hugging Face
+  unreachable — and a valid token is no longer asked for again when only the licence
+  is missing.
 
 ### Changed
 

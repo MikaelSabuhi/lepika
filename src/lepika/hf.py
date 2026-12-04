@@ -8,7 +8,9 @@ import json
 import re
 import subprocess
 import urllib.error
-from collections.abc import Mapping
+import urllib.parse
+import urllib.request
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -44,8 +46,77 @@ _UNITS = {"K": 10**3, "M": 10**6, "G": 10**9, "T": 10**12}
 _REPO_ID = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+")
 
 
+WHOAMI = "https://huggingface.co/api/whoami-v2"
+_HUB = "https://huggingface.co"
+_TOKENS = f"{_HUB}/settings/tokens"
+_NOT_WEIGHTS = frozenset({"README.md", ".gitattributes"})
+
+
 class GatedRepo(FriendlyError):
-    """The Hub says the repo is gated, or refused the token: a licence to accept."""
+    """The repo is gated and no token was sent: the one case a typed token can fix."""
+
+
+class LicenceNotAccepted(FriendlyError):
+    """A valid token, but its owner has not accepted the repo's licence."""
+
+
+class TokenRejected(FriendlyError):
+    """The Hub says the token itself is not valid."""
+
+
+class RepoMissing(FriendlyError):
+    """No such repo, or a private one the request cannot see."""
+
+
+class HubUnreachable(FriendlyError):
+    """The Hub did not answer, so why the listing failed is unknown."""
+
+
+def gated_repo(repo: str) -> GatedRepo:
+    return GatedRepo(
+        f"'{repo}' is gated on Hugging Face — it needs your access token.",
+        f"Accept its licence at {_HUB}/{repo}, create a read token at {_TOKENS}, "
+        "then run the same command and paste it (or set HF_TOKEN).",
+    )
+
+
+def licence_not_accepted(repo: str) -> LicenceNotAccepted:
+    return LicenceNotAccepted(
+        f"Your Hugging Face token can't download '{repo}' yet — its licence isn't accepted.",
+        f"Open {_HUB}/{repo} signed in as the token's owner, accept it, then run the same command.",
+    )
+
+
+def token_rejected(*, from_env: bool) -> TokenRejected:
+    if from_env:
+        return TokenRejected(
+            "Hugging Face rejected the token in HF_TOKEN.",
+            f"Set HF_TOKEN to a valid read token ({_TOKENS}), or unset it to use the saved one.",
+        )
+    return TokenRejected(
+        "Hugging Face rejected the token.",
+        f"Create a new read token at {_TOKENS} and paste it when asked, or set HF_TOKEN.",
+    )
+
+
+def repo_missing(repo: str, *, token_sent: bool) -> RepoMissing:
+    if token_sent:
+        return RepoMissing(
+            f"'{repo}' is not on Hugging Face, or your token can't see it.",
+            f"Check the spelling at {_HUB}/{repo}, and that the token's account has access.",
+        )
+    return RepoMissing(
+        f"'{repo}' is not on Hugging Face, or it is private.",
+        f"Check the spelling at {_HUB}/{repo}; for a private repo set HF_TOKEN "
+        "to a token that can read it.",
+    )
+
+
+def hub_unreachable(repo: str) -> HubUnreachable:
+    return HubUnreachable(
+        f"Couldn't reach Hugging Face to check '{repo}'.",
+        "Check your internet connection and try again.",
+    )
 
 
 @dataclass(frozen=True)
@@ -154,43 +225,116 @@ def _parse_listing(stdout: str) -> list[dict[str, str]]:
     return listing
 
 
+def _bearer(request: urllib.request.Request, token: str) -> urllib.request.Request:
+    # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
+    request.add_unredirected_header("Authorization", f"Bearer {token}")
+    return request
+
+
+def _status(request: urllib.request.Request, *, sys: System) -> int | None:
+    """The HTTP status the Hub answers `request` with; None when it did not answer."""
+    try:
+        with sys.open_url(request, timeout=gguf.TIMEOUT) as response:
+            return getattr(response, "status", 200)
+    except urllib.error.HTTPError as exc:
+        return exc.code
+    except (OSError, http.client.HTTPException):
+        return None
+
+
+def token_valid(token: str, *, sys: System) -> bool | None:
+    """Does the Hub accept the token at all? False only on a 401; None if it can't say.
+
+    Asked of whoami-v2: the model API answers a gated repo's metadata with 200 even
+    to an invalid token, so it cannot tell a bad token from a missing licence.
+    """
+    status = _status(_bearer(urllib.request.Request(WHOAMI), token), sys=sys)
+    if status == 401:
+        return False
+    return True if status is not None and 200 <= status < 300 else None
+
+
+def weight_file(files: Sequence[str]) -> str | None:
+    """A file the licence locks: the first weights, else anything but the open README."""
+    for name in files:
+        if name.lower().endswith((".gguf", ".safetensors")):
+            return name
+    return next((name for name in files if name not in _NOT_WEIGHTS), None)
+
+
+def _generic_failure(repo: str) -> FriendlyError:
+    return FriendlyError(
+        f"Could not list the files of '{repo}'.",
+        "Check your internet connection and that `uv` works, then try again.",
+    )
+
+
+def _gated_with_token(repo: str, token: str, files: Sequence[str], *, sys: System) -> FriendlyError:
+    """A valid token on a gated repo: HEAD one locked file to see if the licence is in.
+
+    Never README.md — a gated repo serves it to anyone, so it proves nothing.
+    """
+    name = weight_file(files)
+    if name is None:
+        return licence_not_accepted(repo)
+    url = f"{_HUB}/{repo}/resolve/main/{urllib.parse.quote(name)}"
+    status = _status(_bearer(urllib.request.Request(url, method="HEAD"), token), sys=sys)
+    if status is None:
+        return hub_unreachable(repo)
+    if status in (401, 403):
+        return licence_not_accepted(repo)
+    return _generic_failure(repo)
+
+
 def _listing_failure(repo: str, token: str, *, sys: System) -> FriendlyError:
-    """Why `hf` could not list the repo, asked of the Hub's model API in one request.
+    """Why `hf` could not list the repo, asked of the Hub itself.
 
     `hf`'s error text changes between releases (2.4.0 says only "Access denied"), so
-    the structured answer decides: 200 with `gated` set is a licence to accept, 403 is
-    a token the Hub refused, 401/404 is a repo that does not exist (the Hub answers an
-    unknown repo with 401 so as not to reveal private ones). Anything else, including
-    the Hub not answering, is the generic failure.
+    structured answers decide. The model API first: 200 with `gated` set, or 403, is
+    a gated repo; 401/404 is a repo that does not exist or is private (the Hub
+    answers both alike so as not to reveal private ones). Without a token that is the
+    whole answer. With one, whoami-v2 says whether the token is valid, and for a
+    gated repo a HEAD of a weight file says whether its licence is accepted. Any other
+    status is the generic failure; no answer at all is an unreachable Hub.
     """
     status: int | None
     gated = False
+    files: list[str] = []
     try:
         with sys.open_url(gguf.hub_request(repo, token), timeout=gguf.TIMEOUT) as response:
             status = getattr(response, "status", None)
             payload = json.loads(response.read().decode("utf-8"))
-        gated = isinstance(payload, dict) and bool(payload.get("gated"))
+        if isinstance(payload, dict):
+            gated = bool(payload.get("gated"))
+            siblings = payload.get("siblings")
+            if isinstance(siblings, list):
+                files = [
+                    s["rfilename"]
+                    for s in siblings
+                    if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
+                ]
     except urllib.error.HTTPError as exc:
         status = exc.code
     # Unreachable, timed out, a truncated or garbled reply (HTTPException is not an
     # OSError, and urllib re-raises it unwrapped), or a body that is not JSON.
     except (OSError, http.client.HTTPException, ValueError):
-        status = None
+        return hub_unreachable(repo)
     if (status == 200 and gated) or status == 403:
-        return GatedRepo(
-            f"'{repo}' is gated or private on Hugging Face.",
-            "Accept its licence on huggingface.co, then set HF_TOKEN or answer the prompt.",
-        )
+        if not token:
+            return gated_repo(repo)
+        if token_valid(token, sys=sys) is False:
+            return token_rejected(from_env=_from_env(token, sys=sys))
+        return _gated_with_token(repo, token, files, sys=sys)
     if status in (401, 404):
-        return FriendlyError(
-            f"'{repo}' is not on Hugging Face.",
-            "Check the name — it is <org>/<repo>, e.g. Qwen/Qwen3.8-27B. "
-            "A private repo needs HF_TOKEN.",
-        )
-    return FriendlyError(
-        f"Could not list the files of '{repo}'.",
-        "Check your internet connection and that `uv` works, then try again.",
-    )
+        if token and token_valid(token, sys=sys) is False:
+            return token_rejected(from_env=_from_env(token, sys=sys))
+        return repo_missing(repo, token_sent=bool(token))
+    return _generic_failure(repo)
+
+
+def _from_env(token: str, *, sys: System) -> bool:
+    """Was this token HF_TOKEN's? `token_for` lets the environment win, stripped."""
+    return sys.environ.get("HF_TOKEN", "").strip() == token
 
 
 def preflight(

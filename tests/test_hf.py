@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import urllib.error
+from collections.abc import Callable, Mapping
 from email.message import Message
 from pathlib import Path
 from typing import Any
@@ -208,6 +209,9 @@ GATED_CLI_OUTPUT = "Error: Access denied. Model 'meta-llama/Llama-3.2-1B' requir
 
 
 _HUB_MODEL = "https://huggingface.co/api/models/meta-llama/Llama-3.2-1B"
+_WEIGHTS = "https://huggingface.co/meta-llama/Llama-3.2-1B/resolve/main/model.safetensors"
+_SIBLINGS = [{"rfilename": "README.md"}, {"rfilename": "model.safetensors"}]
+_GATED_PROBLEM = "'meta-llama/Llama-3.2-1B' is gated on Hugging Face — it needs your access token."
 
 
 def _hub(
@@ -216,9 +220,12 @@ def _hub(
     raises: BaseException | None = None,
     reply: Response | None = None,
     output: str = GATED_CLI_OUTPUT,
+    extra: Mapping[str, Response | BaseException] | None = None,
+    environ: dict[str, str] | None = None,
 ) -> FakeSystem:
     """`hf` fails to list the repo, printing `output`; the Hub's model API answers
-    `answer` as JSON — or `reply` as it is, or raises `raises`."""
+    `answer` as JSON — or `reply` as it is, or raises `raises`. `extra` answers the
+    other URLs a token brings in: whoami and the weight file's HEAD."""
     found: Response | BaseException
     if raises is not None:
         found = raises
@@ -226,12 +233,21 @@ def _hub(
         found = reply
     else:
         found = FakeResponse(json.dumps(answer).encode())
-    return FakeSystem(stdout={"uv": output}, codes={"uv": 1}, urls=routes({_HUB_MODEL: found}))
+    table: dict[str, Response | BaseException] = {_HUB_MODEL: found, **(extra or {})}
+    return FakeSystem(stdout={"uv": output}, codes={"uv": 1}, urls=routes(table), environ=environ)
 
 
 def _http_error(code: int) -> urllib.error.HTTPError:
     url = "https://huggingface.co/api/models/x/y"
     return urllib.error.HTTPError(url, code, "error", Message(), None)
+
+
+def _token(valid: bool, head: Response | BaseException | None = None) -> dict[str, Any]:
+    """The extra routes for a request with a token: whoami's verdict, and the HEAD."""
+    table: dict[str, Any] = {hf.WHOAMI: FakeResponse(b"{}") if valid else _http_error(401)}
+    if head is not None:
+        table[_WEIGHTS] = head
+    return table
 
 
 def _failing_preflight(sys: FakeSystem, token: str = "") -> None:
@@ -253,19 +269,150 @@ def test_a_gated_repo_is_recognised_for_auto_approval() -> None:
         _failing_preflight(_hub({"gated": "auto"}))
 
 
-@pytest.mark.parametrize("code", [401, 404])
-def test_a_missing_repo_is_not_found_on_401_and_404(code: int) -> None:
-    """The Hub answers a repo that does not exist with a 401 — still a typo, not a licence."""
+def test_gated_without_a_token_asks_for_one() -> None:
+    hub = _hub({"gated": "auto", "siblings": _SIBLINGS})
+    with pytest.raises(hf.GatedRepo) as exc:
+        _failing_preflight(hub)
+    assert exc.value.problem == _GATED_PROBLEM
+    assert exc.value.fix == (
+        "Accept its licence at https://huggingface.co/meta-llama/Llama-3.2-1B, create a "
+        "read token at https://huggingface.co/settings/tokens, then run the same command "
+        "and paste it (or set HF_TOKEN)."
+    )
+    assert [r.full_url for r in hub.requested] == [_HUB_MODEL]
+
+
+def test_gated_with_a_rejected_token_is_token_rejected() -> None:
+    hub = _hub({"gated": "auto", "siblings": _SIBLINGS}, extra=_token(valid=False))
+    with pytest.raises(hf.TokenRejected) as exc:
+        _failing_preflight(hub, token="hf_bad")
+    assert not isinstance(exc.value, (hf.GatedRepo, hf.LicenceNotAccepted))
+    assert exc.value.problem == "Hugging Face rejected the token."
+    assert exc.value.fix == (
+        "Create a new read token at https://huggingface.co/settings/tokens and paste it "
+        "when asked, or set HF_TOKEN."
+    )
+    whoami = hub.requested[1]
+    assert whoami.full_url == hf.WHOAMI
+    assert whoami.unredirected_hdrs["Authorization"] == "Bearer hf_bad"
+    assert hub.request_timeouts[1] == 5
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_gated_with_valid_token_and_refused_file_is_licence_not_accepted(code: int) -> None:
+    hub = _hub(
+        {"gated": "manual", "siblings": _SIBLINGS},
+        extra=_token(valid=True, head=_http_error(code)),
+    )
+    with pytest.raises(hf.LicenceNotAccepted) as exc:
+        _failing_preflight(hub, token="hf_valid")
+    assert exc.value.problem == (
+        "Your Hugging Face token can't download 'meta-llama/Llama-3.2-1B' yet — "
+        "its licence isn't accepted."
+    )
+    assert exc.value.fix == (
+        "Open https://huggingface.co/meta-llama/Llama-3.2-1B signed in as the token's "
+        "owner, accept it, then run the same command."
+    )
+    head = hub.requested[-1]
+    assert head.get_method() == "HEAD"
+    assert head.full_url == _WEIGHTS
+    assert "README.md" not in head.full_url
+    assert head.unredirected_hdrs["Authorization"] == "Bearer hf_valid"
+    assert "Authorization" not in head.headers
+    assert hub.request_timeouts[-1] == 5
+
+
+def test_gated_with_valid_token_and_downloadable_file_is_generic() -> None:
+    hub = _hub(
+        {"gated": "manual", "siblings": _SIBLINGS},
+        extra=_token(valid=True, head=FakeResponse(b"")),
+    )
     with pytest.raises(FriendlyError) as exc:
-        _failing_preflight(_hub(raises=_http_error(code)))
-    assert not isinstance(exc.value, hf.GatedRepo)
-    assert "not on Hugging Face" in exc.value.problem
-    assert "HF_TOKEN" in exc.value.fix
+        _failing_preflight(hub, token="hf_valid")
+    assert type(exc.value) is FriendlyError
+    assert "Could not list" in exc.value.problem
+
+
+def test_gated_with_valid_token_and_unanswered_head_is_hub_unreachable() -> None:
+    hub = _hub(
+        {"gated": "manual", "siblings": _SIBLINGS},
+        extra=_token(valid=True, head=urllib.error.URLError("gone")),
+    )
+    with pytest.raises(hf.HubUnreachable):
+        _failing_preflight(hub, token="hf_valid")
+
+
+def test_gated_with_valid_token_and_no_weight_file_is_licence_not_accepted() -> None:
+    siblings = [{"rfilename": "README.md"}, "junk", {"no": "name"}]
+    hub = _hub({"gated": "manual", "siblings": siblings}, extra=_token(valid=True))
+    with pytest.raises(hf.LicenceNotAccepted):
+        _failing_preflight(hub, token="hf_valid")
+    assert [r.full_url for r in hub.requested] == [_HUB_MODEL, hf.WHOAMI]
+
+
+def test_forbidden_with_a_valid_token_is_licence_not_accepted() -> None:
+    """A 403 carries no file list to probe: the token is good, so the licence is missing."""
+    hub = _hub(raises=_http_error(403), extra=_token(valid=True))
+    with pytest.raises(hf.LicenceNotAccepted):
+        _failing_preflight(hub, token="hf_valid")
 
 
 def test_a_forbidden_repo_is_gated() -> None:
-    with pytest.raises(hf.GatedRepo):
+    with pytest.raises(hf.GatedRepo) as exc:
         _failing_preflight(_hub(raises=_http_error(403)))
+    assert exc.value.problem == _GATED_PROBLEM
+
+
+@pytest.mark.parametrize("code", [401, 404])
+def test_missing_repo_without_token(code: int) -> None:
+    """The Hub answers a repo that does not exist with a 401 — still a typo, not a licence."""
+    with pytest.raises(hf.RepoMissing) as exc:
+        _failing_preflight(_hub(raises=_http_error(code)))
+    assert not isinstance(exc.value, hf.GatedRepo)
+    assert (
+        exc.value.problem == "'meta-llama/Llama-3.2-1B' is not on Hugging Face, or it is private."
+    )
+    assert exc.value.fix == (
+        "Check the spelling at https://huggingface.co/meta-llama/Llama-3.2-1B; for a "
+        "private repo set HF_TOKEN to a token that can read it."
+    )
+
+
+def test_missing_repo_with_a_valid_token() -> None:
+    hub = _hub(raises=_http_error(401), extra=_token(valid=True))
+    with pytest.raises(hf.RepoMissing) as exc:
+        _failing_preflight(hub, token="hf_valid")
+    assert exc.value.problem.endswith("or your token can't see it.")
+    assert exc.value.fix == (
+        "Check the spelling at https://huggingface.co/meta-llama/Llama-3.2-1B, and that "
+        "the token's account has access."
+    )
+
+
+def test_missing_repo_with_a_rejected_token() -> None:
+    hub = _hub(raises=_http_error(401), extra=_token(valid=False))
+    with pytest.raises(hf.TokenRejected):
+        _failing_preflight(hub, token="hf_bad")
+
+
+def test_a_rejected_env_token_names_hf_token() -> None:
+    env = {"HF_TOKEN": "hf_env\n"}
+    hub = _hub(raises=_http_error(401), extra=_token(valid=False), environ=env)
+    with pytest.raises(hf.TokenRejected) as exc:
+        _failing_preflight(hub, token="hf_env")
+    assert exc.value.problem == "Hugging Face rejected the token in HF_TOKEN."
+    assert exc.value.fix == (
+        "Set HF_TOKEN to a valid read token (https://huggingface.co/settings/tokens), "
+        "or unset it to use the saved one."
+    )
+
+
+def test_an_unanswered_whoami_does_not_reject_the_token() -> None:
+    hub = _hub(raises=_http_error(404), extra={hf.WHOAMI: TimeoutError("slow")})
+    with pytest.raises(hf.RepoMissing) as exc:
+        _failing_preflight(hub, token="hf_maybe")
+    assert exc.value.problem.endswith("or your token can't see it.")
 
 
 def test_a_public_repo_that_failed_to_list_is_a_generic_failure() -> None:
@@ -280,22 +427,28 @@ def test_a_public_repo_that_failed_to_list_is_a_generic_failure() -> None:
     [
         urllib.error.URLError("no network"),
         TimeoutError("timed out"),
-        _http_error(500),
         http.client.IncompleteRead(b""),  # a truncated body: not an OSError
     ],
 )
-def test_an_unreachable_hub_is_a_generic_failure(failure: BaseException) -> None:
-    with pytest.raises(FriendlyError) as exc:
+def test_an_unreachable_hub_is_hub_unreachable(failure: BaseException) -> None:
+    with pytest.raises(hf.HubUnreachable) as exc:
         _failing_preflight(_hub(raises=failure))
-    assert not isinstance(exc.value, hf.GatedRepo)
-    assert "Could not list" in exc.value.problem
+    assert exc.value.problem == "Couldn't reach Hugging Face to check 'meta-llama/Llama-3.2-1B'."
+    assert exc.value.fix == "Check your internet connection and try again."
 
 
-def test_an_unreadable_hub_answer_is_a_generic_failure() -> None:
-    garbled = _hub(reply=FakeResponse(b"<html>rate limited</html>"))
+@pytest.mark.parametrize("code", [429, 500, 503])
+def test_another_hub_status_is_a_generic_failure(code: int) -> None:
     with pytest.raises(FriendlyError) as exc:
-        _failing_preflight(garbled)
+        _failing_preflight(_hub(raises=_http_error(code)), token="hf_any")
+    assert type(exc.value) is FriendlyError
     assert "Could not list" in exc.value.problem
+
+
+def test_an_unreadable_hub_answer_is_hub_unreachable() -> None:
+    garbled = _hub(reply=FakeResponse(b"<html>rate limited</html>"))
+    with pytest.raises(hf.HubUnreachable):
+        _failing_preflight(garbled)
 
 
 def test_cli_wording_alone_never_classifies() -> None:
@@ -305,11 +458,33 @@ def test_cli_wording_alone_never_classifies() -> None:
     assert "Could not list" in exc.value.problem
 
 
+def test_weight_file_prefers_weights_and_skips_readme() -> None:
+    assert hf.weight_file(("README.md", ".gitattributes", "a.gguf")) == "a.gguf"
+    assert hf.weight_file(("README.md", "config.json")) == "config.json"
+    assert hf.weight_file(("README.md",)) is None
+    assert hf.weight_file(()) is None
+
+
+def test_token_valid_asks_whoami_with_the_token_in_an_unredirected_header() -> None:
+    def hub(answer: Response | BaseException) -> FakeSystem:
+        return FakeSystem(urls=routes({hf.WHOAMI: answer}))
+
+    sys = hub(FakeResponse(b"{}"))
+    assert hf.token_valid("hf_x", sys=sys) is True
+    assert sys.requested[0].unredirected_hdrs["Authorization"] == "Bearer hf_x"
+    assert "Authorization" not in sys.requested[0].headers
+    assert sys.request_timeouts == [5]
+    assert hf.token_valid("hf_x", sys=hub(_http_error(401))) is False
+    assert hf.token_valid("hf_x", sys=hub(urllib.error.URLError("down"))) is None
+    assert hf.token_valid("hf_x", sys=hub(_http_error(500))) is None
+
+
 def test_the_token_travels_as_a_header_only() -> None:
-    hub = _hub({"gated": "manual"})
-    with pytest.raises(hf.GatedRepo):
+    hub = _hub({"gated": "manual", "siblings": _SIBLINGS}, extra=_token(valid=False))
+    with pytest.raises(hf.TokenRejected):
         _failing_preflight(hub, token="hf_secret")
     request = hub.requested[0]
+    assert request.full_url == _HUB_MODEL
     assert request.get_header("Authorization") == "Bearer hf_secret"
     assert "hf_secret" not in request.full_url
     # Unredirected: urllib copies `headers` onto a 30x hop, wherever it points.
@@ -479,3 +654,91 @@ def test_token_prompt_without_a_terminal_skips(isolated_home: Path) -> None:
 
     assert hf.ask_token(ui=FakeUI(reader=no_terminal)) == ""
     assert not config.config_path().exists()
+
+
+def _preflight_by_token(
+    monkeypatch: pytest.MonkeyPatch, answers: dict[str, FriendlyError | hf.Preflight]
+) -> list[str]:
+    """`hf.preflight` faked per token: an error is raised, a listing returned."""
+    calls: list[str] = []
+
+    def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
+        calls.append(token)
+        found = answers[token]
+        if isinstance(found, FriendlyError):
+            raise found
+        return found
+
+    monkeypatch.setattr(hf, "preflight", preflight)
+    return calls
+
+
+_LISTED = hf.Preflight(files=("model.safetensors",), total_bytes=1, download_bytes=1)
+
+
+def test_rejected_saved_token_is_asked_again_once(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    calls = _preflight_by_token(
+        monkeypatch, {"hf_old": hf.token_rejected(from_env=False), "hf_new": _LISTED}
+    )
+    ui = FakeUI(answers=["hf_new"])
+    pre, token, now = acquire.preflight_with_token(
+        "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=ui
+    )
+    assert (pre, token, calls) == (_LISTED, "hf_new", ["hf_old", "hf_new"])
+    assert now.hf_token == "hf_new"
+    assert config.load().hf_token == "hf_new"
+    assert len(ui.asked) == 1
+
+
+def test_rejected_saved_token_and_empty_answer_reraises_the_rejection(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    _preflight_by_token(monkeypatch, {"hf_old": hf.token_rejected(from_env=False)})
+    with pytest.raises(hf.TokenRejected):
+        acquire.preflight_with_token(
+            "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=FakeUI(answers=[""])
+        )
+    assert not config.config_path().exists()
+
+
+def _never_asked(*a: Any, **k: Any) -> str:
+    raise AssertionError("the token prompt must not appear")
+
+
+def test_rejected_env_token_is_never_prompted(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    _preflight_by_token(monkeypatch, {"hf_env": hf.token_rejected(from_env=False)})
+    with pytest.raises(hf.TokenRejected) as exc:
+        acquire.preflight_with_token(
+            "x/y",
+            config.Config(),
+            sys=FakeSystem(environ={"HF_TOKEN": "hf_env"}),
+            ui=FakeUI(reader=_never_asked),
+        )
+    assert exc.value.problem == "Hugging Face rejected the token in HF_TOKEN."
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: hf.licence_not_accepted("x/y"),
+        lambda: hf.repo_missing("x/y", token_sent=True),
+        lambda: hf.hub_unreachable("x/y"),
+    ],
+)
+def test_licence_not_accepted_is_never_prompted(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, make: Callable[[], FriendlyError]
+) -> None:
+    """A token can't help these: whatever the Hub said is the answer, with no prompt."""
+    error = make()
+    _preflight_by_token(monkeypatch, {"hf_valid": error})
+    with pytest.raises(type(error)):
+        acquire.preflight_with_token(
+            "x/y",
+            config.Config(hf_token="hf_valid"),
+            sys=FakeSystem(),
+            ui=FakeUI(reader=_never_asked),
+        )

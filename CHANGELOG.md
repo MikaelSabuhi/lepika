@@ -18,6 +18,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   name and what it accepts, instead of silently changing behaviour (`mode = "sever"`
   ran Express; `exposed = "no"` counted as yes). A file written by a newer LePika is
   refused with an upgrade hint, and any model name now saves and reloads intact.
+- `lepika model add hf.co/…` for a gated, private or mistyped repo no longer shows
+  Ollama's 'realm host … does not match original host' error; it says what is wrong
+  and how to fix it.
 - A gated Hugging Face repo asks for a token again. Newer `hf` releases word the
   refusal differently, so LePika now asks the Hub's model API why a listing failed
   instead of reading the CLI's error text.

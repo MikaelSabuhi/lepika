@@ -286,6 +286,41 @@ def _gated_with_token(repo: str, token: str, files: Sequence[str], *, sys: Syste
     return _generic_failure(repo)
 
 
+def _model_info(repo: str, token: str, *, sys: System) -> tuple[int | None, dict[str, Any]]:
+    """The Hub model API's status for the repo, and its JSON body ({} on an error).
+
+    Raises HubUnreachable when there is no usable answer.
+    """
+    try:
+        with sys.open_url(gguf.hub_request(repo, token), timeout=gguf.TIMEOUT) as response:
+            status = getattr(response, "status", None)
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    # Unreachable, timed out, a truncated or garbled reply (HTTPException is not an
+    # OSError, and urllib re-raises it unwrapped), or a body that is not JSON.
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise hub_unreachable(repo) from exc
+    return status, payload if isinstance(payload, dict) else {}
+
+
+def restricted(repo: str, token: str, *, sys: System) -> bool:
+    """Is the repo closed to an anonymous download — gated, private, or unseen?
+
+    Asked anonymously whatever `token` is: the question is how the repo looks to
+    everyone. A 401/404 is a missing or private repo; with a token that may be one
+    it can see, so the token flow decides, and without one it is the answer.
+    """
+    status, payload = _model_info(repo, "", sys=sys)
+    if status == 200:
+        return bool(payload.get("gated")) or bool(payload.get("private"))
+    if status in (401, 404):
+        if token:
+            return True
+        raise repo_missing(repo, token_sent=False)
+    return False
+
+
 def _listing_failure(repo: str, token: str, *, sys: System) -> FriendlyError:
     """Why `hf` could not list the repo, asked of the Hub itself.
 
@@ -297,28 +332,19 @@ def _listing_failure(repo: str, token: str, *, sys: System) -> FriendlyError:
     gated repo a HEAD of a weight file says whether its licence is accepted. Any other
     status is the generic failure; no answer at all is an unreachable Hub.
     """
-    status: int | None
-    gated = False
-    files: list[str] = []
     try:
-        with sys.open_url(gguf.hub_request(repo, token), timeout=gguf.TIMEOUT) as response:
-            status = getattr(response, "status", None)
-            payload = json.loads(response.read().decode("utf-8"))
-        if isinstance(payload, dict):
-            gated = bool(payload.get("gated"))
-            siblings = payload.get("siblings")
-            if isinstance(siblings, list):
-                files = [
-                    s["rfilename"]
-                    for s in siblings
-                    if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
-                ]
-    except urllib.error.HTTPError as exc:
-        status = exc.code
-    # Unreachable, timed out, a truncated or garbled reply (HTTPException is not an
-    # OSError, and urllib re-raises it unwrapped), or a body that is not JSON.
-    except (OSError, http.client.HTTPException, ValueError):
-        return hub_unreachable(repo)
+        status, payload = _model_info(repo, token, sys=sys)
+    except HubUnreachable as exc:
+        return exc
+    gated = bool(payload.get("gated"))
+    files: list[str] = []
+    siblings = payload.get("siblings")
+    if isinstance(siblings, list):
+        files = [
+            s["rfilename"]
+            for s in siblings
+            if isinstance(s, dict) and isinstance(s.get("rfilename"), str)
+        ]
     if (status == 200 and gated) or status == 403:
         if not token:
             return gated_repo(repo)

@@ -464,6 +464,62 @@ def test_cli_wording_alone_never_classifies() -> None:
     assert "Could not list" in exc.value.problem
 
 
+def _model_api(answer: Response | BaseException) -> FakeSystem:
+    return FakeSystem(urls=routes({_HUB_MODEL: answer}))
+
+
+def _json(payload: Any) -> FakeResponse:
+    return FakeResponse(json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize(
+    ("payload", "token", "expected"),
+    [
+        ({"gated": "manual"}, "", True),
+        ({"gated": "auto"}, "hf_x", True),
+        ({"private": True}, "", True),
+        ({"gated": False, "private": False}, "", False),
+        ({"gated": False, "private": False}, "hf_x", False),
+    ],
+)
+def test_restricted_reads_gated_and_private(payload: Any, token: str, expected: bool) -> None:
+    sys = _model_api(_json(payload))
+    assert hf.restricted("meta-llama/Llama-3.2-1B", token, sys=sys) is expected
+    # One anonymous request: the question is how the repo looks to everyone.
+    assert [r.full_url for r in sys.requested] == [_HUB_MODEL]
+    assert sys.requested[0].get_header("Authorization") is None
+    assert sys.request_timeouts == [5]
+
+
+@pytest.mark.parametrize("code", [401, 404])
+def test_restricted_missing_without_a_token_is_repo_missing(code: int) -> None:
+    with pytest.raises(hf.RepoMissing) as exc:
+        hf.restricted("meta-llama/Llama-3.2-1B", "", sys=_model_api(_http_error(code)))
+    assert (
+        exc.value.problem == "'meta-llama/Llama-3.2-1B' is not on Hugging Face, or it is private."
+    )
+
+
+@pytest.mark.parametrize("code", [401, 404])
+def test_restricted_missing_with_a_token_is_restricted(code: int) -> None:
+    sys = _model_api(_http_error(code))
+    assert hf.restricted("meta-llama/Llama-3.2-1B", "hf_x", sys=sys) is True
+    assert sys.requested[0].get_header("Authorization") is None
+
+
+@pytest.mark.parametrize(
+    "failure", [urllib.error.URLError("no network"), http.client.IncompleteRead(b"")]
+)
+def test_restricted_unanswered_is_hub_unreachable(failure: BaseException) -> None:
+    with pytest.raises(hf.HubUnreachable):
+        hf.restricted("meta-llama/Llama-3.2-1B", "hf_x", sys=_model_api(failure))
+
+
+@pytest.mark.parametrize("code", [403, 429, 500])
+def test_restricted_another_status_is_not_restricted(code: int) -> None:
+    assert hf.restricted("meta-llama/Llama-3.2-1B", "", sys=_model_api(_http_error(code))) is False
+
+
 def test_weight_file_prefers_weights_and_skips_readme() -> None:
     assert hf.weight_file(("README.md", ".gitattributes", "a.gguf")) == "a.gguf"
     assert hf.weight_file(("README.md", "config.json")) == "config.json"

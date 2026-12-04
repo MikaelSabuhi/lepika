@@ -102,16 +102,8 @@ def import_repo(
     pre, token, cfg = preflight_with_token(repo, cfg, sys=sys, ui=ui)
     if pre.has_gguf and not pre.has_safetensors:
         # A GGUF build typed without `hf.co/`: Ollama pulls those itself.
-        gguf = models.parse_model_ref(f"hf.co/{repo}")
-        engine.pull_model(
-            cfg.engine_url,
-            gguf,
-            key=cfg.engine_key,
-            managed=cfg.engine_managed,
-            sys=sys,
-            ui=ui,
-        )
-        return cfg, gguf.raw
+        built = models.parse_model_ref(f"hf.co/{repo}")
+        return _pull_gguf(info, cfg, built, quant, listed=True, sys=sys, ui=ui)
     if not pre.has_safetensors:
         raise FriendlyError(
             f"'{repo}' has no safetensors or GGUF weights.",
@@ -285,6 +277,38 @@ def acquire(
     """
     if ref.kind == "hf_repo":
         return import_repo(info, cfg, ref, quant=quant, sys=sys, ui=ui)
+    if ref.kind == "hf_gguf":
+        return _pull_gguf(info, cfg, ref, quant, sys=sys, ui=ui)
+    engine.pull_model(
+        cfg.engine_url,
+        ref,
+        key=cfg.engine_key,
+        managed=cfg.engine_managed,
+        sys=sys,
+        ui=ui,
+    )
+    return cfg, ref.raw
+
+
+def _pull_gguf(
+    info: Machine,
+    cfg: config.Config,
+    ref: ModelRef,
+    quant: str,
+    *,
+    listed: bool = False,
+    sys: System,
+    ui: UI,
+) -> tuple[config.Config, str | None]:
+    """Pull an `hf.co/…` ref; when Ollama refuses, find out why (rule 4).
+
+    Returns like `acquire`. A public repo's refusal is Ollama's own; a restricted
+    one goes through the token flow, and its listing decides what happens next.
+    `listed`: the file list already called it GGUF, so a NotGGUF is not imported —
+    `import_repo` would list it again and land back here.
+    """
+    # `hf.co/<org>/<repo>:tag` — the tag is Ollama's, not part of the repo id.
+    repo, _tag = gguf.split_tag(ref.raw)
     try:
         engine.pull_model(
             cfg.engine_url,
@@ -295,19 +319,45 @@ def acquire(
             ui=ui,
         )
     except engine.NotGGUF:
-        if ref.kind != "hf_gguf" or not serving.import_allowed(cfg, info):
+        if listed or not serving.import_allowed(cfg, info):
             raise
-        # `hf.co/<org>/<repo>:tag` — the tag is Ollama's, not part of the repo id.
-        repo, _tag = gguf.split_tag(ref.raw)
-        ui.say(f"{escape(ref.raw)} ships full weights — importing it into Ollama instead.")
-        return import_repo(info, cfg, models.parse_model_ref(repo), quant=quant, sys=sys, ui=ui)
-    if ref.kind == "hf_gguf" and cfg.engine_managed:
+        return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
+    except engine.PullRefused as exc:
+        if not hf.restricted(repo, hf.token_for(cfg, sys=sys), sys=sys):
+            raise
+        pre, _token, cfg = preflight_with_token(repo, cfg, sys=sys, ui=ui)
+        if not pre.has_gguf and pre.has_safetensors:
+            # Ollama could not open the repo, so it never saw the format: a gated
+            # safetensors repo lands here, not in NotGGUF.
+            if not serving.import_allowed(cfg, info):
+                raise
+            return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
+        raise FriendlyError(
+            f"'{repo}' is gated — Ollama can't pull it directly.",
+            "Pick an ungated GGUF build for now.",
+        ) from exc
+    if cfg.engine_managed:
         # Registry models are Ollama-curated; only hf.co pulls carry community
         # templates — sometimes stripped of their tool handling, which turns every
         # request that carries tools into a 400. A managed engine only: `ollama
         # create` cannot send a remote engine's key (rule 9: not ours to fix).
         _ensure_tools(cfg, ref.raw, sys=sys, ui=ui)
     return cfg, ref.raw
+
+
+def _import_instead(
+    info: Machine,
+    cfg: config.Config,
+    ref: ModelRef,
+    repo: str,
+    quant: str,
+    *,
+    sys: System,
+    ui: UI,
+) -> tuple[config.Config, str | None]:
+    """An `hf.co/…` ref that turned out to be full weights: import the repo instead."""
+    ui.say(f"{escape(ref.raw)} ships full weights — importing it into Ollama instead.")
+    return import_repo(info, cfg, models.parse_model_ref(repo), quant=quant, sys=sys, ui=ui)
 
 
 def _ensure_tools(cfg: config.Config, name: str, *, sys: System, ui: UI) -> None:

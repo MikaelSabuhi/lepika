@@ -269,6 +269,43 @@ def test_pull_of_full_weight_hf_repo_says_use_a_gguf_build() -> None:
     assert isinstance(exc.value, FriendlyError)
 
 
+_REALM = 'pull model manifest: realm host "huggingface.co" does not match original host "hf.co"'
+
+
+def _pull(ref: ModelRef, sys: FakeSystem) -> None:
+    engine.pull_model("http://x", ref, sys=sys, ui=FakeUI())
+
+
+def test_an_hf_pull_refused_by_the_engine_is_pull_refused() -> None:
+    """What a gated, private or missing hf.co repo gets from Ollama — decided by the
+    error event and the ref's kind, never by the wording."""
+    refused = json.dumps({"error": _REALM}).encode()
+    hf_ref = ModelRef("hf.co/a/b-GGUF", "hf_gguf")
+    with pytest.raises(engine.PullRefused) as exc:
+        _pull(hf_ref, serving("/api/pull", refused))
+    assert isinstance(exc.value, FriendlyError)
+    assert "hf.co/a/b-GGUF" in exc.value.problem
+    assert "GGUF" in exc.value.fix
+
+    with pytest.raises(FriendlyError) as plain:
+        _pull(ModelRef("nope:1b", "ollama"), serving("/api/pull", refused))
+    assert not isinstance(plain.value, engine.PullRefused)
+
+    not_gguf = json.dumps({"error": "Repository is not GGUF"}).encode()
+    with pytest.raises(engine.NotGGUF):
+        _pull(hf_ref, serving("/api/pull", not_gguf))
+
+    dropped = answering({"/api/pull": FakeResponse(fails=TimeoutError("timed out"))})
+    with pytest.raises(FriendlyError) as cut:
+        _pull(hf_ref, dropped)
+    assert not isinstance(cut.value, engine.PullRefused)
+
+    early = serving("/api/pull", json.dumps({"status": "pulling manifest"}).encode())
+    with pytest.raises(FriendlyError) as ended:
+        _pull(hf_ref, early)
+    assert not isinstance(ended.value, engine.PullRefused)
+
+
 def test_version_reads_api_version() -> None:
     body = json.dumps({"version": "0.33.0"}).encode()
     assert engine.version("http://x", sys=serving("/api/version", body)) == "0.33.0"

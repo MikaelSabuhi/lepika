@@ -148,7 +148,15 @@ class NotGGUF(FriendlyError):
     """
 
 
-def _pull_failed(ref: ModelRef, detail: str) -> FriendlyError:
+class PullRefused(FriendlyError):
+    """The engine said no to an `hf.co/…` pull, for a reason other than the format.
+
+    Ollama gives a gated, private and missing repo the same opaque error, so the
+    caller asks the Hub which one it is: decided by the event, never its wording.
+    """
+
+
+def _pull_failed(ref: ModelRef, detail: str, *, refused: bool = False) -> FriendlyError:
     if "not gguf" in detail.lower():
         # Ollama's refusal for a safetensors repo (`hf.co/Qwen/Qwen3.8-27B`): the
         # URL is right and the network is fine, so the generic hint would send the
@@ -159,7 +167,8 @@ def _pull_failed(ref: ModelRef, detail: str) -> FriendlyError:
             f"Use a GGUF build of it instead — look for {repo}-GGUF on Hugging Face "
             f"and pass that, e.g. hf.co/<org>/{repo}-GGUF.",
         )
-    return FriendlyError(
+    kind = PullRefused if refused and ref.kind == "hf_gguf" else FriendlyError
+    return kind(
         f"Failed to pull model '{ref.raw}': {detail}",
         "Check the model name/URL — e.g. qwen3:8b or hf.co/<org>/<repo>-GGUF — "
         "and your internet connection.",
@@ -199,7 +208,7 @@ def pull_model(
                     continue
                 event = json.loads(line)
                 if "error" in event:
-                    raise _pull_failed(ref, str(event["error"]))
+                    raise _pull_failed(ref, str(event["error"]), refused=True)
                 if "total" in event:
                     report(int(event.get("completed", 0)), int(event["total"]))
                 if event.get("status") == "success":

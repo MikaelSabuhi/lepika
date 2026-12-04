@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from lepika.system import System
@@ -18,6 +18,8 @@ _QUANT = re.compile(
     re.IGNORECASE,
 )
 _SHARD = re.compile(r"-\d{5}-of-\d{5}$")
+# What Ollama accepts as a tag; a stem outside it would make a pull fail on its name.
+_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}")
 # Not chat models: vision projectors, importance matrices, speculative-decoding drafts.
 _SKIP_PREFIXES = ("mmproj", "imatrix", "mtp-")
 _UNQUANTIZED = frozenset({"BF16", "F16", "F32"})
@@ -34,6 +36,8 @@ class Unavailable(Exception):
 class Build:
     quant: str
     size_bytes: int
+    # Repo-relative paths that make up the build, shards in order.
+    files: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def size_gb(self) -> float:
@@ -45,16 +49,18 @@ class Build:
 
 
 def parse_builds(payload: Any) -> list[Build]:
-    """Every GGUF build in a Hub model listing — shards summed, one row per quant.
+    """Every GGUF build in a Hub model listing — shards summed, one row per tag.
 
     Shards may sit in a folder named after their quant (`BF16/…-00001-of-00002.gguf`);
     any other folder is skipped, because Ollama resolves a tag against the root.
-    A root-level file beats a folder twin of the same quant.
+    A root-level file beats a folder twin of the same quant. A root-level, unsharded
+    file whose stem carries no recognisable quant is a build named by its stem, which
+    the Hub resolves as a tag — when the stem is a valid Ollama tag.
     """
     if not isinstance(payload, dict) or not isinstance(payload.get("siblings"), list):
         raise Unavailable("not a model listing")
-    root: dict[str, int] = {}
-    nested: dict[str, int] = {}
+    root: dict[str, tuple[int, list[str]]] = {}
+    nested: dict[str, tuple[int, list[str]]] = {}
     for entry in payload["siblings"]:
         if not isinstance(entry, dict):
             continue
@@ -65,16 +71,22 @@ def parse_builds(payload: Any) -> list[Build]:
         lower = base.lower()
         if not lower.endswith(".gguf") or lower.startswith(_SKIP_PREFIXES):
             continue
-        match = _QUANT.search(_SHARD.sub("", base[: -len(".gguf")]))
-        if match is None:
+        stem = base[: -len(".gguf")]
+        match = _QUANT.search(_SHARD.sub("", stem))
+        if match is not None:
+            quant = match.group(1)
+        elif not folder and _TAG.fullmatch(stem) and not _SHARD.search(stem):
+            quant = stem
+        else:
             continue
-        quant = match.group(1)
         if folder and folder.lower() != quant.lower():
             continue
         bucket = nested if folder else root
-        bucket[quant] = bucket.get(quant, 0) + size
+        total, files = bucket.get(quant, (0, []))
+        bucket[quant] = (total + size, [*files, name])
     merged = {**nested, **root}
-    return sorted((Build(q, s) for q, s in merged.items()), key=lambda b: b.size_bytes)
+    builds = (Build(q, s, tuple(sorted(f))) for q, (s, f) in merged.items())
+    return sorted(builds, key=lambda b: b.size_bytes)
 
 
 def split_tag(raw: str) -> tuple[str, str]:
@@ -159,11 +171,14 @@ def recommend(builds: list[Build], gpu_gb: float, ram_gb: float) -> Build | None
     """The largest quantized build in the best tier that has one; None when nothing runs.
 
     F16/BF16/F32 are never recommended: on a consumer GPU they cost twice the memory
-    of Q8_0 for no visible difference in a chat.
+    of Q8_0 for no visible difference in a chat. A build named by its file stem says
+    nothing about its quantization, so it competes only when no build has a quant.
     """
+    named = [b for b in builds if _QUANT.search(b.quant)]
+    candidates = named or builds
     wanted: tuple[Tier, ...] = ("gpu", "mixed", "cpu")
     for t in wanted:
-        fitting = [b for b in builds if b.quantized and tier(b, gpu_gb, ram_gb) == t]
+        fitting = [b for b in candidates if b.quantized and tier(b, gpu_gb, ram_gb) == t]
         if fitting:
             return max(fitting, key=lambda b: b.size_bytes)
     return None

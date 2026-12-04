@@ -82,14 +82,67 @@ def test_parse_builds_reads_the_quant_from_the_stem(name: str, quant: str) -> No
     assert quants(gguf.parse_builds({"siblings": [{"rfilename": name, "size": 1}]})) == [quant]
 
 
-def test_parse_builds_skips_files_with_no_recognisable_quant() -> None:
+def test_parse_builds_skips_projectors_and_non_gguf_files_whatever_their_name() -> None:
     payload = {
         "siblings": [
-            {"rfilename": "model.gguf", "size": 1},
+            {"rfilename": "mmproj-model.gguf", "size": 1},  # no quant in the stem either
+            {"rfilename": ".gguf", "size": 1},  # an empty stem is no tag
             {"rfilename": "x-Q4_K_M.bin", "size": 1},
         ]
     }
     assert gguf.parse_builds(payload) == []
+
+
+MIX = {
+    "siblings": [
+        {"rfilename": ".gitattributes", "size": 10},
+        {"rfilename": "Qwen4-35B-A3B-abliterated-Mix-31G.gguf", "size": 31_000_000_000},
+        {"rfilename": "Qwen4-35B-A3B-abliterated-Mix-33G.gguf", "size": 33_000_000_000},
+        {"rfilename": "README.md", "size": 5},
+    ]
+}
+
+
+def test_an_unrecognised_stem_is_a_build_named_by_its_stem() -> None:
+    builds = gguf.parse_builds(MIX)
+    assert [(b.quant, b.size_bytes, b.files) for b in builds] == [
+        (
+            "Qwen4-35B-A3B-abliterated-Mix-31G",
+            31_000_000_000,
+            ("Qwen4-35B-A3B-abliterated-Mix-31G.gguf",),
+        ),
+        (
+            "Qwen4-35B-A3B-abliterated-Mix-33G",
+            33_000_000_000,
+            ("Qwen4-35B-A3B-abliterated-Mix-33G.gguf",),
+        ),
+    ]
+
+
+def test_unrecognised_shards_and_folder_files_stay_skipped() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "big-Mix-00001-of-00002.gguf", "size": 1},
+            {"rfilename": "big-Mix-00002-of-00002.gguf", "size": 1},
+            {"rfilename": "extra/odd-name.gguf", "size": 1},
+        ]
+    }
+    assert gguf.parse_builds(payload) == []
+
+
+def test_a_build_lists_its_files_shards_in_order() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "BF16/m-BF16-00002-of-00002.gguf", "size": 2},
+            {"rfilename": "BF16/m-BF16-00001-of-00002.gguf", "size": 3},
+            {"rfilename": "m-Q4_K_M.gguf", "size": 1},
+        ]
+    }
+    builds = {b.quant: b.files for b in gguf.parse_builds(payload)}
+    assert builds == {
+        "Q4_K_M": ("m-Q4_K_M.gguf",),
+        "BF16": ("BF16/m-BF16-00001-of-00002.gguf", "BF16/m-BF16-00002-of-00002.gguf"),
+    }
 
 
 def test_parse_builds_skips_malformed_entries() -> None:
@@ -234,3 +287,43 @@ def test_recommend_nothing_when_nothing_runs() -> None:
     assert gguf.recommend([gguf.Build("Q8_0", int(30e9))], gpu_gb=8.0, ram_gb=16.0) is None
     assert gguf.recommend([gguf.Build("F16", int(4e9))], gpu_gb=8.0, ram_gb=16.0) is None
     assert gguf.recommend([], gpu_gb=8.0, ram_gb=16.0) is None
+
+
+def test_a_stem_that_is_not_a_valid_tag_is_skipped() -> None:
+    payload = {
+        "siblings": [
+            {"rfilename": "model v2.gguf", "size": 1},  # space
+            {"rfilename": "model+mix.gguf", "size": 1},
+            {"rfilename": "-model.gguf", "size": 1},  # a tag cannot start with "-"
+            {"rfilename": "m" * 81 + ".gguf", "size": 1},  # over Ollama's tag length
+        ]
+    }
+    assert gguf.parse_builds(payload) == []
+
+
+def test_a_stem_of_eighty_tag_characters_is_a_build() -> None:
+    stem = "m" * 79 + "."  # dots are fine after the first character
+    payload = {"siblings": [{"rfilename": stem + ".gguf", "size": 1}]}
+    assert quants(gguf.parse_builds(payload)) == [stem]
+
+
+def test_recommend_picks_a_stem_build_when_the_repo_has_nothing_else() -> None:
+    best = gguf.recommend(gguf.parse_builds(MIX), gpu_gb=48.0, ram_gb=64.0)
+    assert best is not None and best.quant == "Qwen4-35B-A3B-abliterated-Mix-33G"
+
+
+def test_recommend_never_picks_a_stem_build_beside_a_recognised_quant() -> None:
+    def listing(stem_size: float, quant_size: float) -> list[gguf.Build]:
+        payload = {
+            "siblings": [
+                {"rfilename": "model.gguf", "size": int(stem_size)},
+                {"rfilename": "model-Q4_K_M.gguf", "size": int(quant_size)},
+            ]
+        }
+        return gguf.parse_builds(payload)
+
+    # The stem build fits and is the largest: the recognised quant still wins.
+    best = gguf.recommend(listing(12e9, 5e9), gpu_gb=24.0, ram_gb=64.0)
+    assert best is not None and best.quant == "Q4_K_M"
+    # Only the stem build runs: it is not the fallback either.
+    assert gguf.recommend(listing(3e9, 30e9), gpu_gb=0.0, ram_gb=8.0) is None

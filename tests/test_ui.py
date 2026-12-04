@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import getpass
+import inspect
 import io
 import itertools
 import sys
+import warnings
 from typing import Any
 
 import pytest
 from fakes import FakeUI, UnansweredQuestion
 from rich.progress import Progress
 
+from lepika import ui
 from lepika.errors import FriendlyError
 from lepika.ui import UI, NoTerminal, _SpeedColumn
 
@@ -186,3 +190,116 @@ def test_speed_column_shows_a_rate_once_bytes_flow() -> None:
     bar.update(task_id, completed=100)
     bar.update(task_id, completed=300)
     assert _SpeedColumn().render(bar.tasks[0]).plain.endswith("/s")
+
+
+# --- hidden prompts ----------------------------------------------------------------
+
+
+def test_ask_secret_returns_the_stripped_answer_and_hands_over_the_prompt() -> None:
+    seen: list[str] = []
+    answer = UI(secret_reader=lambda p: seen.append(p) or "  hf_x \n").ask_secret("Token")
+    assert answer == "hf_x"
+    assert seen == ["Token"]
+
+
+def test_ask_secret_passes_none_through() -> None:
+    assert UI(secret_reader=lambda p: None).ask_secret("Token") is None
+
+
+def test_ask_secret_without_a_reader_uses_read_secret_at_call_time(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ui, "read_secret", lambda p: f" {p}-answer ")
+    assert UI().ask_secret("Token") == "Token-answer"
+
+
+def _warning_getpass(state: dict[str, bool]) -> Any:
+    """A getpass that, like `fallback_getpass`, warns before it reads."""
+
+    def fake(prompt: str = "Password: ", stream: Any = None) -> str:
+        warnings.warn("x", getpass.GetPassWarning, stacklevel=2)
+        state["read_called"] = True
+        return "leak"
+
+    return fake
+
+
+def test_read_secret_refuses_before_the_fallback_reads(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = {"read_called": False}
+    monkeypatch.setattr(ui.getpass, "getpass", _warning_getpass(state))
+    assert ui.read_secret("Token") is None
+    assert state["read_called"] is False
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+
+
+def test_read_secret_refuses_even_when_warnings_are_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = {"read_called": False}
+    monkeypatch.setattr(ui.getpass, "getpass", _warning_getpass(state))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert ui.read_secret("Token") is None
+    assert state["read_called"] is False
+
+
+def test_read_secret_treats_eof_as_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    def eof(prompt: str = "Password: ", stream: Any = None) -> str:
+        raise EOFError
+
+    monkeypatch.setattr(ui.getpass, "getpass", eof)
+    assert ui.read_secret("Token") == ""
+
+
+def test_read_secret_asks_getpass_with_the_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompts: list[str] = []
+
+    def fake(prompt: str = "Password: ", stream: Any = None) -> str:
+        prompts.append(prompt)
+        return " hf_x "
+
+    monkeypatch.setattr(ui.getpass, "getpass", fake)
+    assert ui.read_secret("Token") == " hf_x "
+    assert prompts == ["Token: "]
+
+
+@pytest.mark.parametrize("stdin", [io.StringIO("hf_x\n"), None], ids=["piped", "absent"])
+def test_read_secret_on_windows_needs_a_console(
+    monkeypatch: pytest.MonkeyPatch, stdin: io.StringIO | None
+) -> None:
+    def must_not_run(prompt: str = "Password: ", stream: Any = None) -> str:
+        pytest.fail("getpass was asked with no console to read from")
+
+    monkeypatch.setattr(ui._sys, "platform", "win32")
+    monkeypatch.setattr(ui._sys, "stdin", stdin)
+    monkeypatch.setattr(ui.getpass, "getpass", must_not_run)
+    assert ui.read_secret("Token") is None
+
+
+def test_fallback_getpass_warns_before_it_prints_or_reads() -> None:
+    source = inspect.getsource(getpass.fallback_getpass)
+    assert source.index("warnings.warn(") < source.index("print(") < source.index("_raw_input(")
+
+
+def test_fake_ui_answers_secrets_in_order_and_records_prompts() -> None:
+    fake = FakeUI(secrets=[" hf_a ", None])
+    assert fake.ask_secret("Token") == "hf_a"
+    assert fake.ask_secret("Again") is None
+    assert fake.secret_prompts == ["Token", "Again"]
+    with pytest.raises(UnansweredQuestion):
+        fake.ask_secret("Third")
+
+
+def test_fake_ui_with_no_terminal_has_no_secret_to_read() -> None:
+    fake = FakeUI(secrets=["hf_a"], no_terminal=True)
+    assert fake.ask_secret("Token") is None
+    assert fake.secret_prompts == ["Token"]
+
+
+def test_fake_ui_hands_secrets_to_a_callers_reader() -> None:
+    fake = FakeUI(secret_reader=lambda p: f"{p}!")
+    assert fake.ask_secret("Token") == "Token!"

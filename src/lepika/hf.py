@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from lepika import gguf, log, paths
+from lepika import gguf, log, paths, privacy
 from lepika.config import Config
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -226,10 +226,15 @@ def _size_of(repo: str, name: str, text: str, cache: Path) -> int:
 
 
 def _env(token: str, environ: Mapping[str, str]) -> dict[str, str]:
-    env = dict(environ)
+    env = privacy.base_env("hf", environ)
     if token:
         # The child reads HF_TOKEN; the command line never carries it (rule 11).
         env["HF_TOKEN"] = token
+    else:
+        # Without one the request is anonymous: huggingface_hub would otherwise send
+        # whatever token an earlier `hf auth login` left on this machine. B105: a
+        # switch, not a credential.
+        env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"  # nosec B105
     return env
 
 

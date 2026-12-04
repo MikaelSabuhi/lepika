@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, UnansweredURL, routes
 
-from lepika import config, health, mlx, ollama, paths, serving
+from lepika import config, health, mlx, ollama, paths, privacy, serving
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.paths import logs_dir
@@ -49,6 +49,28 @@ def test_install_ollama_macos_uses_brew() -> None:
     machine = FakeSystem(which={"brew": "/opt/homebrew/bin/brew"})
     ollama.install_ollama(info_for("macos"), sys=machine)
     assert ["brew", "install", "ollama"] in machine.ran
+
+
+def test_every_brew_launch_takes_the_brew_profile() -> None:
+    """No brew call builds an env of its own, so `System` starts each from the brew
+    profile: no analytics, no self-update, no shell tokens."""
+    machine = FakeSystem(
+        which={"brew": "/opt/homebrew/bin/brew"}, stdout={"brew outdated": "ollama\n"}
+    )
+    ollama.install_ollama(info_for("macos"), sys=machine)
+    ollama.upgrade_ollama(info_for("macos"), sys=machine)
+    assert [cmd[:2] for cmd in machine.ran] == [
+        ["brew", "install"],
+        ["brew", "outdated"],
+        ["brew", "upgrade"],
+    ]
+    for cmd, kwargs in zip(machine.ran, machine.ran_kwargs, strict=True):
+        assert kwargs["env"] is None, cmd
+        assert privacy.component_for(cmd) == "brew", cmd
+        env = privacy.enforce(cmd, kwargs["env"], {"HF_TOKEN": "canary", "PATH": "/bin"})
+        assert env["HOMEBREW_NO_ANALYTICS"] == "1", cmd
+        leaked = "HF_TOKEN" in env
+        assert not leaked, "canary leaked"
 
 
 def test_install_ollama_macos_without_brew_gives_download_link() -> None:
@@ -148,7 +170,11 @@ def test_start_ollama_spawns_serve_with_its_log(isolated_home: Path) -> None:
     assert machine.spawned == [
         (
             ["ollama", "serve"],
-            {"HOME": "/h", "OLLAMA_CONTEXT_LENGTH": str(config.DEFAULT_CONTEXT_LENGTH)},
+            {
+                "HOME": "/h",
+                "OLLAMA_NO_CLOUD": "1",
+                "OLLAMA_CONTEXT_LENGTH": str(config.DEFAULT_CONTEXT_LENGTH),
+            },
             logs_dir() / "ollama.log",
         )
     ]
@@ -485,9 +511,9 @@ class Installs(FakeSystem):
         super().__init__(**kwargs)
         self.root = root
 
-    def call(self, cmd: Sequence[str]) -> int:
+    def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
         (self.root / "lib" / "ollama" / "mlx_cuda_v13").mkdir()
-        return super().call(cmd)
+        return super().call(cmd, env=env)
 
 
 def _linux_install(tmp_path: Path, with_mlx: bool = False) -> tuple[Path, dict[str, str]]:
@@ -684,6 +710,13 @@ def test_ollama_env_sets_the_context_length_from_config() -> None:
     env = ollama.ollama_env(16384, environ={"PATH": "/usr/bin"})
     assert env["OLLAMA_CONTEXT_LENGTH"] == "16384"
     assert env["PATH"] == "/usr/bin"
+
+
+def test_ollama_env_has_no_cloud_and_no_shell_token() -> None:
+    env = ollama.ollama_env(16384, {"HF_TOKEN": "canary", "PATH": "/bin"})
+    assert env["OLLAMA_NO_CLOUD"] == "1"
+    leaked = "HF_TOKEN" in env
+    assert not leaked, "canary leaked"
 
 
 def test_ollama_env_lets_the_shell_win() -> None:

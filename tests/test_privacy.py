@@ -58,6 +58,19 @@ def test_every_named_component_has_a_profile() -> None:
     }
 
 
+@pytest.mark.parametrize("component", sorted(privacy.PROFILES))
+def test_a_profiles_forced_values_cannot_be_changed(component: str) -> None:
+    with pytest.raises(TypeError):
+        privacy.PROFILES[component].force["OLLAMA_NO_CLOUD"] = "0"  # type: ignore[index]
+
+
+def test_a_profile_keeps_its_own_copy_of_what_it_forces() -> None:
+    force = {"A": "1"}
+    profile = privacy.Profile(force=force, strip=frozenset(), allow=None)
+    force["A"] = "0"
+    assert profile.force == {"A": "1"}
+
+
 def test_default_strips_tokens() -> None:
     environ = {
         "HF_TOKEN": "c",
@@ -148,8 +161,8 @@ def test_real_system_enforces_every_launch(monkeypatch: pytest.MonkeyPatch, tmp_
             assert not leaked, "canary leaked"
 
 
-def _sources() -> list[Path]:
-    return sorted(SRC.rglob("*.py"))
+def _sources(root: Path = SRC) -> list[Path]:
+    return sorted(root.rglob("*.py"))
 
 
 def _is_environ(node: ast.expr) -> bool:
@@ -158,31 +171,43 @@ def _is_environ(node: ast.expr) -> bool:
     )
 
 
+def _callee(func: ast.expr) -> str | None:
+    if isinstance(func, ast.Name):
+        return func.id
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return None
+
+
 def _shell_env_copies(tree: ast.AST) -> list[int]:
     """Lines that copy the shell's environment wholesale."""
     lines: list[int] = []
     for node in ast.walk(tree):
+        copied: list[ast.expr] = []
         if isinstance(node, ast.Call):
-            func = node.func
-            # `dict(environ)` and `environ.copy()`.
-            if isinstance(func, ast.Name) and func.id == "dict" and len(node.args) == 1:
-                copied = node.args[0]
-            elif isinstance(func, ast.Attribute) and func.attr == "copy":
-                copied = func.value
-            else:
-                copied = None
-            if copied is not None and _is_environ(copied):
-                lines.append(node.lineno)
-            lines.extend(
-                kw.value.lineno for kw in node.keywords if kw.arg == "env" and _is_environ(kw.value)
-            )
+            callee = _callee(node.func)
+            # `dict(environ)` and `copy.copy(environ)`.
+            if callee in {"dict", "copy", "deepcopy"}:
+                copied += node.args[:1]
+            # `environ.copy()`.
+            if isinstance(node.func, ast.Attribute) and callee == "copy":
+                copied.append(node.func.value)
+            # `dict(**environ)`.
+            copied += [kw.value for kw in node.keywords if kw.arg is None]
+            # `run(cmd, env=environ)` hands the child the shell's own mapping.
+            copied += [kw.value for kw in node.keywords if kw.arg == "env"]
         elif isinstance(node, ast.Dict):
             # `{**environ}` is a key of None whose value is the mapping unpacked.
-            lines.extend(
-                value.lineno
-                for key, value in zip(node.keys, node.values, strict=True)
-                if key is None and _is_environ(value)
-            )
+            copied += [
+                value for key, value in zip(node.keys, node.values, strict=True) if key is None
+            ]
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            # `environ | {...}` and `{...} | environ`.
+            copied += [node.left, node.right]
+        elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
+            # `env |= environ`.
+            copied.append(node.value)
+        lines.extend(expr.lineno for expr in copied if _is_environ(expr))
     return lines
 
 
@@ -195,24 +220,50 @@ def test_the_shell_env_guard_recognises_every_copy() -> None:
             "{**sys.environ, 'A': '1'}",
             "run(cmd, env=os.environ)",
             "run(cmd, env=environ)",
+            "dict(**os.environ)",
+            "dict(**environ)",
+            "os.environ | {'A': '1'}",
+            "environ | {'A': '1'}",
+            "{'A': '1'} | os.environ",
+            "copy.copy(os.environ)",
+            "copy.deepcopy(environ)",
+            "env |= os.environ",
             "dict(env)",
             "os.environ.get('X')",
+            "env | {'A': '1'}",
+            "copy.copy(env)",
+            "dict(**env)",
         ]
     )
-    assert _shell_env_copies(ast.parse(source)) == [1, 2, 3, 4, 5, 6]
+    assert sorted(_shell_env_copies(ast.parse(source))) == list(range(1, 15))
 
 
-@pytest.mark.xfail(strict=True, reason="Task 3 migrates the sites")
+# The modules that may copy the shell's environment: the table itself, and the
+# boundary that hands it over. Matched by path under the package, so a module of the
+# same name in a subpackage is checked like any other.
+_MAY_COPY_ENV = {"privacy.py", "system.py"}
+
+
+def _shell_env_offenders(root: Path) -> list[str]:
+    return [
+        f"{path.relative_to(root).as_posix()}:{line}"
+        for path in _sources(root)
+        if path.relative_to(root).as_posix() not in _MAY_COPY_ENV
+        for line in _shell_env_copies(ast.parse(path.read_text(encoding="utf-8")))
+    ]
+
+
+def test_the_shell_env_guard_exempts_by_path_not_by_name(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    for name in ("privacy.py", "system.py", "sub/privacy.py", "sub/system.py"):
+        (tmp_path / name).write_text("env = dict(os.environ)\n", encoding="utf-8")
+    assert _shell_env_offenders(tmp_path) == ["sub/privacy.py:1", "sub/system.py:1"]
+
+
 def test_no_shell_env_copies_outside_privacy() -> None:
     # Every child's environment comes from `privacy`: a module that copies the shell's
     # own would hand a child whatever tokens and proxies the user's shell carries.
-    exempt = {"privacy.py", "system.py"}
-    offenders = [
-        f"{path.relative_to(SRC.parent)}:{line}"
-        for path in _sources()
-        if path.name not in exempt
-        for line in _shell_env_copies(ast.parse(path.read_text(encoding="utf-8")))
-    ]
+    offenders = _shell_env_offenders(SRC)
     assert not offenders, "shell environment copied outside privacy.py: " + ", ".join(offenders)
 
 
@@ -236,7 +287,7 @@ def test_only_proc_and_system_import_subprocess() -> None:
     # `hf.py` imports it for the `CompletedProcess` annotation only.
     allowed = {"proc.py", "system.py", "hf.py"}
     importers = {
-        path.name
+        path.relative_to(SRC).as_posix()
         for path in _sources()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
         if "subprocess" in _imported(node)

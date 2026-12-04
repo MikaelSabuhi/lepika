@@ -193,8 +193,28 @@ def test_preflight_is_a_pure_read_with_the_token_in_the_environment_only() -> No
     seen = sys.ran_kwargs
     assert seen[0]["log"] is False
     assert seen[0]["check"] is False
-    assert seen[0]["env"] == {"PATH": "/bin", "HF_TOKEN": "hf_secret"}
+    assert seen[0]["env"] == {
+        "PATH": "/bin",
+        "HF_TOKEN": "hf_secret",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+        "HF_HUB_DISABLE_UPDATE_CHECK": "1",
+        "DO_NOT_TRACK": "1",
+    }
     assert seen[0]["timeout"] == 120
+
+
+def test_hf_env_anonymous_disables_implicit_token() -> None:
+    env = hf._env("", {"HF_TOKEN": "canary"})
+    leaked = "HF_TOKEN" in env
+    assert not leaked, "canary leaked"
+    assert env["HF_HUB_DISABLE_IMPLICIT_TOKEN"] == "1"
+    assert env["HF_HUB_DISABLE_TELEMETRY"] == "1"
+
+
+def test_hf_env_with_token_sets_it_once() -> None:
+    env = hf._env("tok", {})
+    assert env["HF_TOKEN"] == "tok"
+    assert "HF_HUB_DISABLE_IMPLICIT_TOKEN" not in env
 
 
 def test_preflight_sees_a_gguf_only_repo() -> None:

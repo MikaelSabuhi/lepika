@@ -8,7 +8,7 @@ import urllib.parse
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
-from lepika import engine, health, log, pids
+from lepika import engine, health, log, pids, privacy
 from lepika.config import DEFAULT_CONTEXT_LENGTH, DEFAULT_ENGINE_URL, Config
 from lepika.detect import Machine
 from lepika.errors import CommandNotFound, FriendlyError
@@ -144,14 +144,15 @@ def install_ollama(info: Machine, *, sys: System) -> None:
 
 
 def ollama_env(context_length: int, environ: Mapping[str, str]) -> dict[str, str]:
-    """The environment `ollama serve` starts with: the shell's, plus the context length.
+    """The environment `ollama serve` starts with: its privacy profile, plus the context
+    length.
 
     Ollama has no config file; `OLLAMA_CONTEXT_LENGTH` is how its default context is
     set, and it defaults to 4096 — one pasted document over the limit on any model.
     A value already in the shell wins over config.toml, as `HF_TOKEN` does in Server
     mode: what the user just exported is the freshest intent they have.
     """
-    env = dict(environ)
+    env = privacy.base_env("ollama", environ)
     env.setdefault("OLLAMA_CONTEXT_LENGTH", str(context_length))
     return env
 

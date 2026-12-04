@@ -8,7 +8,7 @@ import secrets
 from itertools import pairwise
 from pathlib import Path
 
-from lepika import fsio, health, pids, ports
+from lepika import fsio, health, pids, ports, privacy
 from lepika.config import Config, config_path
 from lepika.errors import CommandNotFound, FriendlyError
 from lepika.paths import logs_dir, openwebui_data_dir
@@ -52,7 +52,7 @@ def _webui_secret(data_dir: Path) -> str:
 
 
 def start_openwebui(port: int, engine_url: str, engine_key: str = "", *, sys: System) -> int:
-    env = dict(sys.environ)
+    env = privacy.base_env("openwebui", sys.environ)
     env["OLLAMA_BASE_URL"] = engine_url
     # LePika owns the wiring: OpenWebUI otherwise persists whatever its admin panel
     # saved on first run and ignores the env from then on, so `lepika connect` would

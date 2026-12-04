@@ -23,6 +23,11 @@ class Profile:
     allow: frozenset[str] | None  # None = inherit; set = start from only these
     allow_prefixes: tuple[str, ...] = ()  # e.g. ("LC_",)
 
+    def __post_init__(self) -> None:
+        # Read-only and a copy of its own: what is forced cannot be changed at runtime,
+        # by a caller or through the dict the profile was built from.
+        object.__setattr__(self, "force", MappingProxyType(dict(self.force)))
+
 
 # Credentials a child has no use for: a token in the shell is the user's, not the tool's.
 _TOKENS = frozenset(

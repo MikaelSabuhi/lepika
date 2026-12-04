@@ -462,6 +462,21 @@ def test_import_model_writes_a_modelfile_and_runs_ollama_create(tmp_path: Path) 
     assert entry["result"] == "success"
 
 
+def test_engine_create_env_is_from_table(tmp_path: Path) -> None:
+    sys = _versioned("0.33.0")
+    sys.environ = {"HF_TOKEN": "canary", "PATH": "/bin"}
+    engine.import_model("http://x", "Qwen/Qwen3.5-2B", tmp_path, sys=sys)
+    engine.retemplate("http://x", "Qwen/Qwen3.5-2B", "TPL", sys=sys)
+    assert [cmd[:2] for cmd, _ in sys.streamed] == [["ollama", "create"]] * 2
+    for _, kwargs in sys.streamed:
+        env = kwargs["env"]
+        assert env["OLLAMA_NO_CLOUD"] == "1"
+        assert env["OLLAMA_HOST"] == "http://x"
+        assert env["PATH"] == "/bin"
+        leaked = "HF_TOKEN" in env
+        assert not leaked, "canary leaked"
+
+
 def test_import_model_logs_and_raises_when_the_imported_model_will_not_load(
     tmp_path: Path,
 ) -> None:

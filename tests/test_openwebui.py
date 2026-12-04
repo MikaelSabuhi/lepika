@@ -74,6 +74,17 @@ def test_start_openwebui_sets_engine_env_and_writes_pidfile(isolated_home: Path)
     assert log_path == paths.logs_dir() / "openwebui.log"
 
 
+def test_start_openwebui_takes_nothing_from_the_shell_its_profile_does_not_allow(
+    isolated_home: Path,
+) -> None:
+    sys = FakeSystem(environ={"PATH": "/usr/bin", "OPENAI_API_KEY": "canary"})
+    openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=sys)
+    _, env, _ = sys.spawned[0]
+    leaked = "OPENAI_API_KEY" in env or "canary" in env.values()
+    assert not leaked, "canary leaked"
+    assert env["OFFLINE_MODE"] == "true"
+
+
 def test_start_openwebui_makes_env_win_over_the_saved_admin_config(isolated_home: Path) -> None:
     """OpenWebUI persists its admin panel's engine URL and would ignore ours on restart."""
     sys = FakeSystem()

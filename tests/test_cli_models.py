@@ -564,9 +564,10 @@ def test_listed_gguf_repo_whose_token_listing_is_safetensors_keeps_the_refusal(
     assert fake_import["imported"] == []
 
 
-def test_restricted_safetensors_repo_keeps_the_refusal_where_imports_cannot_run(
+def test_restricted_safetensors_repo_says_full_weights_where_imports_cannot_run(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path
 ) -> None:
+    """Not Ollama's 'realm host' refusal: the same answer a public safetensors repo gets."""
     monkeypatch.setattr(detect, "detect", lambda **k: CPU)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: None)
     _refused(monkeypatch)
@@ -574,7 +575,10 @@ def test_restricted_safetensors_repo_keeps_the_refusal_where_imports_cannot_run(
     monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: SAFETENSORS)
     result = runner.invoke(cli.app, ["model", "add", "hf.co/Qwen/Qwen3.5-2B"])
     assert result.exit_code != 0
-    assert isinstance(result.exception, engine.PullRefused)
+    assert isinstance(result.exception, engine.NotGGUF)
+    assert result.exception.problem == (
+        "'hf.co/Qwen/Qwen3.5-2B' ships full weights (safetensors), which Ollama cannot run."
+    )
 
 
 def test_gguf_only_bare_repo_refusal_takes_the_same_path(

@@ -35,13 +35,22 @@ _BEARER = re.compile(r"(Bearer[\s:]+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _PLAIN_SCALARS = (int, float, bool, type(None))
 
 
+def scrub(text: str) -> str:
+    """`text` with anything shaped like a Hugging Face token or a bearer credential masked."""
+    return _BEARER.sub(r"\1***", _HF_TOKEN.sub("hf_***", text))
+
+
 def _scrub_value(value: Any) -> Any:
     if isinstance(value, str):
-        return _BEARER.sub(r"\1***", _HF_TOKEN.sub("hf_***", value))
+        return scrub(value)
     if isinstance(value, list | tuple):
         return [_scrub_value(item) for item in value]
     if isinstance(value, dict):
-        return {key: _scrub_value(item) for key, item in value.items()}
+        # A key can be text other programs wrote too, such as a header name or a path.
+        return {
+            scrub(key) if isinstance(key, str) else key: _scrub_value(item)
+            for key, item in value.items()
+        }
     if isinstance(value, _PLAIN_SCALARS):
         return value
     # Anything else (an exception object, a Path) would be rendered by its repr,

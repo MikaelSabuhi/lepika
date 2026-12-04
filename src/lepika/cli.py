@@ -628,7 +628,10 @@ def _unexpected(exc: Exception, *, ui: UI) -> NoReturn:
     with contextlib.suppress(Exception):
         log.get_logger().error("cli.crash", error=repr(exc), traceback=traceback.format_exc())
         fix = f"Details are in {paths.home_path() / 'logs' / log.LOG_FILE}. {fix}"
-    _fail(f"LePika hit an unexpected error: {type(exc).__name__}: {exc}", fix, ui=ui)
+    # The message is whatever raised it, so it is masked like a log line before it shows.
+    _fail(
+        f"LePika hit an unexpected error: {type(exc).__name__}: {log.scrub(str(exc))}", fix, ui=ui
+    )
     raise SystemExit(1) from exc
 
 

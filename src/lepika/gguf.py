@@ -105,10 +105,15 @@ def hub_request(
 ) -> urllib.request.Request:
     """A GET for the repo's Hub model API; the token rides in a header, never the URL."""
     request = urllib.request.Request(f"{HUB_API}/{repo}{query}")
+    bearer(request, token)
+    return request
+
+
+def bearer(request: urllib.request.Request, token: str) -> None:
+    """Send `token` to the Hub, if there is one: the one place a request carries it."""
     if token:
         # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
         request.add_unredirected_header("Authorization", f"Bearer {token}")
-    return request
 
 
 def list_builds(

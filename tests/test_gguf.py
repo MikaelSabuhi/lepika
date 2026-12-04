@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from typing import Any
 
 import pytest
@@ -197,6 +198,17 @@ def test_list_builds_sends_the_token_as_a_bearer_header() -> None:
     assert sys.requested[0].get_header("Authorization") == "Bearer hf_secret"
     # Unredirected: the token must not follow a 30x to another host.
     assert "Authorization" not in sys.requested[0].headers
+
+
+def test_bearer_is_unredirected_and_only_for_a_token() -> None:
+    request = urllib.request.Request("https://huggingface.co/api/whoami-v2")
+    gguf.bearer(request, "hf_secret")
+    assert request.get_header("Authorization") == "Bearer hf_secret"
+    # Unredirected: urllib copies `headers` onto a 30x hop, to any host.
+    assert "Authorization" not in request.headers
+    anonymous = urllib.request.Request("https://huggingface.co/api/whoami-v2")
+    gguf.bearer(anonymous, "")
+    assert anonymous.get_header("Authorization") is None
 
 
 def test_list_builds_is_unavailable_when_the_hub_does_not_answer() -> None:

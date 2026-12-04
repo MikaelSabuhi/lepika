@@ -189,17 +189,25 @@ class PullRefused(FriendlyError):
     """
 
 
+def not_gguf(ref: ModelRef) -> NotGGUF:
+    """The answer for a repo that ships only full weights, however that was learned.
+
+    Ollama says so for a public repo; a restricted one is known from its file list.
+    """
+    repo = ref.raw.rpartition("/")[2].partition(":")[0]
+    return NotGGUF(
+        f"'{ref.raw}' ships full weights (safetensors), which Ollama cannot run.",
+        f"Use a GGUF build of it instead — look for {repo}-GGUF on Hugging Face "
+        f"and pass that, e.g. hf.co/<org>/{repo}-GGUF.",
+    )
+
+
 def _pull_failed(ref: ModelRef, detail: str, *, refused: bool = False) -> FriendlyError:
     if "not gguf" in detail.lower():
         # Ollama's refusal for a safetensors repo (`hf.co/Qwen/Qwen3.8-27B`): the
         # URL is right and the network is fine, so the generic hint would send the
         # user checking both. What they need is the GGUF build of the same model.
-        repo = ref.raw.rpartition("/")[2].partition(":")[0]
-        return NotGGUF(
-            f"'{ref.raw}' ships full weights (safetensors), which Ollama cannot run.",
-            f"Use a GGUF build of it instead — look for {repo}-GGUF on Hugging Face "
-            f"and pass that, e.g. hf.co/<org>/{repo}-GGUF.",
-        )
+        return not_gguf(ref)
     kind = PullRefused if refused and ref.kind == "hf_gguf" else FriendlyError
     return kind(
         f"Failed to pull model '{ref.raw}': {detail}",

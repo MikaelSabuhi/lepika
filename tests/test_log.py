@@ -97,6 +97,20 @@ def test_nested_values_are_scrubbed(isolated_home: Path) -> None:
     assert entry["details"] == {"a": ["hf_***"]}
 
 
+def test_a_token_in_a_dict_key_is_scrubbed(isolated_home: Path) -> None:
+    token = "hf_" + "D" * 34
+    log.get_logger().info("proc.run", details={token: "seen", 3: "kept"})
+    assert token not in _text()
+    assert _lines()[-1]["details"] == {"hf_***": "seen", "3": "kept"}
+
+
+def test_scrub_masks_tokens_and_bearers_in_text() -> None:
+    token = "hf_" + "E" * 34
+    assert log.scrub(f"{token} Authorization: Bearer abcdefgh123") == (
+        "hf_*** Authorization: Bearer ***"
+    )
+
+
 def test_short_hf_words_are_left_alone(isolated_home: Path) -> None:
     log.get_logger().info("proc.stream", output="hf_transfer installed")
     assert _lines()[-1]["output"] == "hf_transfer installed"

@@ -25,6 +25,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `lepika model add hf.co/…` for a gated, private or mistyped repo no longer shows
   Ollama's 'realm host … does not match original host' error; it says what is wrong
   and how to fix it.
+- A gated or private repo that ships only full weights now says so plainly on setups
+  that can't import them, instead of Ollama's 'realm host' error.
 - `lepika model add <org>/<repo>-GGUF` now repairs a chat template that lost its tool
   handling on an Ollama LePika runs, as `lepika model add hf.co/…` already did.
 - A gated Hugging Face repo asks for a token again. Newer `hf` releases word the

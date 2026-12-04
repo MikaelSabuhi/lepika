@@ -86,13 +86,16 @@ def gated(monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path) 
 
     def download(repo: str, dest: Path, token: str = "", *, files: Any = (), sys: Any) -> None:
         state.downloaded.append({"repo": repo, "dest": dest, "token": token, "files": files})
-        # As `hf download --local-dir` leaves it: the file, its metadata, a .gitignore.
+        # As real `hf download --local-dir` leaves it: the file, its metadata, the
+        # lock filelock never unlinks on POSIX, a .gitignore and a CACHEDIR.TAG.
         meta = dest / ".cache" / "huggingface"
         for name in files:
-            for path in (dest / name, meta / "download" / f"{name}.metadata"):
+            download = meta / "download"
+            for path in (dest / name, download / f"{name}.metadata", download / f"{name}.lock"):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"GGUF")
         (meta / ".gitignore").write_text("*")
+        (meta / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
 
     def create(
         url: str, name: str, files: Any, key: str = "", managed: bool = True, **k: Any
@@ -162,6 +165,29 @@ def test_a_successful_install_removes_only_its_own_build(gated: Gated, isolated_
     assert not (meta / "r-Q4_K_M.gguf.metadata").exists()
 
 
+@pytest.mark.parametrize(
+    "state", [("r-Q8_0.gguf.metadata", "abc.etag.incomplete"), ("abc.etag.incomplete",)]
+)
+def test_another_builds_resume_state_keeps_the_cache(
+    gated: Gated, isolated_home: Path, state: tuple[str, ...]
+) -> None:
+    """A partial download resumes from `.cache/huggingface`: only this build's lock goes."""
+    dest = isolated_home / "hf" / "o" / "r-GGUF"
+    meta = dest / ".cache" / "huggingface"
+    (meta / "download").mkdir(parents=True)
+    kept = [meta / "download" / name for name in state]
+    for path in kept:
+        path.write_bytes(b"partial")
+    result = _add(REF, gated.deps())
+    assert result.exit_code == 0, result.output
+    assert all(path.is_file() for path in kept)
+    assert (meta / "CACHEDIR.TAG").is_file()
+    assert (meta / ".gitignore").is_file()
+    assert not (meta / "download" / "r-Q4_K_M.gguf.lock").exists()
+    assert not (meta / "download" / "r-Q4_K_M.gguf.metadata").exists()
+    assert not (dest / "r-Q4_K_M.gguf").exists()
+
+
 def test_failed_create_keeps_the_staged_file(gated: Gated, isolated_home: Path) -> None:
     gated.create_error = FriendlyError("Ollama could not build it.", "Run it again.")
     result = _add(REF, gated.deps())
@@ -225,7 +251,7 @@ def test_split_build_is_refused_on_the_token_path(gated: Gated) -> None:
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem == (
         "'o/r-GGUF' ships this build as split GGUF files, which LePika can't install "
-        "from a gated repo yet."
+        "from a gated or private repo yet."
     )
     assert result.exception.fix == "Pick an unsplit build of it."
     assert gated.downloaded == []
@@ -344,18 +370,31 @@ MODEL_API = "https://huggingface.co/api/models/o/r-GGUF"
 HF_LISTING = json.dumps([{"file": "r-Q4_K_M.gguf", "size": "40"}])
 
 
+WHOAMI = "https://huggingface.co/api/whoami-v2"
+WEIGHTS = "https://huggingface.co/o/r-GGUF/resolve/main/r-Q4_K_M.gguf"
+DRY_RUN = "uv tool run --python 3.12 --from huggingface_hub hf download o/r-GGUF --dry-run"
+
+
 def _hub_and_engine(
-    create: Callable[[], Any], listing_error: int | None = None
+    create: Callable[[], Any], listing_error: int | None = None, hub: dict[str, int] | None = None
 ) -> Callable[[urllib.request.Request], Any]:
     """The Hub (anonymous metadata, the token's file list) and an empty Ollama.
 
     `listing_error`: the HTTP status the token's file list fails with instead.
+    `hub`: the status whoami-v2 or the weights' HEAD answer, for a failed preflight.
     """
 
     def answer(request: urllib.request.Request) -> Any:
         url, method = request.full_url, request.get_method()
+        if url in (hub or {}):
+            status = (hub or {})[url]
+            if status >= 400:
+                raise urllib.error.HTTPError(url, status, "refused", {}, None)  # type: ignore[arg-type]
+            return FakeResponse(b"{}", status=status)
         if url == MODEL_API:
-            return FakeResponse(json.dumps({"gated": "manual", "private": False}).encode())
+            siblings = [{"rfilename": "r-Q4_K_M.gguf"}]
+            payload = {"gated": "manual", "private": False, "siblings": siblings}
+            return FakeResponse(json.dumps(payload).encode())
         if url == f"{MODEL_API}?blobs=true":
             if listing_error is not None:
                 raise urllib.error.HTTPError(url, listing_error, "refused", {}, None)  # type: ignore[arg-type]
@@ -402,8 +441,14 @@ def _run_with_canary(
     stream: tuple[int, str] = (0, ""),
     create: Callable[[], Any] = lambda: FakeResponse(b'{"status":"success"}\n'),
     listing_error: int | None = None,
+    hub: dict[str, int] | None = None,
+    environ: dict[str, str] | None = None,
+    answers: tuple[str, ...] = (),
 ) -> tuple[Any, FakeSystem, FakeUI]:
-    """`model add` through the real Hub, `hf` and engine code, over a FakeSystem."""
+    """`model add` through the real Hub, `hf` and engine code, over a FakeSystem.
+
+    A `hub` fails the token's `hf` listing, so the Hub's answers say why.
+    """
     store = tmp_path / "ollama-store"
     store.mkdir()
     config.save(config.Config(hf_token=CANARY))
@@ -414,19 +459,25 @@ def _run_with_canary(
     monkeypatch.setattr(engine, "pull_model", refuse)
     monkeypatch.setattr(engine, "show", lambda url, name, **k: None)
     sys = FakeSystem(
-        environ={"OLLAMA_MODELS": str(store)},
-        urls=_hub_and_engine(create, listing_error),
+        environ={"OLLAMA_MODELS": str(store), **(environ or {})},
+        urls=_hub_and_engine(create, listing_error, hub),
         stdout={"uv tool run --python 3.12 --from huggingface_hub hf download": HF_LISTING},
+        codes={DRY_RUN: 1} if hub else {},
         stream=stream,
         while_streaming=_write_build,
     )
-    fake_ui = FakeUI()
+    fake_ui = FakeUI(answers=answers)
     deps = fakes.deps(sys=sys, ui=fake_ui, machine=INFO, backends=lambda cfg: FakeBackend())
     return _add(REF, deps), sys, fake_ui
 
 
 def _assert_no_leak(
-    result: Any, sys: FakeSystem, fake_ui: FakeUI, *, downloaded: bool = True
+    result: Any,
+    sys: FakeSystem,
+    fake_ui: FakeUI,
+    *,
+    downloaded: bool = True,
+    bearer_on: tuple[str, ...] = (f"{MODEL_API}?blobs=true",),
 ) -> None:
     assert CANARY not in result.output
     assert CANARY not in _exception_text(result.exception)
@@ -450,8 +501,12 @@ def _assert_no_leak(
     downloads = [kw for cmd, kw in sys.streamed if "download" in cmd]
     assert all(kw["env"]["HF_TOKEN"] == CANARY for kw in downloads)
     assert bool(downloads) is downloaded
-    listing = next(r for r in sys.requested if r.full_url == f"{MODEL_API}?blobs=true")
-    assert listing.unredirected_hdrs["Authorization"] == f"Bearer {CANARY}"
+    listings = [kw for cmd, kw in zip(sys.ran, sys.ran_kwargs, strict=True) if "hf" in cmd]
+    assert listings
+    assert all(kw["env"]["HF_TOKEN"] == CANARY for kw in listings)
+    for url in bearer_on:
+        sent = next(r for r in sys.requested if r.full_url == url)
+        assert sent.unredirected_hdrs["Authorization"] == f"Bearer {CANARY}"
 
 
 def test_the_token_never_leaks_on_a_successful_install(
@@ -496,3 +551,45 @@ def test_the_token_never_leaks_when_the_listing_fails(
     assert isinstance(result.exception, hf.HubUnreachable)
     assert isinstance(result.exception.__cause__, gguf.Unavailable)
     _assert_no_leak(result, sys, fake_ui, downloaded=False)
+
+
+@pytest.mark.parametrize(
+    ("hub", "environ", "answers", "error", "bearer_on"),
+    [
+        # The saved token is rejected; the user presses Enter at the prompt.
+        ({WHOAMI: 401}, {}, ("",), "Hugging Face rejected the token.", (WHOAMI,)),
+        (
+            {WHOAMI: 200, WEIGHTS: 403},
+            {},
+            (),
+            "Your Hugging Face token can't download 'o/r-GGUF' yet — its licence isn't accepted.",
+            (WHOAMI, WEIGHTS),
+        ),
+        (
+            {WHOAMI: 401},
+            {"HF_TOKEN": CANARY},
+            (),
+            "Hugging Face rejected the token in HF_TOKEN.",
+            (WHOAMI,),
+        ),
+    ],
+    ids=["token-rejected", "licence-not-accepted", "hf-token-rejected"],
+)
+def test_the_token_never_leaks_when_the_preflight_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_home: Path,
+    tmp_path: Path,
+    hub: dict[str, int],
+    environ: dict[str, str],
+    answers: tuple[str, ...],
+    error: str,
+    bearer_on: tuple[str, ...],
+) -> None:
+    result, sys, fake_ui = _run_with_canary(
+        monkeypatch, tmp_path, hub=hub, environ=environ, answers=answers
+    )
+    assert result.exit_code != 0
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == error
+    assert CANARY not in result.exception.fix
+    _assert_no_leak(result, sys, fake_ui, downloaded=False, bearer_on=bearer_on)

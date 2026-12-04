@@ -128,6 +128,18 @@ def test_run_turns_an_unexpected_exception_into_two_lines_and_a_log_entry(
     assert crash[0]["error"] == "ValueError('bad value')"
 
 
+def test_a_crash_never_prints_a_token(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], isolated_home: Path
+) -> None:
+    token = "hf_" + "aB3" * 11 + "x"
+    monkeypatch.setattr(cli, "app", _raise(RuntimeError(f"401 for {token}")))
+    with pytest.raises(SystemExit):
+        cli.run()
+    captured = capsys.readouterr()
+    assert token not in captured.err + captured.out
+    assert "unexpected error: RuntimeError: 401 for hf_***" in _flat(captured.err)
+
+
 def test_crash_handler_survives_an_unwritable_log(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

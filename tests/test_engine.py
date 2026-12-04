@@ -271,6 +271,15 @@ def test_pull_of_full_weight_hf_repo_says_use_a_gguf_build() -> None:
     assert isinstance(exc.value, FriendlyError)
 
 
+def test_not_gguf_is_the_full_weights_error_a_pull_gets() -> None:
+    error = engine.not_gguf(ModelRef(raw="hf.co/Qwen/Qwen3.8-27B", kind="hf_gguf"))
+    assert isinstance(error, engine.NotGGUF)
+    assert error.problem == (
+        "'hf.co/Qwen/Qwen3.8-27B' ships full weights (safetensors), which Ollama cannot run."
+    )
+    assert "Qwen3.8-27B-GGUF" in error.fix
+
+
 _REALM = 'pull model manifest: realm host "huggingface.co" does not match original host "hf.co"'
 
 

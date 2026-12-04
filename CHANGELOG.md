@@ -84,6 +84,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - LePika's log now scrubs anything shaped like a Hugging Face token or a Bearer
   credential from every line — including command output and crash tracebacks — and
   is readable only by you.
+- An engine API key is no longer sent on to another host when the engine answers with a
+  redirect.
 
 ## [0.2.0] - 2026-11-10
 

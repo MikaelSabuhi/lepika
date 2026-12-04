@@ -15,7 +15,8 @@ _HEALTH_TIMEOUT = 1.0
 def api_up(url: str, timeout: float = 1.0, key: str = "", *, sys: System) -> bool:
     request = urllib.request.Request(f"{url}/api/version")
     if key:
-        request.add_header("Authorization", f"Bearer {key}")
+        # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
+        request.add_unredirected_header("Authorization", f"Bearer {key}")
     try:
         sys.open_url(request, timeout=timeout)
     except Exception:

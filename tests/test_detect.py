@@ -117,6 +117,16 @@ def test_api_up_sends_bearer_key_when_given() -> None:
     assert request.get_header("Authorization") == "Bearer s3cret"
 
 
+def test_health_probe_key_is_unredirected() -> None:
+    """Unredirected, so a 30x answer never carries the key on to another host."""
+    sys = FakeSystem(urls=routes({"http://x/api/version": FakeResponse(b"{}")}))
+    assert health.api_up("http://x", key="canary-key-123", sys=sys) is True
+    request = sys.requested[0]
+    sent = request.unredirected_hdrs.get("Authorization") == "Bearer canary-key-123"
+    assert sent, "key not sent as an unredirected header"
+    assert "Authorization" not in request.headers
+
+
 def test_api_up_without_key_sends_no_authorization_header() -> None:
     sys = FakeSystem(urls=routes({"http://x/api/version": FakeResponse(b"{}")}))
     assert health.api_up("http://x", sys=sys) is True

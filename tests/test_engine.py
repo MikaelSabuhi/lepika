@@ -5,6 +5,7 @@ import importlib.resources
 import io
 import json
 import urllib.error
+import urllib.request
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,25 @@ def test_list_models_sends_bearer_key() -> None:
     seen = sys.requested
     assert seen[0].full_url == "http://x/api/tags"
     assert seen[0].get_header("Authorization") == "Bearer k"
+
+
+def test_engine_request_key_is_unredirected() -> None:
+    """Unredirected, so a 30x answer never carries the key on to another host."""
+    request = engine._request("http://x", "/api/tags", "canary-key-123")
+    sent = request.unredirected_hdrs.get("Authorization") == "Bearer canary-key-123"
+    assert sent, "key not sent as an unredirected header"
+    assert "Authorization" not in request.headers
+
+
+def test_redirect_drops_engine_key() -> None:
+    request = engine._request("http://x", "/api/tags", "canary-key-123")
+    new = urllib.request.HTTPRedirectHandler().redirect_request(
+        request, None, 302, "Found", {}, "http://elsewhere.example/x"
+    )
+    assert new is not None
+    values = [v for _, v in new.header_items()]
+    leaked = any("canary-key-123" in v for v in values)
+    assert not leaked, "canary leaked"
 
 
 def test_list_models_unreachable_is_friendly() -> None:

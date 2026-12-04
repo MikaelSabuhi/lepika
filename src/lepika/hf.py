@@ -72,9 +72,18 @@ class HubUnreachable(FriendlyError):
     """The Hub did not answer, so why the listing failed is unknown."""
 
 
-def gated_repo(repo: str) -> GatedRepo:
+def gated_repo(repo: str, *, terminal: bool = True) -> GatedRepo:
+    """`terminal=False`: there is no echo-free prompt here, so the way in is HF_TOKEN."""
+    problem = f"'{repo}' is gated on Hugging Face — it needs your access token."
+    if not terminal:
+        return GatedRepo(
+            problem,
+            f"Accept its licence at {_HUB}/{repo}, create a read token at {_TOKENS}, "
+            "then set HF_TOKEN to it and run the same command again — there is no "
+            "terminal here to type it privately.",
+        )
     return GatedRepo(
-        f"'{repo}' is gated on Hugging Face — it needs your access token.",
+        problem,
         f"Accept its licence at {_HUB}/{repo}, create a read token at {_TOKENS}, "
         "then run the same command and paste it (or set HF_TOKEN).",
     )
@@ -87,11 +96,18 @@ def licence_not_accepted(repo: str) -> LicenceNotAccepted:
     )
 
 
-def token_rejected(*, from_env: bool) -> TokenRejected:
+def token_rejected(*, from_env: bool, terminal: bool = True) -> TokenRejected:
+    """`terminal=False`, as for `gated_repo`; a rejected HF_TOKEN reads the same either way."""
     if from_env:
         return TokenRejected(
             "Hugging Face rejected the token in HF_TOKEN.",
             f"Set HF_TOKEN to a valid read token ({_TOKENS}), or unset it to use the saved one.",
+        )
+    if not terminal:
+        return TokenRejected(
+            "Hugging Face rejected the token.",
+            f"Create a new read token at {_TOKENS}, set HF_TOKEN to it and run the same "
+            "command again — there is no terminal here to type it privately.",
         )
     return TokenRejected(
         "Hugging Face rejected the token.",
@@ -497,16 +513,12 @@ def token_for(cfg: Config, *, sys: System) -> str:
     return sys.environ.get("HF_TOKEN", "").strip() or cfg.hf_token.strip()
 
 
-def ask_token(*, ui: UI) -> str:
+def ask_token(*, ui: UI) -> str | None:
     """Ask once — only when a token can help: a gated repo with none, or a saved
     token the Hub rejected. Public repos never see a prompt.
 
     Saves nothing: `acquire.preflight_with_token` saves a non-empty answer. Empty
-    means the user has no token; the caller re-raises the error that asked.
+    means the user has no token; the caller re-raises the error that asked. None
+    means there is no terminal to type it privately, and nothing was read.
     """
-    # No terminal skips, as Enter does.
-    return ui.ask(
-        "Hugging Face token for this repo (Enter to cancel)",
-        password=True,
-        default="",
-    ).strip()
+    return ui.ask_secret("Hugging Face token for this repo (Enter to cancel)")

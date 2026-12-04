@@ -66,7 +66,7 @@ prerequisites; uv fetches its own Python.
   against your GPU and recommends one. No guessing whether a 27B fits in 16 GB.
 - **Any model, one field** — Ollama tags, Hugging Face GGUF builds, or full-weight
   safetensors repos. Gated or private GGUF repos too: accept the licence on the
-  repo's page and have a read token ready (`HF_TOKEN`, or paste it when asked);
+  repo's page and have a read token ready (`HF_TOKEN`, or paste it when asked in a terminal);
   a private repo needs `HF_TOKEN` or a token you saved earlier.
   [Model guide →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md)
 - **Private by default** — Express listens on `127.0.0.1`, full stop. Sharing the

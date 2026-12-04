@@ -302,7 +302,8 @@ def test_wizard_keeps_a_token_typed_during_the_import_in_the_config_it_saves(
         ui,
         "REAL",
         FakeUI(
-            reader=lambda prompt, **k: "hf_new" if "token" in prompt else "Qwen/Qwen3.5-2B",
+            reader=lambda prompt, **k: "Qwen/Qwen3.5-2B",
+            secrets=["hf_new"],
             confirm_reader=lambda q, **k: True,
         ),
     )

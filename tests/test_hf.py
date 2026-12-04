@@ -673,17 +673,12 @@ def test_token_for_prefers_the_environment_then_the_config() -> None:
     assert hf.token_for(config.Config(), sys=FakeSystem()) == ""
 
 
-def test_ask_token_returns_the_stripped_answer_and_saves_nothing(isolated_home: Path) -> None:
-    prompts: list[dict[str, Any]] = []
-
-    def ask(prompt: str, **kwargs: Any) -> str:
-        prompts.append({"prompt": prompt, **kwargs})
-        return " hf_new "
-
-    assert hf.ask_token(ui=FakeUI(reader=ask)) == "hf_new"
+def test_ask_token_asks_privately_and_saves_nothing(isolated_home: Path) -> None:
+    fake = FakeUI(secrets=[" hf_new "])
+    assert hf.ask_token(ui=fake) == "hf_new"
     # No reason in the prompt: it follows a gated repo and a rejected token alike.
-    assert prompts[0]["prompt"] == "Hugging Face token for this repo (Enter to cancel)"
-    assert prompts[0]["password"] is True
+    assert fake.secret_prompts == ["Hugging Face token for this repo (Enter to cancel)"]
+    assert fake.asked == []
     assert not config.config_path().exists()
 
 
@@ -711,7 +706,7 @@ def test_preflight_with_token_saves_a_typed_token_at_once(
     listed = _gated_until_a_token(monkeypatch, calls)
     cfg = config.Config(model="kept:model")
     pre, token, now = acquire.preflight_with_token(
-        "x/y", cfg, sys=FakeSystem(), ui=FakeUI(reader=lambda *a, **k: " hf_new ")
+        "x/y", cfg, sys=FakeSystem(), ui=FakeUI(secrets=[" hf_new "])
     )
     assert (pre, token, calls) == (listed, "hf_new", ["", "hf_new"])
     assert now == config.Config(model="kept:model", hf_token="hf_new")
@@ -721,21 +716,68 @@ def test_preflight_with_token_saves_a_typed_token_at_once(
 def test_ask_token_empty_answer_saves_nothing(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path
 ) -> None:
-    assert hf.ask_token(ui=FakeUI(reader=lambda *a, **k: "")) == ""
-    _gated_until_a_token(monkeypatch)
-    with pytest.raises(hf.GatedRepo):
+    assert hf.ask_token(ui=FakeUI(secrets=[""])) == ""
+    monkeypatch.setattr(hf, "preflight", _gated)
+    with pytest.raises(hf.GatedRepo) as exc:
         acquire.preflight_with_token(
-            "x/y", config.Config(), sys=FakeSystem(), ui=FakeUI(reader=lambda *a, **k: "")
+            "x/y", config.Config(), sys=FakeSystem(), ui=FakeUI(secrets=[""])
         )
+    # Enter at a real prompt: the error that asked, with its "paste it" way round.
+    assert "paste it" in exc.value.fix
     assert not config.config_path().exists()
 
 
-def test_token_prompt_without_a_terminal_skips(isolated_home: Path) -> None:
-    def no_terminal(*a: Any, **k: Any) -> str:
-        raise EOFError
-
-    assert hf.ask_token(ui=FakeUI(reader=no_terminal)) == ""
+def test_token_prompt_without_a_terminal_answers_none(isolated_home: Path) -> None:
+    assert hf.ask_token(ui=FakeUI(no_terminal=True)) is None
     assert not config.config_path().exists()
+
+
+def _gated(repo: str, token: str = "", **k: Any) -> hf.Preflight:
+    if token:
+        raise AssertionError("no token was typed, so none may be sent")
+    raise hf.gated_repo(repo)
+
+
+def _assert_points_to_hf_token(error: FriendlyError) -> None:
+    assert "set HF_TOKEN" in error.fix
+    assert "no terminal here" in error.fix
+    assert "paste" not in error.fix
+
+
+def test_gated_repo_with_no_terminal_points_to_hf_token(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    monkeypatch.setattr(hf, "preflight", _gated)
+    with pytest.raises(hf.GatedRepo) as exc:
+        acquire.preflight_with_token(
+            "x/y", config.Config(), sys=FakeSystem(), ui=FakeUI(no_terminal=True)
+        )
+    assert exc.value.problem == hf.gated_repo("x/y").problem
+    assert exc.value.fix == (
+        "Accept its licence at https://huggingface.co/x/y, create a read token at "
+        "https://huggingface.co/settings/tokens, then set HF_TOKEN to it and run the same "
+        "command again — there is no terminal here to type it privately."
+    )
+    _assert_points_to_hf_token(exc.value)
+    assert not config.config_path().exists()
+
+
+def test_rejected_saved_token_with_no_terminal_points_to_hf_token(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    config.save(config.Config(hf_token="hf_old"))
+    _preflight_by_token(monkeypatch, {"hf_old": hf.token_rejected(from_env=False)})
+    with pytest.raises(hf.TokenRejected) as exc:
+        acquire.preflight_with_token(
+            "x/y", config.load(), sys=FakeSystem(), ui=FakeUI(no_terminal=True)
+        )
+    assert exc.value.problem == "Hugging Face rejected the token."
+    assert exc.value.fix == (
+        "Create a new read token at https://huggingface.co/settings/tokens, set HF_TOKEN to "
+        "it and run the same command again — there is no terminal here to type it privately."
+    )
+    _assert_points_to_hf_token(exc.value)
+    assert config.load().hf_token == "hf_old"
 
 
 def _preflight_by_token(
@@ -764,24 +806,25 @@ def test_rejected_saved_token_is_asked_again_once(
     calls = _preflight_by_token(
         monkeypatch, {"hf_old": hf.token_rejected(from_env=False), "hf_new": _LISTED}
     )
-    ui = FakeUI(answers=["hf_new"])
+    ui = FakeUI(secrets=["hf_new"])
     pre, token, now = acquire.preflight_with_token(
         "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=ui
     )
     assert (pre, token, calls) == (_LISTED, "hf_new", ["hf_old", "hf_new"])
     assert now.hf_token == "hf_new"
     assert config.load().hf_token == "hf_new"
-    assert len(ui.asked) == 1
+    assert len(ui.secret_prompts) == 1
 
 
 def test_rejected_saved_token_and_empty_answer_reraises_the_rejection(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path
 ) -> None:
     _preflight_by_token(monkeypatch, {"hf_old": hf.token_rejected(from_env=False)})
-    with pytest.raises(hf.TokenRejected):
+    with pytest.raises(hf.TokenRejected) as exc:
         acquire.preflight_with_token(
-            "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=FakeUI(answers=[""])
+            "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=FakeUI(secrets=[""])
         )
+    assert "paste it" in exc.value.fix
     assert not config.config_path().exists()
 
 
@@ -798,7 +841,7 @@ def test_rejected_env_token_is_never_prompted(
             "x/y",
             config.Config(),
             sys=FakeSystem(environ={"HF_TOKEN": "hf_env"}),
-            ui=FakeUI(reader=_never_asked),
+            ui=FakeUI(secret_reader=_never_asked),
         )
     assert exc.value.problem == "Hugging Face rejected the token in HF_TOKEN."
 
@@ -822,5 +865,5 @@ def test_errors_a_token_cannot_fix_are_never_prompted(
             "x/y",
             config.Config(hf_token="hf_valid"),
             sys=FakeSystem(),
-            ui=FakeUI(reader=_never_asked),
+            ui=FakeUI(secret_reader=_never_asked),
         )

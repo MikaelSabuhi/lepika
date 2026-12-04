@@ -4,7 +4,6 @@ import os
 import stat
 import sys
 from pathlib import Path
-from typing import Any
 
 import pytest
 from fakes import FakeSystem, FakeUI
@@ -128,13 +127,27 @@ def test_hf_token_from_the_shell_wins() -> None:
     assert values["HF_TOKEN"] == "from-shell"
 
 
-def test_token_prompt_without_a_terminal_skips(tmp_path: Path) -> None:
-    def no_terminal(*a: Any, **k: Any) -> str:
-        raise EOFError
-
+def test_token_prompt_without_a_terminal_skips(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     env = tmp_path / ".env"
-    server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(reader=no_terminal))
-    assert stack_env.read_env(env).get("HF_TOKEN", "") == ""
+    fake = FakeUI(no_terminal=True)
+    server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=fake)
+    # Written empty, as Enter does, so setup never asks again.
+    assert stack_env.read_env(env) == {"HF_TOKEN": ""}
+    assert fake.secret_prompts == ["Hugging Face token (needed for gated repos; Enter to skip)"]
+    assert fake.asked == []
+    out = " ".join(capsys.readouterr().out.split())
+    assert (
+        "No terminal to type a Hugging Face token privately — skipping; "
+        "set HF_TOKEN for gated models." in out
+    )
+
+
+def test_token_prompt_writes_the_typed_token(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(secrets=["hf_x"]))
+    assert stack_env.read_env(env) == {"HF_TOKEN": "hf_x"}
 
 
 def test_api_key_is_generated_once_and_reused(tmp_path: Path) -> None:

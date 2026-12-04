@@ -60,12 +60,17 @@ def preflight_with_token(
     except (hf.GatedRepo, hf.TokenRejected) as exc:
         if isinstance(exc, hf.TokenRejected) and sys.environ.get("HF_TOKEN", "").strip():
             raise hf.token_rejected(from_env=True) from exc
-        token = hf.ask_token(ui=ui)
-        if not token:
+        typed = hf.ask_token(ui=ui)
+        if typed is None:
+            # Nowhere to type it privately: the way in is HF_TOKEN, said so.
+            if isinstance(exc, hf.GatedRepo):
+                raise hf.gated_repo(repo, terminal=False) from exc
+            raise hf.token_rejected(from_env=False, terminal=False) from exc
+        if not typed:
             raise
-        cfg = dataclasses.replace(cfg, hf_token=token)
+        cfg = dataclasses.replace(cfg, hf_token=typed)
         config.save(cfg)
-        return hf.preflight(repo, token, sys=sys), token, cfg
+        return hf.preflight(repo, typed, sys=sys), typed, cfg
 
 
 def _ram_advisory(label: str, quantized: int, info: Machine, *, ui: UI) -> None:

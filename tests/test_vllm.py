@@ -146,13 +146,13 @@ def test_hf_token_prompt_writes_once_and_skips_when_present(tmp_path: Path) -> N
     server.hf_token_prompt(
         env,
         sys=FakeSystem(environ={}),
-        ui=FakeUI(reader=lambda *a, **k: asked.append("?") or "hf_abc"),
+        ui=FakeUI(secret_reader=lambda prompt: asked.append("?") or "hf_abc"),
     )
     assert stack_env.read_env(env)["HF_TOKEN"] == "hf_abc"
     server.hf_token_prompt(
         env,
         sys=FakeSystem(environ={}),
-        ui=FakeUI(reader=lambda *a, **k: pytest.fail("asked twice")),
+        ui=FakeUI(secret_reader=lambda prompt: pytest.fail("asked twice")),
     )
     assert asked == ["?"]
 
@@ -161,13 +161,13 @@ def test_hf_token_prompt_skips_when_the_shell_has_one(tmp_path: Path) -> None:
     server.hf_token_prompt(
         tmp_path / ".env",
         sys=FakeSystem(environ={"HF_TOKEN": "hf_from_shell"}),
-        ui=FakeUI(reader=lambda *a, **k: pytest.fail("asked anyway")),
+        ui=FakeUI(secret_reader=lambda prompt: pytest.fail("asked anyway")),
     )
 
 
 def test_hf_token_prompt_accepts_empty(tmp_path: Path) -> None:
     env = tmp_path / ".env"
-    server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(reader=lambda *a, **k: ""))
+    server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(secrets=[""]))
     assert stack_env.read_env(env).get("HF_TOKEN", "") == ""
 
 

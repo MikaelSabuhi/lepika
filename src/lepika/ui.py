@@ -125,19 +125,19 @@ class UI:
         prompt: str,
         *,
         default: str | None = None,
-        password: bool = False,
         require_terminal: bool = False,
     ) -> str:
         """Ask once. `require_terminal`: Enter still takes the default, but no terminal
-        raises `NoTerminal` — for a caller whose no-terminal answer needs its own words."""
+        raises `NoTerminal` — for a caller whose no-terminal answer needs its own words.
+
+        Never for a secret: rich's prompt reads a pipe in the clear. Secrets go through
+        `ask_secret`."""
         # Resolved at call time, not import time, so a test patching `Prompt.ask` reaches it.
         read: Reader = self._reader if self._reader is not None else Prompt.ask
         # The same keywords rich takes, each only when it says something: rich treats a
         # passed default as "Enter means this", which an absent one must not become, and
         # the call a reader sees stays exactly what it was before this module existed.
         kwargs: dict[str, Any] = {}
-        if password:
-            kwargs["password"] = password
         if default is not None:
             kwargs["default"] = default
         try:
@@ -145,8 +145,7 @@ class UI:
         except EOFError as exc:
             if default is None or require_terminal:
                 raise _no_terminal(prompt) from exc
-            if password or not default:
-                # A secret's default is never echoed, and an empty one is a skip.
+            if not default:
                 self.say("[dim]No terminal to ask — skipping.[/dim]")
             else:
                 self.say(f"[dim]No terminal to ask — using {escape(default)}.[/dim]")

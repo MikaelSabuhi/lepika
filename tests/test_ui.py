@@ -36,12 +36,16 @@ def test_ask_without_a_default_raises_no_terminal() -> None:
     assert "interactive terminal" in exc.value.fix
 
 
-def test_ask_never_prints_a_secret_default(capsys: pytest.CaptureFixture[str]) -> None:
-    answer = UI(reader=_no_terminal).ask("Token", default="hunter2", password=True)
-    assert answer == "hunter2"
-    out = capsys.readouterr().out
-    assert "hunter2" not in out
-    assert "No terminal to ask — skipping." in out
+def test_ask_with_an_empty_default_and_no_terminal_skips(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert UI(reader=_no_terminal).ask("Name", default="") == ""
+    assert "No terminal to ask — skipping." in capsys.readouterr().out
+
+
+def test_ask_has_no_password_mode() -> None:
+    """A secret goes through `ask_secret`, never a prompt that can echo or read a pipe."""
+    assert "password" not in inspect.signature(UI.ask).parameters
 
 
 def test_ask_passes_rich_keywords_through() -> None:
@@ -51,9 +55,9 @@ def test_ask_passes_rich_keywords_through() -> None:
         seen.append(kwargs)
         return "answer"
 
-    assert UI(reader=reader).ask("Q", default="d", password=True) == "answer"
+    assert UI(reader=reader).ask("Q", default="d") == "answer"
     assert UI(reader=reader).ask("Q") == "answer"
-    assert seen[0] == {"default": "d", "password": True}
+    assert seen[0] == {"default": "d"}
     assert seen[1] == {}
 
 

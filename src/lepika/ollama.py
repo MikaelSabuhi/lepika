@@ -14,8 +14,19 @@ from lepika.paths import lepika_home, logs_dir
 from lepika.system import System
 from lepika.updates import UpdateStep, changed
 
-# The official Linux installer, which both installs and upgrades in place.
-OLLAMA_INSTALL_SCRIPT = "curl -fsSL https://ollama.com/install.sh | sh"
+# The official Linux installer, which both installs and upgrades in place. Downloaded
+# in full before it runs: in `curl ... | sh` a failed download still exits 0 (the
+# pipeline's status is `sh`'s, which ran an empty script). The optional first argument
+# pins a version; it is `$1`, never spliced into the text, so it cannot inject shell.
+OLLAMA_INSTALL_SCRIPT = (
+    "s=$(curl -fsSL https://ollama.com/install.sh) || exit 1; "
+    'printf \'%s\\n\' "$s" | OLLAMA_VERSION="${1:-${OLLAMA_VERSION:-}}" sh'
+)
+
+
+def install_command(version: str = "") -> list[str]:
+    """The argv that runs the official installer, optionally pinned to `version`."""
+    return ["sh", "-c", OLLAMA_INSTALL_SCRIPT, "sh", version]
 
 
 # winget's APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE ("No applicable update found"):
@@ -76,7 +87,7 @@ def install_ollama(info: Machine, *, sys: System) -> None:
     elif info.os == "linux":
         # Streamed, not captured: the official script may prompt for sudo, and a
         # password prompt hidden behind captured output looks like a hang.
-        code = sys.call(["sh", "-c", OLLAMA_INSTALL_SCRIPT])
+        code = sys.call(install_command())
         # The binary on PATH, not the exit code, is what says the install worked.
         # The script runs under `set -e`, and everything past the point where the
         # engine lands — its own comment calls it optional — is the systemd setup
@@ -381,7 +392,7 @@ def upgrade_ollama(info: Machine, *, sys: System) -> None:
             sys.run(["brew", "upgrade", "ollama"], check=True)
     elif info.os == "linux":
         # Streamed, not captured: the script may prompt for sudo.
-        if sys.call(["sh", "-c", OLLAMA_INSTALL_SCRIPT]) != 0:
+        if sys.call(install_command()) != 0:
             raise FriendlyError(
                 "Ollama upgrade failed.",
                 "See https://ollama.com/download/linux for manual install steps.",

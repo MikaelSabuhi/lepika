@@ -393,9 +393,6 @@ def test_model_add_not_gguf_refusal_stays_an_error_where_imports_cannot_run(
     assert "full weights" in result.exception.problem
 
 
-_INTERIM = "'a/b-GGUF' is gated — Ollama can't pull it directly."
-
-
 def _refused(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     """Ollama refuses every pull as it does a gated, private or missing hf.co repo."""
     pulled: list[str] = []
@@ -461,12 +458,30 @@ def test_gguf_only_bare_repo_not_gguf_refusal_stays_an_error(
     assert fake_import["imported"] == []
 
 
+def _token_install(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[Path]]]:
+    """A restricted GGUF repo lists its one build only to a token; Ollama builds it."""
+    build = gguf.Build("Q4_K_M", 4_000_000_000, ("model-Q4_K_M.gguf",))
+
+    def list_builds(repo: str, token: str = "", *, sys: Any) -> list[gguf.Build]:
+        if not token:
+            raise gguf.Unavailable("401")
+        return [build]
+
+    monkeypatch.setattr(gguf, "list_builds", list_builds)
+    created: list[tuple[str, list[Path]]] = []
+    monkeypatch.setattr(
+        engine, "create_from_gguf", lambda url, name, files, **k: created.append((name, files))
+    )
+    return created
+
+
 def test_gated_repo_refusal_asks_for_a_token(
     fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(system, "REAL", FakeSystem())
     _refused(monkeypatch)
     asked = _restricted(monkeypatch, True)
+    created = _token_install(monkeypatch)
     calls: list[str] = []
 
     def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
@@ -479,14 +494,13 @@ def test_gated_repo_refusal_asks_for_a_token(
     fake_ui = FakeUI(reader=lambda *a, **k: "hf_new")
     monkeypatch.setattr(ui, "REAL", fake_ui)
     result = runner.invoke(cli.app, ["model", "add", "hf.co/a/b-GGUF"])
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == _INTERIM
-    assert result.exception.fix == "Pick an ungated GGUF build for now."
+    assert result.exit_code == 0, result.output
     assert asked == [("a/b-GGUF", "")]
     assert calls == ["", "hf_new"]
     assert len(fake_ui.asked) == 1
-    assert config.load().hf_token == "hf_new"
+    assert [name for name, _files in created] == ["hf.co/a/b-GGUF"]
+    # The token typed at the prompt survives the model's own save.
+    assert config.load() == config.Config(model="hf.co/a/b-GGUF", hf_token="hf_new")
 
 
 def test_gated_repo_with_licence_missing_says_so(
@@ -566,15 +580,18 @@ def test_restricted_safetensors_repo_keeps_the_refusal_where_imports_cannot_run(
 def test_gguf_only_bare_repo_refusal_takes_the_same_path(
     fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(system, "REAL", FakeSystem(environ={"HF_TOKEN": "hf_x"}))
     monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: GGUF_ONLY)
     pulled = _refused(monkeypatch)
     asked = _restricted(monkeypatch, True)
+    created = _token_install(monkeypatch)
     result = runner.invoke(cli.app, ["model", "add", "a/b-GGUF"])
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == _INTERIM
+    assert result.exit_code == 0, result.output
     assert pulled == ["hf.co/a/b-GGUF"]
     assert [repo for repo, _token in asked] == ["a/b-GGUF"]
+    assert [name for name, _files in created] == ["hf.co/a/b-GGUF"]
+    assert fake_import["imported"] == []
+    assert config.load().model == "hf.co/a/b-GGUF"
 
 
 def test_model_add_gated_repo_asks_for_a_token_once_then_retries(

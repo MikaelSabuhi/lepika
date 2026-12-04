@@ -36,7 +36,9 @@ Pick a number [2]:
 "Fits your GPU" leaves a fifth of the GPU's memory for the 16k context window.
 The ★ is the largest quantized build that fits there (F16/BF16 are listed, never
 recommended). Builds too big for your RAM are hidden. If the Hub cannot be reached
-— offline, or a gated repo without a token — Ollama picks its own default, as before.
+(offline), Ollama picks its own default, as before. A gated or private repo LePika
+cannot list without a token asks for one, then asks you to name a build if it has
+several.
 Know the tag you want? `hf.co/<org>/<repo>:Q4_K_M` skips the question entirely.
 Running without a terminal, say in a script? The ★ is taken for you.
 
@@ -70,8 +72,27 @@ imports safetensors weights you already downloaded into Ollama and makes them th
 default (`--name` to pick the name, `--quant` to pick the quantization). The folder is
 only read, never modified or deleted.
 
-## Gated repos
+## Gated and private repos
 
-Gated Hugging Face repos need a token: export `HF_TOKEN` or answer the one-time prompt.
+Gated Hugging Face repos need two things: the licence accepted on the repo's page
+(signed in to Hugging Face), and a read token from
+[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) — export
+`HF_TOKEN` or answer the one-time prompt. A private repo needs a token that can read it.
 The token is stored in `~/.lepika/config.toml` (mode `0600`); Server mode keeps it in
 `stack/.env` (also `0600`). It is never written to logs.
+
+Ollama cannot pull a gated or private GGUF repo itself, so LePika downloads the build
+with your token into `~/.lepika/hf` and loads it into Ollama under the name you typed —
+on a remote engine (`lepika connect`) too:
+
+```sh
+lepika model add hf.co/<org>/<repo>:Q4_K_M
+```
+
+- **The tag** names the build: its quantization (`Q4_K_M`), or its file name without
+  `.gguf`. A repo with a single build needs no tag; with several, LePika lists them.
+- **Disk:** about 2.2× the build free in Express mode (the download plus Ollama's
+  copy), 1.1× on a remote engine or in Server mode. The download is deleted once Ollama
+  has the model, and kept if the build fails, so running the same command resumes it.
+- **Not yet:** builds split across several `.gguf` files. On a remote engine the chat
+  template's tool support is not checked.

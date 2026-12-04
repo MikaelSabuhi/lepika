@@ -13,7 +13,8 @@ import contextlib
 import dataclasses
 import re
 import shutil
-from pathlib import Path
+from collections.abc import Sequence
+from pathlib import Path, PurePosixPath
 
 from rich.markup import escape
 
@@ -76,6 +77,27 @@ def _ram_advisory(label: str, quantized: int, info: Machine, *, ui: UI) -> None:
         )
 
 
+def _check_disk(need: int, label: str, *, store: bool, sys: System) -> None:
+    """Refuse a download the disks cannot hold: `~/.lepika`, and Ollama's store if asked.
+
+    `store`: Ollama writes its copy on this machine, into its own store — on a stock
+    Linux service install /usr/share/ollama/.ollama, often not the disk $HOME is on.
+    The smaller of the two decides, because either one filling up fails the install.
+    """
+    disks = {paths.lepika_home()}  # created on access, so it is always there
+    if store:
+        ollama_store = mlx.ollama_store(sys=sys)
+        if ollama_store.exists():
+            disks.add(ollama_store)
+    free = min(sys.disk_free(disk) for disk in disks)
+    if free < need:
+        raise FriendlyError(
+            f"Not enough disk: {label} needs ~{engine.human_size(need)} free "
+            f"({engine.human_size(free)} available).",
+            "Free some space or pick a smaller model.",
+        )
+
+
 def import_repo(
     info: Machine,
     cfg: config.Config,
@@ -117,23 +139,9 @@ def import_repo(
     method = hf.quant_method(hf.fetch_config(repo, dest, token, sys=sys))
     # Only what download fetches (download_bytes skips the GGUF/PyTorch twins), plus
     # the copy Ollama writes — a quarter of a raw source, all of a quantized one.
-    # Two filesystems can be involved: the download lands under ~/.lepika, while
-    # Ollama writes into its own store — on a stock Linux service install that is
-    # /usr/share/ollama/.ollama, often not the disk $HOME is on. The smaller of the
-    # two decides, because either one filling up fails the import.
     store_bytes = pre.download_bytes if method is not None else pre.download_bytes // 4
     need = int((pre.download_bytes + store_bytes) * 1.1)
-    disks = {paths.lepika_home()}  # created on access, so it is always there
-    store = mlx.ollama_store(sys=sys)
-    if store.exists():
-        disks.add(store)
-    free = min(sys.disk_free(disk) for disk in disks)
-    if free < need:
-        raise FriendlyError(
-            f"Not enough disk: {repo} needs ~{engine.human_size(need)} free "
-            f"({engine.human_size(free)} available).",
-            "Free some space or pick a smaller model.",
-        )
+    _check_disk(need, repo, store=True, sys=sys)
     _ram_advisory(repo, store_bytes, info, ui=ui)
     how = (
         f"import it as-is (already {escape(method)}-quantized, ~{engine.human_size(store_bytes)})"
@@ -155,12 +163,143 @@ def import_repo(
         sys=sys,
     )
     # Ollama holds its own copy now; a failed import above keeps `dest` for a resumed retry.
+    _unstage(dest)
+    return cfg, repo
+
+
+def _unstage(dest: Path) -> None:
+    """Remove a staged download once Ollama holds its own copy."""
     shutil.rmtree(dest, ignore_errors=True)
     with contextlib.suppress(OSError):
         # `<org>/` is left behind by the repo directory above it. `rmdir` refuses a
         # non-empty directory, so another repo from the same org is never touched.
         dest.parent.rmdir()
-    return cfg, repo
+
+
+def _rmdir_up(path: Path, top: Path) -> None:
+    """Remove `path` and its parents up to `top`, stopping at the first that is not empty.
+
+    One already gone is passed over: an earlier call may have removed it.
+    """
+    with contextlib.suppress(OSError):
+        while True:
+            if path.exists():
+                path.rmdir()
+            if path == top:
+                return
+            path = path.parent
+
+
+def _unstage_build(dest: Path, files: Sequence[str]) -> None:
+    """Remove one GGUF build's staged files once Ollama holds its own copy.
+
+    Only the build's own files and the metadata `hf download` kept for them: another
+    build's partial download, or a mixed repo's staged safetensors, stays put.
+    """
+    meta = dest / ".cache" / "huggingface"
+    for name in files:
+        for path in (dest / name, meta / "download" / f"{name}.metadata"):
+            path.unlink(missing_ok=True)
+            _rmdir_up(path.parent, dest)
+    if not (meta / "download").exists():
+        # No metadata left for any file: the cache's .gitignore is all that remains.
+        (meta / ".gitignore").unlink(missing_ok=True)
+        _rmdir_up(meta, dest)
+    # The repo directory, and `<org>/` too when this was its last repo.
+    _rmdir_up(dest, dest.parent)
+
+
+def _pick_build(repo: str, tag: str, builds: list[gguf.Build]) -> gguf.Build:
+    """The build a tag names — its quant, or its one file's name or stem — or the only one.
+
+    Only builds that name their files are candidates, so the one returned always has a
+    file to download and hand to `engine.create_from_gguf`.
+    """
+    builds = [b for b in builds if b.files]
+    if not builds:
+        raise FriendlyError(
+            f"'{repo}' has no GGUF build LePika can install.",
+            "Pick a repo that ships a GGUF model file.",
+        )
+    if not tag:
+        if len(builds) == 1:
+            return builds[0]
+        raise FriendlyError(
+            f"'{repo}' has several GGUF builds.",
+            f"Name one: lepika model add hf.co/{repo}:<{'|'.join(b.quant for b in builds)}>",
+        )
+    wanted = tag.lower()
+    for build in builds:
+        names = {build.quant.lower()}
+        if len(build.files) == 1:
+            file = PurePosixPath(build.files[0])
+            names |= {file.name.lower(), file.stem.lower()}
+        if wanted in names:
+            return build
+    raise FriendlyError(
+        f"'{repo}' has no GGUF build tagged '{tag}'.",
+        f"Pick one of: {', '.join(b.quant for b in builds)}.",
+    )
+
+
+def fetch_gguf(
+    info: Machine, cfg: config.Config, ref: ModelRef, token: str, *, sys: System, ui: UI
+) -> str:
+    """Install a GGUF build Ollama cannot pull: download it with the token, then build it.
+
+    The Hub keeps a gated or private repo closed to Ollama, so `hf download` fetches
+    the one build and `engine.create_from_gguf` uploads it to the engine — local or
+    remote — under the name as typed. Returns that name.
+    """
+    repo, tag = gguf.split_tag(ref.raw)
+    try:
+        builds = gguf.list_builds(repo, token, sys=sys)
+    except gguf.Unavailable as exc:
+        raise hf.hub_unreachable(repo) from exc
+    build = _pick_build(repo, tag, builds)
+    if len(build.files) > 1:
+        # Ollama's create over the API with several shards is not yet proven here.
+        raise FriendlyError(
+            f"'{repo}' ships this build as split GGUF files, which LePika can't install "
+            "from a gated repo yet.",
+            "Pick an unsplit build of it.",
+        )
+    installed = engine.list_models(
+        cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=sys
+    )
+    if any(engine.same_model(name, ref.raw) for name, _size in installed):
+        ui.say(f"{escape(ref.raw)} is already installed.")
+        return ref.raw
+    size = build.size_bytes
+    # The download always lands under ~/.lepika. Ollama's copy lands on this machine
+    # only when it is the engine LePika runs natively; a container or a remote
+    # engine keeps it elsewhere, out of reach of a free-space check here.
+    store = cfg.mode == "express" and cfg.engine_managed
+    _check_disk(int(size * (2.2 if store else 1.1)), repo, store=store, sys=sys)
+    _ram_advisory(repo, size, info, ui=ui)
+    dest = hf.download_dir(repo)
+    ui.say(
+        f"Downloading {escape(build.files[0])} ({engine.human_size(size)}) "
+        "with your Hugging Face token…"
+    )
+    hf.download(repo, dest, token, files=build.files, sys=sys)
+    engine.create_from_gguf(
+        cfg.engine_url,
+        ref.raw,
+        [dest / file for file in build.files],
+        key=cfg.engine_key,
+        managed=cfg.engine_managed,
+        sys=sys,
+        ui=ui,
+    )
+    # A failed build above keeps the download for a resumed retry.
+    _unstage_build(dest, build.files)
+    if cfg.engine_managed:
+        _ensure_tools(cfg, ref.raw, sys=sys, ui=ui)
+    else:
+        # `ollama create` cannot send a remote engine's key (rule 9), so no repair.
+        ui.say(f"✓ {escape(ref.raw)} ready (tool support not checked on a remote engine).")
+    return ref.raw
 
 
 # Ollama's name charset, with an optional `org/` in front. Each part starts alphanumeric,
@@ -322,20 +461,18 @@ def _pull_gguf(
         if listed or not serving.import_allowed(cfg, info):
             raise
         return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
-    except engine.PullRefused as exc:
+    except engine.PullRefused:
         if not hf.restricted(repo, hf.token_for(cfg, sys=sys), sys=sys):
             raise
-        pre, _token, cfg = preflight_with_token(repo, cfg, sys=sys, ui=ui)
+        pre, token, cfg = preflight_with_token(repo, cfg, sys=sys, ui=ui)
         if not pre.has_gguf and pre.has_safetensors:
             # Ollama could not open the repo, so it never saw the format: a gated
             # safetensors repo lands here, not in NotGGUF.
             if listed or not serving.import_allowed(cfg, info):
                 raise
             return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
-        raise FriendlyError(
-            f"'{repo}' is gated — Ollama can't pull it directly.",
-            "Pick an ungated GGUF build for now.",
-        ) from exc
+        # Any GGUF in the listing, beside safetensors or not: the token downloads it.
+        return cfg, fetch_gguf(info, cfg, ref, token, sys=sys, ui=ui)
     if cfg.engine_managed:
         # Registry models are Ollama-curated; only hf.co pulls carry community
         # templates — sometimes stripped of their tool handling, which turns every

@@ -323,10 +323,11 @@ def test_gated_with_valid_token_and_refused_file_is_licence_not_accepted(code: i
     assert hub.request_timeouts[-1] == 5
 
 
-def test_gated_with_valid_token_and_downloadable_file_is_generic() -> None:
+@pytest.mark.parametrize("status", [200, 302])
+def test_gated_with_valid_token_and_downloadable_file_is_generic(status: int) -> None:
     hub = _hub(
         {"gated": "manual", "siblings": _SIBLINGS},
-        extra=_token(valid=True, head=FakeResponse(b"")),
+        extra=_token(valid=True, head=FakeResponse(b"", status=status)),
     )
     with pytest.raises(FriendlyError) as exc:
         _failing_preflight(hub, token="hf_valid")
@@ -415,11 +416,15 @@ def test_an_unanswered_whoami_does_not_reject_the_token() -> None:
     assert exc.value.problem.endswith("or your token can't see it.")
 
 
-def test_a_public_repo_that_failed_to_list_is_a_generic_failure() -> None:
+@pytest.mark.parametrize("token", ["", "hf_x"])
+def test_a_public_repo_that_failed_to_list_is_a_generic_failure(token: str) -> None:
+    # Only the model API is routed: a public repo never needs whoami or a HEAD.
+    hub = _hub({"gated": False}, output="ConnectionError: boom")
     with pytest.raises(FriendlyError) as exc:
-        _failing_preflight(_hub({"gated": False}, output="ConnectionError: boom"))
-    assert not isinstance(exc.value, hf.GatedRepo)
+        _failing_preflight(hub, token=token)
+    assert type(exc.value) is FriendlyError
     assert "Could not list" in exc.value.problem
+    assert [r.full_url for r in hub.requested] == [_HUB_MODEL]
 
 
 @pytest.mark.parametrize(
@@ -438,9 +443,10 @@ def test_an_unreachable_hub_is_hub_unreachable(failure: BaseException) -> None:
 
 
 @pytest.mark.parametrize("code", [429, 500, 503])
-def test_another_hub_status_is_a_generic_failure(code: int) -> None:
+@pytest.mark.parametrize("token", ["", "hf_any"])
+def test_another_hub_status_is_a_generic_failure(code: int, token: str) -> None:
     with pytest.raises(FriendlyError) as exc:
-        _failing_preflight(_hub(raises=_http_error(code)), token="hf_any")
+        _failing_preflight(_hub(raises=_http_error(code)), token=token)
     assert type(exc.value) is FriendlyError
     assert "Could not list" in exc.value.problem
 
@@ -597,10 +603,12 @@ def test_ask_token_returns_the_stripped_answer_and_saves_nothing(isolated_home: 
     prompts: list[dict[str, Any]] = []
 
     def ask(prompt: str, **kwargs: Any) -> str:
-        prompts.append(kwargs)
+        prompts.append({"prompt": prompt, **kwargs})
         return " hf_new "
 
     assert hf.ask_token(ui=FakeUI(reader=ask)) == "hf_new"
+    # No reason in the prompt: it follows a gated repo and a rejected token alike.
+    assert prompts[0]["prompt"] == "Hugging Face token for this repo (Enter to cancel)"
     assert prompts[0]["password"] is True
     assert not config.config_path().exists()
 
@@ -729,7 +737,7 @@ def test_rejected_env_token_is_never_prompted(
         lambda: hf.hub_unreachable("x/y"),
     ],
 )
-def test_licence_not_accepted_is_never_prompted(
+def test_errors_a_token_cannot_fix_are_never_prompted(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, make: Callable[[], FriendlyError]
 ) -> None:
     """A token can't help these: whatever the Hub said is the answer, with no prompt."""

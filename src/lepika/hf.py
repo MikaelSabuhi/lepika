@@ -468,14 +468,15 @@ def token_for(cfg: Config, *, sys: System) -> str:
 
 
 def ask_token(*, ui: UI) -> str:
-    """Ask once — only after a gated pre-flight, so public repos never see a prompt.
+    """Ask once — only when a token can help: a gated repo with none, or a saved
+    token the Hub rejected. Public repos never see a prompt.
 
     Saves nothing: `acquire.preflight_with_token` saves a non-empty answer. Empty
-    means the user has no token; the caller turns that into the licence hint.
+    means the user has no token; the caller re-raises the error that asked.
     """
     # No terminal skips, as Enter does.
     return ui.ask(
-        "Hugging Face token (this repo is gated; Enter to cancel)",
+        "Hugging Face token for this repo (Enter to cancel)",
         password=True,
         default="",
     ).strip()

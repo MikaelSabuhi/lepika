@@ -230,6 +230,9 @@ def _env(token: str, environ: Mapping[str, str]) -> dict[str, str]:
     if token:
         # The child reads HF_TOKEN; the command line never carries it (rule 11).
         env["HF_TOKEN"] = token
+        # huggingface_hub counts a token from the environment as implicit, so a shell
+        # that sets this switch would silently block the one LePika hands over.
+        env.pop("HF_HUB_DISABLE_IMPLICIT_TOKEN", None)
     else:
         # Without one the request is anonymous: huggingface_hub would otherwise send
         # whatever token an earlier `hf auth login` left on this machine. B105: a

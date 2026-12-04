@@ -212,8 +212,13 @@ def test_hf_env_anonymous_disables_implicit_token() -> None:
 
 
 def test_hf_env_with_token_sets_it_once() -> None:
-    env = hf._env("tok", {})
-    assert env["HF_TOKEN"] == "tok"
+    # huggingface_hub counts an env HF_TOKEN as implicit, so a shell's switch would
+    # silently block the token LePika hands over.
+    env = hf._env("tok", {"HF_TOKEN": "canary", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1"})
+    supplied = env.get("HF_TOKEN") == "tok"
+    assert supplied, "LePika's token was not handed over"
+    leaked = "canary" in env.values()
+    assert not leaked, "canary leaked"
     assert "HF_HUB_DISABLE_IMPLICIT_TOKEN" not in env
 
 

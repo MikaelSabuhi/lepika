@@ -166,6 +166,13 @@ def _sources(root: Path = SRC) -> list[Path]:
 
 
 def _is_environ(node: ast.expr) -> bool:
+    """`environ` itself, or `environ.items()`: every pair in it, copied either way."""
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "items"
+    ):
+        node = node.func.value
     return (isinstance(node, ast.Name) and node.id == "environ") or (
         isinstance(node, ast.Attribute) and node.attr == "environ"
     )
@@ -186,8 +193,8 @@ def _shell_env_copies(tree: ast.AST) -> list[int]:
         copied: list[ast.expr] = []
         if isinstance(node, ast.Call):
             callee = _callee(node.func)
-            # `dict(environ)` and `copy.copy(environ)`.
-            if callee in {"dict", "copy", "deepcopy"}:
+            # `dict(environ)`, `copy.copy(environ)` and `env.update(environ)`.
+            if callee in {"dict", "copy", "deepcopy", "update"}:
                 copied += node.args[:1]
             # `environ.copy()`.
             if isinstance(node.func, ast.Attribute) and callee == "copy":
@@ -204,6 +211,9 @@ def _shell_env_copies(tree: ast.AST) -> list[int]:
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             # `environ | {...}` and `{...} | environ`.
             copied += [node.left, node.right]
+        elif isinstance(node, ast.DictComp):
+            # `{k: v for k, v in environ.items()}`, filtered or not.
+            copied += [generator.iter for generator in node.generators]
         elif isinstance(node, ast.AugAssign) and isinstance(node.op, ast.BitOr):
             # `env |= environ`.
             copied.append(node.value)
@@ -228,14 +238,22 @@ def test_the_shell_env_guard_recognises_every_copy() -> None:
             "copy.copy(os.environ)",
             "copy.deepcopy(environ)",
             "env |= os.environ",
+            "env.update(os.environ)",
+            "env.update(environ)",
+            "dict(os.environ.items())",
+            "{k: v for k, v in os.environ.items()}",
+            "{k: v for k, v in environ.items() if k.startswith('LC_')}",
             "dict(env)",
             "os.environ.get('X')",
             "env | {'A': '1'}",
             "copy.copy(env)",
             "dict(**env)",
+            "env.update(other)",
+            "dict(env.items())",
+            "{k: v for k, v in env.items()}",
         ]
     )
-    assert sorted(_shell_env_copies(ast.parse(source))) == list(range(1, 15))
+    assert sorted(_shell_env_copies(ast.parse(source))) == list(range(1, 20))
 
 
 # The modules that may copy the shell's environment: the table itself, and the

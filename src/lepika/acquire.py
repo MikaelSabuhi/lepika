@@ -43,7 +43,11 @@ def _confirm(question: str, *, ui: UI) -> bool:
 def preflight_with_token(
     repo: str, cfg: config.Config, *, sys: System, ui: UI
 ) -> tuple[hf.Preflight, str, config.Config]:
-    """List the repo; on a gated answer ask for a token once and try again.
+    """List the repo; when a token would help, ask for one once and try again.
+
+    Only two answers ask: gated with no token, and a saved token the Hub rejected.
+    A rejected HF_TOKEN is the user's to fix in the shell — a typed token would lose
+    to it on the next run — and every other failure is one a token cannot change.
 
     Also the config as it now is on disk. A typed token is a credential, saved the
     moment it is given (0600, like every config write), so a download that fails
@@ -52,7 +56,9 @@ def preflight_with_token(
     token = hf.token_for(cfg, sys=sys)
     try:
         return hf.preflight(repo, token, sys=sys), token, cfg
-    except hf.GatedRepo:
+    except (hf.GatedRepo, hf.TokenRejected) as exc:
+        if isinstance(exc, hf.TokenRejected) and sys.environ.get("HF_TOKEN", "").strip():
+            raise hf.token_rejected(from_env=True) from exc
         token = hf.ask_token(ui=ui)
         if not token:
             raise

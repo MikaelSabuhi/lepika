@@ -70,9 +70,9 @@ def test_preflight_of_a_public_repo_lists_files(tmp_path: Path) -> None:
 def test_preflight_of_a_missing_repo_is_not_found(tmp_path: Path) -> None:
     with pytest.raises(FriendlyError) as raised:
         hf.preflight("lepika-canary-no-such-org/no-such-repo-0000", sys=_no_stored_token(tmp_path))
-    # Exactly the not-found branch: a GatedRepo or the generic listing failure would
-    # send the user to accept a licence or check their connection instead.
-    assert type(raised.value) is FriendlyError
+    # Exactly RepoMissing (no token sent): a GatedRepo, HubUnreachable or the generic
+    # listing failure would send the user to accept a licence or check their connection.
+    assert type(raised.value) is hf.RepoMissing
     assert "is not on Hugging Face" in raised.value.problem
 
 

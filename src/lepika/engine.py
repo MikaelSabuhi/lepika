@@ -25,6 +25,8 @@ _DELETE_TIMEOUT = 30.0
 # A pull streams for as long as the download takes; only silence is a failure.
 _PULL_IDLE_TIMEOUT = 300.0
 _LOAD_TIMEOUT = 600  # a 27B read from disk into memory
+_PROBE_TIMEOUT = 30.0  # a blob HEAD: a lookup, never a transfer
+_REPORT_EVERY = 1 << 20
 
 IMPORT_QUANT = "nvfp4"  # what Ollama's own MLX library builds use
 IMPORT_QUANTS: tuple[str, ...] = ("nvfp4", "int4")  # what its MLX runner accepts for `-q`
@@ -38,18 +40,25 @@ MLX_HINT = (
 
 
 class _Upload:
-    """A file read for urllib in chunks, each one reported: never held whole in memory."""
+    """A file read for urllib in chunks: never held whole in memory.
+
+    Progress is reported once per MiB sent, and at the end: http.client reads 8 KiB
+    at a time, so reporting every read would redraw the bar millions of times.
+    """
 
     def __init__(self, file: BinaryIO, size: int, report: ProgressFn) -> None:
         self.file = file
         self.size = size
         self.report = report
         self.sent = 0
+        self.reported = 0
 
     def read(self, n: int = -1) -> bytes:
         chunk = self.file.read(n)
         self.sent += len(chunk)
-        self.report(self.sent, self.size)
+        if self.sent - self.reported >= _REPORT_EVERY or (not chunk and self.sent > self.reported):
+            self.reported = self.sent
+            self.report(self.sent, self.size)
         return chunk
 
 
@@ -260,19 +269,37 @@ def _create_failed(name: str, detail: str) -> FriendlyError:
     )
 
 
-def _open(request: urllib.request.Request, url: str, managed: bool, *, sys: System) -> Response:
-    """Open an engine request: a refused key or an engine not answering is friendly.
+def _open(
+    request: urllib.request.Request,
+    url: str,
+    lost: FriendlyError,
+    *,
+    sys: System,
+    timeout: float = _PULL_IDLE_TIMEOUT,
+) -> Response:
+    """Open an engine request: a refused key is `_rejected`; no answer raises `lost`.
 
     An `HTTPError` other than 401/403 passes through for the caller to read.
     """
     try:
-        return sys.open_url(request, timeout=_PULL_IDLE_TIMEOUT)
+        return sys.open_url(request, timeout=timeout)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
+            exc.close()
             raise _rejected(url) from exc
         raise
     except Exception as exc:
-        raise _unreachable(url, managed) from exc
+        raise lost from exc
+
+
+def _http_detail(exc: urllib.error.HTTPError) -> str:
+    """Ollama's own `{"error": ...}` from an error answer, else its status."""
+    with exc:
+        try:
+            error = json.loads(exc.read().decode("utf-8", "replace")).get("error")
+        except Exception:
+            error = None
+    return str(error) if error else f"HTTP {exc.code}"
 
 
 def _sha256(file: Path, *, ui: UI) -> str:
@@ -288,28 +315,34 @@ def _sha256(file: Path, *, ui: UI) -> str:
 
 
 def _ensure_blob(
-    url: str, name: str, file: Path, key: str, managed: bool, *, sys: System, ui: UI
+    url: str, name: str, file: Path, key: str, lost: FriendlyError, *, sys: System, ui: UI
 ) -> str:
     """Hash `file`, then upload it as blob `sha256:<hex>` unless the engine holds it.
 
-    Returns the hex digest. A HEAD 404 is urllib's exception for "absent".
+    Returns the hex digest. A HEAD 404 is urllib's exception for "absent"; a HEAD
+    that gets no answer raises `lost`.
     """
     digest = _sha256(file, ui=ui)
     path = f"/api/blobs/sha256:{digest}"
     try:
-        with _open(_request(url, path, key, "HEAD"), url, managed, sys=sys):
+        head = _request(url, path, key, "HEAD")
+        with _open(head, url, lost, sys=sys, timeout=_PROBE_TIMEOUT):
             return digest  # already there: a rerun never sends gigabytes twice
     except urllib.error.HTTPError as exc:
-        if exc.code != 404:
-            raise _unreachable(url, managed) from exc
+        with exc:
+            if exc.code != 404:
+                detail = f"the engine answered HTTP {exc.code} for {file.name}"
+                raise _create_failed(name, detail) from exc
     size = file.stat().st_size
+    cut = _create_failed(name, f"the upload of {file.name} was interrupted")
     with ui.progress(f"Uploading {file.name}") as report, file.open("rb") as f:
         request = _request(url, path, key, "POST", upload=_Upload(f, size, report))
         try:
-            with _open(request, url, managed, sys=sys) as response:
+            with _open(request, url, cut, sys=sys) as response:
                 status = response.status
         except urllib.error.HTTPError as exc:
-            status = exc.code
+            with exc:
+                status = exc.code
     if status not in (200, 201):
         raise _create_failed(name, f"the engine refused {file.name} (HTTP {status})")
     return digest
@@ -330,14 +363,23 @@ def create_from_gguf(
     logger.info("engine.create", model=name, url=url)
     try:
         blobs: dict[str, str] = {}
-        for file in files:
-            digest = _ensure_blob(url, name, file, key, managed, sys=sys, ui=ui)
+        # Only the first request can honestly say the engine is unreachable: once it
+        # has answered, a lost connection is an interrupted build.
+        for i, file in enumerate(files):
+            lost = (
+                _unreachable(url, managed)
+                if i == 0
+                else _create_failed(name, f"the check of {file.name} was interrupted")
+            )
+            digest = _ensure_blob(url, name, file, key, lost, sys=sys, ui=ui)
             blobs[file.name] = f"sha256:{digest}"
         body = {"model": name, "files": blobs, "stream": True}
+        cut = _create_failed(name, "the build was interrupted")
         try:
-            response = _open(_request(url, "/api/create", key, "POST", body), url, managed, sys=sys)
+            response = _open(_request(url, "/api/create", key, "POST", body), url, cut, sys=sys)
         except urllib.error.HTTPError as exc:
-            raise _unreachable(url, managed) from exc
+            # Ollama refuses a bad name or files map with a 400 and a JSON reason.
+            raise _create_failed(name, _http_detail(exc)) from exc
         _read_create(name, response)
     except FriendlyError as exc:
         logger.warning("engine.create", model=name, result=exc.problem)

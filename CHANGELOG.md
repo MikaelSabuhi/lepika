@@ -9,6 +9,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Gated and private Hugging Face GGUF repos install with your Hugging Face token:
+  accept the licence on the repo's page, then `lepika model add hf.co/<org>/<repo>`
+  asks for a read token once (or uses `HF_TOKEN`), downloads the build and loads it
+  into Ollama under the same name — on any engine, remote ones included.
 - The quantization picker lists GGUF builds whose file names carry no standard
   quantization (e.g. `…-Mix-31G.gguf`) under their file name, instead of hiding them.
 

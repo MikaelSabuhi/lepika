@@ -65,7 +65,9 @@ prerequisites; uv fetches its own Python.
   mode), and for any `hf.co/…` GGUF repo a picker that sizes every quantization
   against your GPU and recommends one. No guessing whether a 27B fits in 16 GB.
 - **Any model, one field** — Ollama tags, Hugging Face GGUF builds, or full-weight
-  safetensors repos. [Model guide →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md)
+  safetensors repos. Gated or private GGUF repos too: accept the licence on the
+  repo's page and have a read token ready (`HF_TOKEN`, or paste it when asked).
+  [Model guide →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md)
 - **Private by default** — Express listens on `127.0.0.1`, full stop. Sharing the
   stack with your network is a Server-mode feature (`lepika expose`).
 - **Two modes** — ⚡ **Express** (default): everything native, no Docker.

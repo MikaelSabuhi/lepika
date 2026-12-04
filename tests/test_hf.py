@@ -639,6 +639,24 @@ def test_download_streams_hf_with_excludes_and_the_token_in_env(isolated_home: P
     assert entry["result"] == "success"
 
 
+def test_download_of_named_files_has_no_excludes(isolated_home: Path) -> None:
+    dest = isolated_home / "hf" / "org" / "repo"
+    sys = FakeSystem()
+    hf.download("org/repo", dest, token="hf_secret", files=["a.gguf", "b.gguf"], sys=sys)
+    cmd, kwargs = sys.streamed[0]
+    assert cmd == [
+        *hf.HF_CMD,
+        "download",
+        "org/repo",
+        "a.gguf",
+        "b.gguf",
+        "--local-dir",
+        str(dest),
+    ]
+    assert "hf_secret" not in " ".join(cmd)
+    assert kwargs["env"]["HF_TOKEN"] == "hf_secret"
+
+
 def test_download_failure_hints_that_a_retry_resumes(isolated_home: Path) -> None:
     with pytest.raises(FriendlyError) as exc:
         hf.download("org/repo", isolated_home / "x", sys=FakeSystem(stream=(1, "boom")))

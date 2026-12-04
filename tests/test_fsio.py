@@ -87,3 +87,60 @@ def test_write_private_does_not_leak_the_file_handle_when_chmod_fails(
         fsio.write_private(tmp_path / "config.toml", "s3cret\n")
     assert opened
     assert opened == closed
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_open_private_append_creates_0600(tmp_path: Path) -> None:
+    path = tmp_path / "ollama.log"
+    with fsio.open_private_append(path) as handle:
+        handle.write(b"line\n")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert path.read_bytes() == b"line\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_open_private_append_tightens_existing_0664(tmp_path: Path) -> None:
+    """An older LePika created its logs under the umask; they are tightened, not kept."""
+    path = tmp_path / "openwebui.log"
+    path.write_bytes(b"earlier run\n")
+    os.chmod(path, 0o664)
+    with fsio.open_private_append(path) as handle:
+        handle.write(b"this run\n")
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    # Appended to, never truncated.
+    assert path.read_bytes() == b"earlier run\nthis run\n"
+
+
+def test_open_private_append_keeps_line_endings_as_written(tmp_path: Path) -> None:
+    path = tmp_path / "ollama.log"
+    with fsio.open_private_append(path) as handle:
+        handle.write(b"a\nb\n")
+    assert path.read_bytes() == b"a\nb\n"
+
+
+def test_open_private_append_does_not_leak_the_file_handle_when_chmod_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def refuse(fd: int, mode: int) -> None:
+        raise OSError("chmod refused")
+
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "fchmod", refuse, raising=False)
+    with pytest.raises(OSError, match="chmod refused"):
+        fsio.open_private_append(tmp_path / "ollama.log")
+    assert opened
+    assert opened == closed

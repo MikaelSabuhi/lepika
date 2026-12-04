@@ -20,7 +20,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, Self, runtime_checkable
 
-from lepika import privacy, proc
+from lepika import fsio, privacy, proc
 from lepika.errors import CommandNotFound
 
 # Windows: DETACHED_PROCESS (0x8) | CREATE_NEW_PROCESS_GROUP (0x200)
@@ -67,8 +67,9 @@ def _bind_address(address: str, port: int) -> bool:
 def _spawn_with(
     popen: Callable[..., Any], cmd: Sequence[str], *, env: Mapping[str, str], log: Path
 ) -> int:
-    """Start `cmd` detached through `popen`, its output appended to `log`; its pid."""
-    handle = log.open("ab")
+    """Start `cmd` detached through `popen`, its output appended to `log` (readable
+    only by the owner: it can hold prompts and what failed); its pid."""
+    handle = fsio.open_private_append(log)
     try:
         child = popen(
             list(cmd),

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -165,6 +166,22 @@ def test_spawn_returns_the_pid_and_appends_output_to_the_log(
     assert set(kwargs) == {"stdout", "stderr", "env", *detach}
     # Appended to, never truncated: the previous run's output is still there.
     assert log.read_bytes() == b"earlier run\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_spawn_log_is_private(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A child's log can hold prompts, model names and what failed: owner-only, and an
+    older LePika's world-readable log is tightened."""
+    monkeypatch.setattr(subprocess, "Popen", FakePopen())
+    fresh = tmp_path / "ollama.log"
+    REAL.spawn(["ollama", "serve"], env={}, log=fresh)
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+    older = tmp_path / "openwebui.log"
+    older.write_bytes(b"earlier run\n")
+    older.chmod(0o644)
+    REAL.spawn(["ollama", "serve"], env={}, log=older)
+    assert stat.S_IMODE(older.stat().st_mode) == 0o600
 
 
 def test_spawn_closes_its_own_copy_of_the_log(

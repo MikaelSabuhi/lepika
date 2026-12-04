@@ -30,7 +30,8 @@ def _redact(
 # exception message, a traceback), so values are also scrubbed by what a credential
 # looks like. Twenty characters keeps ordinary names such as `hf_transfer` intact.
 _HF_TOKEN = re.compile(r"hf_[A-Za-z0-9]{20,}")
-_BEARER = re.compile(r"(Bearer )[^\s'\"]+", re.IGNORECASE)
+# Credential-shaped (8+ token characters) so prose like "the bearer of news" survives.
+_BEARER = re.compile(r"(Bearer[\s:]+)[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 _PLAIN_SCALARS = (int, float, bool, type(None))
 
 
@@ -59,11 +60,20 @@ def _write_line(line: str) -> None:
     # this on every test), and a long-lived handle would keep writing to the old file.
     # 0600 from the first byte, and `fchmod` tightens a log an older LePika created
     # under the umask, because the log may hold what failed commands printed.
-    fd = os.open(logs_dir() / LOG_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    if hasattr(os, "fchmod"):  # POSIX only; Windows ignores mode bits entirely
-        os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "a", encoding="utf-8") as f:
-        f.write(line + "\n")
+    # O_BINARY and newline="\n": one line ending on every OS, and no CRT translation.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
+    fd = os.open(logs_dir() / LOG_FILE, flags, 0o600)
+    # Windows has fchmod from 3.13, where it only toggles the read-only flag: harmless.
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+    # Not guarded above: a failing fdopen closes the fd itself, so closing it again
+    # could close a descriptor another thread was just handed.
+    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
+        handle.write(line + "\n")
 
 
 class _FileLogger:

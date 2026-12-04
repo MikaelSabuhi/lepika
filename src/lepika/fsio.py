@@ -15,9 +15,19 @@ def write_private(path: Path, text: str) -> None:
     keep. The rename means a write that dies halfway leaves the old file intact.
     """
     tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    if hasattr(os, "fchmod"):  # POSIX only; Windows ignores mode bits entirely
-        os.fchmod(fd, 0o600)
+    # O_BINARY: the text layer already writes the platform's line endings, and the
+    # CRT's own translation on top would turn them into "\r\r\n".
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+    fd = os.open(tmp, flags, 0o600)
+    # Windows has fchmod from 3.13, where it only toggles the read-only flag: harmless.
+    if hasattr(os, "fchmod"):
+        try:
+            os.fchmod(fd, 0o600)
+        except BaseException:
+            os.close(fd)
+            raise
+    # Not guarded above: a failing fdopen closes the fd itself, so closing it again
+    # could close a descriptor another thread was just handed.
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(text)
     os.replace(tmp, path)

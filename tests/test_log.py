@@ -4,6 +4,7 @@ import json
 import os
 import stat
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -110,3 +111,58 @@ def test_the_log_file_is_private(isolated_home: Path) -> None:
     path.chmod(0o644)
     log.get_logger().info("second")
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authorization: Bearer  abcdefgh12345",
+        "authorization: bearer\tabcdefgh12345",
+        "Authorization: Bearer:abcdefgh12345",
+    ],
+)
+def test_every_bearer_spelling_is_scrubbed(isolated_home: Path, header: str) -> None:
+    log.get_logger().warning("proc.stream", output=header)
+    assert "abcdefgh12345" not in _text()
+    assert "***" in _lines()[-1]["output"]  # type: ignore[operator]
+
+
+def test_prose_about_a_bearer_is_left_alone(isolated_home: Path) -> None:
+    log.get_logger().info("note", output="the bearer of news")
+    assert _lines()[-1]["output"] == "the bearer of news"
+
+
+def test_a_failed_chmod_does_not_leak_the_file_handle(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    opened: list[int] = []
+    closed: list[int] = []
+    real_open, real_close = os.open, os.close
+
+    def spy_open(*args: Any, **kwargs: Any) -> int:
+        fd = real_open(*args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    def spy_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def refuse(fd: int, mode: int) -> None:
+        raise OSError("chmod refused")
+
+    paths.logs_dir()  # create the directory before the spies go in
+    monkeypatch.setattr(os, "open", spy_open)
+    monkeypatch.setattr(os, "close", spy_close)
+    monkeypatch.setattr(os, "fchmod", refuse, raising=False)
+    with pytest.raises(OSError, match="chmod refused"):
+        log._write_line("x")
+    assert opened
+    assert opened == closed
+
+
+def test_the_log_has_no_carriage_returns(isolated_home: Path) -> None:
+    """One line ending on every OS, so a pasted log reads the same everywhere."""
+    log.get_logger().info("first", output="a\nb")
+    log.get_logger().info("second")
+    assert b"\r" not in (paths.logs_dir() / log.LOG_FILE).read_bytes()

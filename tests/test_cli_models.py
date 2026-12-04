@@ -525,12 +525,29 @@ def test_restricted_safetensors_repo_falls_through_to_an_import(
     fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Ollama cannot see the format of a repo it cannot open, so the listing decides."""
+    monkeypatch.setattr(system, "REAL", FakeSystem())
     _refused(monkeypatch)
-    _restricted(monkeypatch, True)
+    asked = _restricted(monkeypatch, True)
     result = runner.invoke(cli.app, ["model", "add", "hf.co/Qwen/Qwen3.5-2B"])
     assert result.exit_code == 0, result.output
+    assert asked == [("Qwen/Qwen3.5-2B", "")]
+    assert "ships full weights — importing it into Ollama instead" in _plain(result.output)
     assert fake_import["imported"][0][0] == "Qwen/Qwen3.5-2B"
     assert config.load().model == "Qwen/Qwen3.5-2B"
+
+
+def test_listed_gguf_repo_whose_token_listing_is_safetensors_keeps_the_refusal(
+    fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The listing already sent it to a pull: importing it would list it again, forever."""
+    listings = iter([GGUF_ONLY, SAFETENSORS])
+    monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: next(listings))
+    _refused(monkeypatch)
+    _restricted(monkeypatch, True)
+    result = runner.invoke(cli.app, ["model", "add", "a/b-GGUF"])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, engine.PullRefused)
+    assert fake_import["imported"] == []
 
 
 def test_restricted_safetensors_repo_keeps_the_refusal_where_imports_cannot_run(

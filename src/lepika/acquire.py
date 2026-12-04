@@ -304,7 +304,7 @@ def _pull_gguf(
 
     Returns like `acquire`. A public repo's refusal is Ollama's own; a restricted
     one goes through the token flow, and its listing decides what happens next.
-    `listed`: the file list already called it GGUF, so a NotGGUF is not imported —
+    `listed`: the file list already called it GGUF, so neither refusal is imported —
     `import_repo` would list it again and land back here.
     """
     # `hf.co/<org>/<repo>:tag` — the tag is Ollama's, not part of the repo id.
@@ -329,7 +329,7 @@ def _pull_gguf(
         if not pre.has_gguf and pre.has_safetensors:
             # Ollama could not open the repo, so it never saw the format: a gated
             # safetensors repo lands here, not in NotGGUF.
-            if not serving.import_allowed(cfg, info):
+            if listed or not serving.import_allowed(cfg, info):
                 raise
             return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
         raise FriendlyError(

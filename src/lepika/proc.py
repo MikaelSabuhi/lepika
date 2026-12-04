@@ -78,7 +78,7 @@ def run_logged(
     return result
 
 
-def call(cmd: Sequence[str]) -> int:
+def call(cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
     """Run a command on the user's own terminal and return its exit code.
 
     For commands that may prompt — `sudo`'s password, the Ollama install script — so
@@ -87,7 +87,7 @@ def call(cmd: Sequence[str]) -> int:
     """
     logger = get_logger()
     try:
-        code = subprocess.call(list(cmd))
+        code = subprocess.call(list(cmd), env=dict(env) if env is not None else None)
     except FileNotFoundError as exc:
         logger.error("proc.call", cmd=list(cmd), outcome="not found", output=str(exc))
         raise CommandNotFound(cmd[0]) from exc

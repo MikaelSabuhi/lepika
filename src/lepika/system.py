@@ -20,7 +20,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol, Self, runtime_checkable
 
-from lepika import proc
+from lepika import privacy, proc
 from lepika.errors import CommandNotFound
 
 # Windows: DETACHED_PROCESS (0x8) | CREATE_NEW_PROCESS_GROUP (0x200)
@@ -138,7 +138,7 @@ class System(Protocol):
         """A captured command, logged and friendly (`proc.run_logged`)."""
         ...
 
-    def call(self, cmd: Sequence[str]) -> int:
+    def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
         """A command on the user's own terminal (`proc.call`)."""
         ...
 
@@ -211,7 +211,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class RealSystem:
     """The machine itself. Each method delegates to the module that owns the effect,
-    looked up at call time, so the suite's guards (the `urlopen` one) still apply."""
+    looked up at call time, so the suite's guards (the `urlopen` one) still apply.
+
+    Every launch takes its environment from `privacy.enforce`: no child inherits the
+    shell's as it stands, and what LePika forces for a component is always set."""
 
     @property
     def environ(self) -> Mapping[str, str]:
@@ -227,10 +230,11 @@ class RealSystem:
         log: bool = True,
         ok: Collection[int] = (0,),
     ) -> subprocess.CompletedProcess[str]:
-        return proc.run_logged(cmd, check=check, env=env, timeout=timeout, log=log, ok=ok)
+        child_env = privacy.enforce(cmd, env, os.environ)
+        return proc.run_logged(cmd, check=check, env=child_env, timeout=timeout, log=log, ok=ok)
 
-    def call(self, cmd: Sequence[str]) -> int:
-        return proc.call(cmd)
+    def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
+        return proc.call(cmd, env=privacy.enforce(cmd, env, os.environ))
 
     def stream(
         self,
@@ -239,11 +243,12 @@ class RealSystem:
         env: Mapping[str, str] | None = None,
         cwd: Path | None = None,
     ) -> tuple[int, str]:
-        return proc.stream(cmd, env=env, cwd=cwd)
+        return proc.stream(cmd, env=privacy.enforce(cmd, env, os.environ), cwd=cwd)
 
     def spawn(self, cmd: Sequence[str], *, env: Mapping[str, str], log: Path) -> int:
+        child_env = privacy.enforce(cmd, env, os.environ)
         # Looked up at call time, so a test that patches `subprocess.Popen` reaches it.
-        return _spawn_with(subprocess.Popen, cmd, env=env, log=log)
+        return _spawn_with(subprocess.Popen, cmd, env=child_env, log=log)
 
     def which(self, name: str) -> str | None:
         return shutil.which(name)

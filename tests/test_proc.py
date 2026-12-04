@@ -109,6 +109,17 @@ def test_call_returns_the_exit_code(isolated_home: Path) -> None:
 
 
 @pytest.mark.real_subprocess
+def test_call_starts_the_child_with_the_env_it_is_given(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LEPIKA_PROBE", raising=False)
+    probe = "import os, sys; sys.exit(0 if os.environ.get('LEPIKA_PROBE') == 'x' else 4)"
+    env = dict(os.environ, LEPIKA_PROBE="x")
+    assert proc.call([sys.executable, "-c", probe], env=env) == 0
+    assert proc.call([sys.executable, "-c", probe]) == 4
+
+
+@pytest.mark.real_subprocess
 def test_call_turns_a_missing_binary_into_a_friendly_error(isolated_home: Path) -> None:
     with pytest.raises(FriendlyError) as exc:
         proc.call(["lepika-no-such-binary", "--help"])

@@ -3,13 +3,14 @@
 The unit suite fakes Ollama, the `hf` CLI and `ps`, so it only proves the code agrees
 with its own assumptions. These tests call the same functions production does and
 assert on LePika's classification, so a wording change upstream fails here instead of
-in a user's terminal. They need a running Ollama on 127.0.0.1:11434 and the network,
-and are deselected from the default run.
+in a user's terminal. Most need a running Ollama on 127.0.0.1:11434 and the network
+(the install-script ones need only `sh`), and all are deselected from the default run.
 """
 
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -96,3 +97,45 @@ def test_the_engine_reports_a_version_lepika_can_compare() -> None:
     # `_version_tuple` pads with zeros, so a version string with no numbers in it
     # would still give three: all zeros is how that failure shows.
     assert parsed > (0, 0, 0)
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX sh")
+def test_install_script_fails_when_the_download_fails(tmp_path: Path) -> None:
+    # A stub curl that fails like `curl -f` on an HTTP error; no host is contacted.
+    stub = tmp_path / "curl"
+    stub.write_text("#!/bin/sh\nexit 22\n")
+    stub.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    done = subprocess.run(
+        ["sh", "-c", ollama.OLLAMA_INSTALL_SCRIPT, "sh", ""],
+        env=env,
+        capture_output=True,
+        check=False,
+    )
+    assert done.returncode != 0
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs a POSIX sh")
+def test_install_script_pins_the_version_it_is_given(tmp_path: Path) -> None:
+    # The stub's "script" reports what the installer would see; no host is contacted.
+    stub = tmp_path / "curl"
+    report = 'echo "pinned=$OLLAMA_VERSION channel=${OLLAMA_CHANNEL:-}"'
+    stub.write_text(f"#!/bin/sh\necho '{report}'\n")
+    stub.chmod(0o755)
+    base = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}"}
+    base.pop("OLLAMA_VERSION", None)
+
+    def run(version: str, env: dict[str, str]) -> str:
+        done = subprocess.run(
+            ["sh", "-c", ollama.OLLAMA_INSTALL_SCRIPT, "sh", version],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return done.stdout
+
+    assert "pinned=0.40.21" in run("0.40.21", base)
+    # No argument: the caller's own environment still decides.
+    env = {**base, "OLLAMA_VERSION": "0.39.0", "OLLAMA_CHANNEL": "preview"}
+    assert "pinned=0.39.0 channel=preview" in run("", env)

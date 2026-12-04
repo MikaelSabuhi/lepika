@@ -863,3 +863,11 @@ def test_ensure_ollama_restart_that_cannot_stop_the_engine_says_to_rerun_up(
     with pytest.raises(FriendlyError) as exc:
         engine.ensure(context_length=8192)
     assert "lepika up" in exc.value.fix
+
+
+def test_install_command_is_one_fixed_program_with_the_version_as_an_argument() -> None:
+    script = ollama.OLLAMA_INSTALL_SCRIPT
+    assert ollama.install_command("0.40.21") == ["sh", "-c", script, "sh", "0.40.21"]
+    # Passed as $1, never spliced into the program, so it cannot inject shell.
+    assert "0.40.21" not in script
+    assert ollama.install_command() == ["sh", "-c", script, "sh", ""]

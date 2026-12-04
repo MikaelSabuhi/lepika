@@ -35,7 +35,7 @@ LePika CLI (Python: Typer + Rich, structlog for the log)
  ├─ ui.py       output · questions · pull bar; no terminal: the default, or NoTerminal
  ├─ log.py      structlog → JSON lines, secrets redacted
  └─ cli.py      commands: up · down · status · logs · doctor · update · connect · expose · model
-State: ~/.lepika/ — config.toml, logs/, *.pid, hf/ (full-weight downloads, deleted after a successful import), openwebui/ in Express, stack/ in Server (override with LEPIKA_HOME)
+State: ~/.lepika/ — config.toml, logs/, *.pid, hf/ (downloads, deleted once Ollama holds the model), openwebui/ in Express, stack/ in Server (override with LEPIKA_HOME)
 ```
 
 **Express mode** (the default): no Docker anywhere. Ollama runs natively (Homebrew / official script / winget) so the GPU works on every platform — Metal on Mac, CUDA on Windows/Linux — and OpenWebUI runs via `uv tool`. **Server mode** (`lepika --mode server`, or picked in the wizard when Docker is already installed): one docker compose stack — OpenWebUI, an ollama container, a Caddy proxy that gates the engine API on a generated key (`lepika expose`), and a vLLM profile (Linux + NVIDIA) for full-weight Hugging Face repos. `backend.backend_for(cfg)` picks the class — `ExpressBackend` and `ServerBackend` implement one `Backend` contract (`start`/`stop`/`update`/`logs`/`notes`/`apply_engine_change`/`ensure_engine`/`release`), so every lifecycle command is written once.

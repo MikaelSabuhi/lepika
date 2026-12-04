@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import re
 import shutil
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
 from rich.markup import escape
@@ -175,6 +176,39 @@ def _unstage(dest: Path) -> None:
         dest.parent.rmdir()
 
 
+def _rmdir_up(path: Path, top: Path) -> None:
+    """Remove `path` and its parents up to `top`, stopping at the first that is not empty.
+
+    One already gone is passed over: an earlier call may have removed it.
+    """
+    with contextlib.suppress(OSError):
+        while True:
+            if path.exists():
+                path.rmdir()
+            if path == top:
+                return
+            path = path.parent
+
+
+def _unstage_build(dest: Path, files: Sequence[str]) -> None:
+    """Remove one GGUF build's staged files once Ollama holds its own copy.
+
+    Only the build's own files and the metadata `hf download` kept for them: another
+    build's partial download, or a mixed repo's staged safetensors, stays put.
+    """
+    meta = dest / ".cache" / "huggingface"
+    for name in files:
+        for path in (dest / name, meta / "download" / f"{name}.metadata"):
+            path.unlink(missing_ok=True)
+            _rmdir_up(path.parent, dest)
+    if not (meta / "download").exists():
+        # No metadata left for any file: the cache's .gitignore is all that remains.
+        (meta / ".gitignore").unlink(missing_ok=True)
+        _rmdir_up(meta, dest)
+    # The repo directory, and `<org>/` too when this was its last repo.
+    _rmdir_up(dest, dest.parent)
+
+
 def _pick_build(repo: str, tag: str, builds: list[gguf.Build]) -> gguf.Build:
     """The build a tag names — its quant, or its one file's name or stem — or the only one.
 
@@ -259,7 +293,7 @@ def fetch_gguf(
         ui=ui,
     )
     # A failed build above keeps the download for a resumed retry.
-    _unstage(dest)
+    _unstage_build(dest, build.files)
     if cfg.engine_managed:
         _ensure_tools(cfg, ref.raw, sys=sys, ui=ui)
     else:

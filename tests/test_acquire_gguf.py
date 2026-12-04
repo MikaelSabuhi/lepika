@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -85,9 +86,13 @@ def gated(monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path) 
 
     def download(repo: str, dest: Path, token: str = "", *, files: Any = (), sys: Any) -> None:
         state.downloaded.append({"repo": repo, "dest": dest, "token": token, "files": files})
+        # As `hf download --local-dir` leaves it: the file, its metadata, a .gitignore.
+        meta = dest / ".cache" / "huggingface"
         for name in files:
-            (dest / name).parent.mkdir(parents=True, exist_ok=True)
-            (dest / name).write_bytes(b"GGUF")
+            for path in (dest / name, meta / "download" / f"{name}.metadata"):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"GGUF")
+        (meta / ".gitignore").write_text("*")
 
     def create(
         url: str, name: str, files: Any, key: str = "", managed: bool = True, **k: Any
@@ -140,6 +145,21 @@ def test_gated_gguf_installs_with_the_token_under_the_typed_name(
     assert not dest.exists()  # Ollama holds its own copy now
     assert not dest.parent.exists()  # and the org directory does not linger empty
     assert gated.shown == [REF]  # a managed engine gets the tool-template check
+
+
+def test_a_successful_install_removes_only_its_own_build(gated: Gated, isolated_home: Path) -> None:
+    """Another build's partial download, and a mixed repo's safetensors, stay staged."""
+    dest = isolated_home / "hf" / "o" / "r-GGUF"
+    meta = dest / ".cache" / "huggingface" / "download"
+    meta.mkdir(parents=True)
+    siblings = [dest / "r-Q8_0.gguf", dest / "model.safetensors", meta / "r-Q8_0.gguf.metadata"]
+    for path in siblings:
+        path.write_bytes(b"partial")
+    result = _add(REF, gated.deps())
+    assert result.exit_code == 0, result.output
+    assert all(path.is_file() for path in siblings)
+    assert not (dest / "r-Q4_K_M.gguf").exists()
+    assert not (meta / "r-Q4_K_M.gguf.metadata").exists()
 
 
 def test_failed_create_keeps_the_staged_file(gated: Gated, isolated_home: Path) -> None:
@@ -324,14 +344,21 @@ MODEL_API = "https://huggingface.co/api/models/o/r-GGUF"
 HF_LISTING = json.dumps([{"file": "r-Q4_K_M.gguf", "size": "40"}])
 
 
-def _hub_and_engine(create: Callable[[], Any]) -> Callable[[urllib.request.Request], Any]:
-    """The Hub (anonymous metadata, the token's file list) and an empty Ollama."""
+def _hub_and_engine(
+    create: Callable[[], Any], listing_error: int | None = None
+) -> Callable[[urllib.request.Request], Any]:
+    """The Hub (anonymous metadata, the token's file list) and an empty Ollama.
+
+    `listing_error`: the HTTP status the token's file list fails with instead.
+    """
 
     def answer(request: urllib.request.Request) -> Any:
         url, method = request.full_url, request.get_method()
         if url == MODEL_API:
             return FakeResponse(json.dumps({"gated": "manual", "private": False}).encode())
         if url == f"{MODEL_API}?blobs=true":
+            if listing_error is not None:
+                raise urllib.error.HTTPError(url, listing_error, "refused", {}, None)  # type: ignore[arg-type]
             siblings = [{"rfilename": "r-Q4_K_M.gguf", "size": len(GGUF_BYTES)}]
             return FakeResponse(json.dumps({"siblings": siblings}).encode())
         if url == f"{ENGINE}/api/tags":
@@ -374,6 +401,7 @@ def _run_with_canary(
     *,
     stream: tuple[int, str] = (0, ""),
     create: Callable[[], Any] = lambda: FakeResponse(b'{"status":"success"}\n'),
+    listing_error: int | None = None,
 ) -> tuple[Any, FakeSystem, FakeUI]:
     """`model add` through the real Hub, `hf` and engine code, over a FakeSystem."""
     store = tmp_path / "ollama-store"
@@ -387,7 +415,7 @@ def _run_with_canary(
     monkeypatch.setattr(engine, "show", lambda url, name, **k: None)
     sys = FakeSystem(
         environ={"OLLAMA_MODELS": str(store)},
-        urls=_hub_and_engine(create),
+        urls=_hub_and_engine(create, listing_error),
         stdout={"uv tool run --python 3.12 --from huggingface_hub hf download": HF_LISTING},
         stream=stream,
         while_streaming=_write_build,
@@ -397,7 +425,9 @@ def _run_with_canary(
     return _add(REF, deps), sys, fake_ui
 
 
-def _assert_no_leak(result: Any, sys: FakeSystem, fake_ui: FakeUI) -> None:
+def _assert_no_leak(
+    result: Any, sys: FakeSystem, fake_ui: FakeUI, *, downloaded: bool = True
+) -> None:
     assert CANARY not in result.output
     assert CANARY not in _exception_text(result.exception)
     assert CANARY not in "\n".join(fake_ui.progress_labels)
@@ -408,12 +438,18 @@ def _assert_no_leak(result: Any, sys: FakeSystem, fake_ui: FakeUI) -> None:
         assert CANARY not in json.dumps(dict(request.headers))  # redirect-copied headers
         if isinstance(request.data, bytes):
             assert CANARY not in request.data.decode("utf-8", "replace")
-    log_text = (paths.logs_dir() / log.LOG_FILE).read_text(encoding="utf-8")
-    assert log_text  # the run did log: an empty file would prove nothing
+        if urllib.parse.urlsplit(request.full_url).hostname != "huggingface.co":
+            # The engine, local or remote, never sees the token in any header.
+            assert CANARY not in json.dumps(request.unredirected_hdrs)
+    log_file = paths.logs_dir() / log.LOG_FILE
+    log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    # A run that downloaded did log: an empty file would prove nothing there.
+    assert bool(log_text) or not downloaded
     assert CANARY not in log_text
     # And it was used: in the child's environment, and the Hub's unredirected header.
     downloads = [kw for cmd, kw in sys.streamed if "download" in cmd]
-    assert downloads and all(kw["env"]["HF_TOKEN"] == CANARY for kw in downloads)
+    assert all(kw["env"]["HF_TOKEN"] == CANARY for kw in downloads)
+    assert bool(downloads) is downloaded
     listing = next(r for r in sys.requested if r.full_url == f"{MODEL_API}?blobs=true")
     assert listing.unredirected_hdrs["Authorization"] == f"Bearer {CANARY}"
 
@@ -424,6 +460,7 @@ def test_the_token_never_leaks_on_a_successful_install(
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path)
     assert result.exit_code == 0, result.output
     assert config.load().model == REF
+    assert not (isolated_home / "hf" / "o").exists()  # nothing staged is left behind
     _assert_no_leak(result, sys, fake_ui)
 
 
@@ -447,3 +484,15 @@ def test_the_token_never_leaks_when_the_create_fails(
     assert isinstance(result.exception, FriendlyError)
     assert "invalid file magic" in result.exception.problem
     _assert_no_leak(result, sys, fake_ui)
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_the_token_never_leaks_when_the_listing_fails(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path, status: int
+) -> None:
+    """A Hub that refuses the token's listing is unreachable, and says nothing more."""
+    result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path, listing_error=status)
+    assert result.exit_code != 0
+    assert isinstance(result.exception, hf.HubUnreachable)
+    assert isinstance(result.exception.__cause__, gguf.Unavailable)
+    _assert_no_leak(result, sys, fake_ui, downloaded=False)

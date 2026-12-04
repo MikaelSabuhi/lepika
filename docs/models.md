@@ -36,8 +36,9 @@ Pick a number [2]:
 "Fits your GPU" leaves a fifth of the GPU's memory for the 16k context window.
 The ★ is the largest quantized build that fits there (F16/BF16 are listed, never
 recommended). Builds too big for your RAM are hidden. If the Hub cannot be reached
-— offline, or a private repo without a token — Ollama picks its own default, as before
-(a gated or private repo with several builds asks you to name one instead).
+(offline), Ollama picks its own default, as before. A gated or private repo LePika
+cannot list without a token asks for one, then asks you to name a build if it has
+several.
 Know the tag you want? `hf.co/<org>/<repo>:Q4_K_M` skips the question entirely.
 Running without a terminal, say in a script? The ★ is taken for you.
 

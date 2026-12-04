@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import getpass
 import importlib
 import inspect
 import os
@@ -24,13 +25,14 @@ from conftest import (
     RealInstallLookup,
     RealNetworkCall,
     RealProcessCall,
+    RealTerminalRead,
     guard_installs,
     guard_network,
 )
 from fakes import FakeSystem
 
 import lepika
-from lepika import detect, health, system
+from lepika import detect, health, system, ui
 
 
 def test_real_urlopen_is_replaced_for_every_test() -> None:
@@ -53,6 +55,18 @@ def test_the_guard_is_not_swallowed_by_except_exception() -> None:
     # webui_up catches Exception and returns False; the guard must still fail the test.
     with pytest.raises(RealNetworkCall):
         health.webui_up(3000, sys=system.REAL)
+
+
+def test_no_test_reaches_the_real_getpass(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert issubclass(RealTerminalRead, BaseException)
+    assert not issubclass(RealTerminalRead, Exception)
+    with pytest.raises(RealTerminalRead):
+        getpass.getpass("x")
+    # Nor through the hidden prompt, which catches a warning and EOF but not this. The
+    # POSIX branch is the one that calls getpass whatever stdin is.
+    monkeypatch.setattr(ui._sys, "platform", "linux")
+    with pytest.raises(RealTerminalRead):
+        ui.read_secret("Token")
 
 
 @pytest.mark.parametrize("launch", ["run", "call", "Popen"])

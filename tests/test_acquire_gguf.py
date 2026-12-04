@@ -60,9 +60,9 @@ class Gated:
     created: list[dict[str, Any]] = field(default_factory=list)
     shown: list[str] = field(default_factory=list)
 
-    def deps(self, *, free: int = 10**12, answers: tuple[str, ...] = ()) -> Any:
+    def deps(self, *, free: int = 10**12, secrets: tuple[str, ...] = ()) -> Any:
         sys = FakeSystem(environ={"OLLAMA_MODELS": str(self.store)}, free=free)
-        fake_ui = FakeUI(answers=answers)
+        fake_ui = FakeUI(secrets=secrets)
         return fakes.deps(sys=sys, ui=fake_ui, machine=INFO, backends=lambda cfg: FakeBackend())
 
 
@@ -225,7 +225,7 @@ def test_unknown_tag_lists_the_builds(gated: Gated) -> None:
 def test_tagless_with_several_builds_asks_to_name_one(gated: Gated) -> None:
     # No token yet: the picker cannot list a private repo, so the ref goes on tagless.
     config.save(config.Config())
-    result = _add("hf.co/o/r-GGUF", gated.deps(answers=("hf_typed",)))
+    result = _add("hf.co/o/r-GGUF", gated.deps(secrets=("hf_typed",)))
     assert result.exit_code != 0
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem == "'o/r-GGUF' has several GGUF builds."
@@ -236,7 +236,7 @@ def test_tagless_with_several_builds_asks_to_name_one(gated: Gated) -> None:
 def test_tagless_with_one_build_takes_it(gated: Gated) -> None:
     gated.builds = [Q4]
     config.save(config.Config())
-    result = _add("hf.co/o/r-GGUF", gated.deps(answers=("hf_typed",)))
+    result = _add("hf.co/o/r-GGUF", gated.deps(secrets=("hf_typed",)))
     assert result.exit_code == 0, result.output
     assert gated.downloaded[0]["files"] == ("r-Q4_K_M.gguf",)
     assert gated.created[0]["name"] == "hf.co/o/r-GGUF"  # the name as typed
@@ -443,7 +443,7 @@ def _run_with_canary(
     listing_error: int | None = None,
     hub: dict[str, int] | None = None,
     environ: dict[str, str] | None = None,
-    answers: tuple[str, ...] = (),
+    secrets: tuple[str, ...] = (),
 ) -> tuple[Any, FakeSystem, FakeUI]:
     """`model add` through the real Hub, `hf` and engine code, over a FakeSystem.
 
@@ -466,7 +466,7 @@ def _run_with_canary(
         stream=stream,
         while_streaming=_write_build,
     )
-    fake_ui = FakeUI(answers=answers)
+    fake_ui = FakeUI(secrets=secrets)
     deps = fakes.deps(sys=sys, ui=fake_ui, machine=INFO, backends=lambda cfg: FakeBackend())
     return _add(REF, deps), sys, fake_ui
 
@@ -554,7 +554,7 @@ def test_the_token_never_leaks_when_the_listing_fails(
 
 
 @pytest.mark.parametrize(
-    ("hub", "environ", "answers", "error", "bearer_on"),
+    ("hub", "environ", "secrets", "error", "bearer_on"),
     [
         # The saved token is rejected; the user presses Enter at the prompt.
         ({WHOAMI: 401}, {}, ("",), "Hugging Face rejected the token.", (WHOAMI,)),
@@ -581,12 +581,12 @@ def test_the_token_never_leaks_when_the_preflight_fails(
     tmp_path: Path,
     hub: dict[str, int],
     environ: dict[str, str],
-    answers: tuple[str, ...],
+    secrets: tuple[str, ...],
     error: str,
     bearer_on: tuple[str, ...],
 ) -> None:
     result, sys, fake_ui = _run_with_canary(
-        monkeypatch, tmp_path, hub=hub, environ=environ, answers=answers
+        monkeypatch, tmp_path, hub=hub, environ=environ, secrets=secrets
     )
     assert result.exit_code != 0
     assert isinstance(result.exception, FriendlyError)

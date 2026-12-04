@@ -169,13 +169,14 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
     """
     if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("HF_TOKEN"):
         return
-    # No terminal skips, as Enter does.
-    token = ui.ask(
-        "Hugging Face token (needed for gated repos; Enter to skip)",
-        password=True,
-        default="",
-    ).strip()
-    stack_env.write_env(env_path, {"HF_TOKEN": token})
+    token = ui.ask_secret("Hugging Face token (needed for gated repos; Enter to skip)")
+    if token is None:
+        # No terminal skips, as Enter does — and says where a token goes instead.
+        ui.say(
+            "[dim]No terminal to type a Hugging Face token privately — skipping; "
+            "set HF_TOKEN for gated models.[/dim]"
+        )
+    stack_env.write_env(env_path, {"HF_TOKEN": token or ""})
 
 
 def nvidia_in_docker(info: Machine, *, sys: System) -> bool:

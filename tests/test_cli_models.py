@@ -12,12 +12,28 @@ import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 from typer.testing import CliRunner
 
-from lepika import acquire, cli, config, detect, engine, gguf, health, hf, mlx, ollama, system, ui
+from lepika import (
+    acquire,
+    cli,
+    config,
+    detect,
+    engine,
+    gguf,
+    health,
+    hf,
+    mlx,
+    ollama,
+    paths,
+    system,
+    ui,
+)
 from lepika.errors import FriendlyError
 from lepika.models import ModelRef
 from lepika.server import ServerBackend
 
 runner = CliRunner()
+# Bound before any fixture fakes it: a test can run the real download over a FakeSystem.
+_REAL_HF_DOWNLOAD = hf.download
 
 
 def _plain(output: str) -> str:
@@ -475,13 +491,19 @@ def _token_install(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, list[Path
     return created
 
 
+CANARY = "hf_CANARYsecretPROMPTtoken0123456789"
+
+
 def test_gated_repo_refusal_asks_for_a_token(
     fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(system, "REAL", FakeSystem())
+    fake_sys = FakeSystem()
+    monkeypatch.setattr(system, "REAL", fake_sys)
     _refused(monkeypatch)
     asked = _restricted(monkeypatch, True)
     created = _token_install(monkeypatch)
+    # The real download, so the token path writes its real log line.
+    monkeypatch.setattr(hf, "download", _REAL_HF_DOWNLOAD)
     calls: list[str] = []
 
     def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
@@ -491,16 +513,41 @@ def test_gated_repo_refusal_asks_for_a_token(
         return GGUF_ONLY
 
     monkeypatch.setattr(hf, "preflight", preflight)
-    fake_ui = FakeUI(reader=lambda *a, **k: "hf_new")
+    fake_ui = FakeUI(secrets=[CANARY])
     monkeypatch.setattr(ui, "REAL", fake_ui)
     result = runner.invoke(cli.app, ["model", "add", "hf.co/a/b-GGUF"])
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 0
     assert asked == [("a/b-GGUF", "")]
-    assert calls == ["", "hf_new"]
-    assert len(fake_ui.asked) == 1
+    assert fake_ui.secret_prompts == ["Hugging Face token for this repo (Enter to cancel)"]
+    assert fake_ui.asked == []
     assert [name for name, _files in created] == ["hf.co/a/b-GGUF"]
+    # Every check that touches the token is computed before its `assert`: pytest's
+    # assertion rewriting prints the operands of a failing assert, so an operand holding
+    # the token (or text that might) would print it.
+    tried_typed = calls == ["", CANARY]
+    assert tried_typed, "the typed token was not the one tried"
     # The token typed at the prompt survives the model's own save.
-    assert config.load() == config.Config(model="hf.co/a/b-GGUF", hf_token="hf_new")
+    kept = config.load() == config.Config(model="hf.co/a/b-GGUF", hf_token=CANARY)
+    assert kept, "the config does not hold the model and the typed token"
+    saved = CANARY in config.config_path().read_text()
+    assert saved, "the typed token is not in config.toml"
+    shown = any(CANARY in text for text in (result.output, result.stdout, result.stderr))
+    assert not shown, "the typed token was printed"
+    # The real `hf.download` ran with the typed token and logged; an empty log proves nothing.
+    log_file = paths.logs_dir() / "lepika.log"
+    assert log_file.exists(), "the token path wrote no log, so the canary check is empty"
+    log_text = log_file.read_text(encoding="utf-8")
+    logged_download = '"event": "hf.download"' in log_text
+    assert logged_download, "the download wrote no log line"
+    logged = CANARY in log_text
+    assert not logged, "the typed token reached lepika.log"
+    # And the token did travel, in the one place it belongs: the `hf` child's environment.
+    downloads = [kw for cmd, kw in fake_sys.streamed if "download" in cmd]
+    assert len(downloads) == 1
+    in_env = downloads[0]["env"]["HF_TOKEN"] == CANARY
+    assert in_env, "the hf child did not get the typed token in its environment"
+    in_argv = any(CANARY in arg for cmd, _kw in fake_sys.streamed for arg in cmd)
+    assert not in_argv, "the typed token reached a command line"
 
 
 def test_gated_repo_with_licence_missing_says_so(
@@ -633,7 +680,7 @@ def test_model_add_keeps_a_typed_token_in_the_config_it_saves(
     monkeypatch.setattr(
         ui,
         "REAL",
-        FakeUI(reader=lambda *a, **k: "hf_new", confirm_reader=lambda q, **k: True),
+        FakeUI(secrets=["hf_new"], confirm_reader=lambda q, **k: True),
     )
     result = runner.invoke(cli.app, ["model", "add", "x/y"])
     assert result.exit_code == 0, result.output

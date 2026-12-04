@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import getpass
 import os
 import shutil
 import subprocess
@@ -43,6 +44,15 @@ class RealInstallLookup(BaseException):
     The answer is the developer's machine: a test that does not state it is green on
     one machine and red on the next. A BaseException for the same reason as
     `RealNetworkCall`: nothing in `src/` may read it as "not installed".
+    """
+
+
+class RealTerminalRead(BaseException):
+    """A test reached the real `getpass.getpass`.
+
+    It would block on the developer's own terminal, or, with none, fall back to reading
+    stdin. A BaseException for the same reason as `RealNetworkCall`: `ui.read_secret`
+    catches a warning and EOF, and nothing in `src/` may read this as either.
     """
 
 
@@ -164,6 +174,26 @@ def guard_installs(node: pytest.Item, monkeypatch: pytest.MonkeyPatch) -> None:
         return real_which(cmd, *args, **kwargs)
 
     monkeypatch.setattr(shutil, "which", guarded_which)
+
+
+def guard_terminal(node: pytest.Item, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse the real `getpass.getpass` in every test.
+
+    No marker opts out: a `real_subprocess` test reads a hidden prompt in its child,
+    which this patch never reaches. A test that fakes getpass runs its own
+    `monkeypatch.setattr` after this autouse fixture and wins.
+    """
+
+    def refuse(prompt: str = "Password: ", stream: Any = None) -> str:
+        raise RealTerminalRead(f"test reached the real getpass: {prompt!r} ({node.nodeid})")
+
+    monkeypatch.setattr(getpass, "getpass", refuse)
+
+
+@pytest.fixture(autouse=True)
+def no_real_terminal(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail any test that lets production code read a hidden prompt from the real terminal."""
+    guard_terminal(request.node, monkeypatch)
 
 
 @pytest.fixture(autouse=True)

@@ -18,6 +18,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- A hidden token prompt with no terminal no longer reads or shows what was typed — set
+  HF_TOKEN instead.
 - On Linux, a setup or `lepika update` whose download of Ollama's install script fails
   now says so, instead of reporting success.
 - `lepika update` on Linux no longer re-downloads Ollama (1–2 GB) or asks for sudo when

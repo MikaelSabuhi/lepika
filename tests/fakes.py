@@ -356,8 +356,11 @@ class FakeUI(ui.UI):
     handed keeps doing so. `no_terminal` makes every question meet EOF, which the real
     policy in `UI.ask`/`UI.confirm` then handles. Every question is recorded in
     `asked`/`confirmed` with the keywords its reader received; one nobody scripted
-    raises `UnansweredQuestion`. `progress` draws nothing: it records each bar's label
-    in `progress_labels` and every `(completed, total)` report in `reports`.
+    raises `UnansweredQuestion`. `secrets` (or a caller's `secret_reader`) answer
+    `ask_secret` the same way, each prompt recorded in `secret_prompts`; with
+    `no_terminal` there is no echo-free input, so `ask_secret` answers None.
+    `progress` draws nothing: it records each bar's label in `progress_labels` and
+    every `(completed, total)` report in `reports`.
     """
 
     def __init__(
@@ -365,20 +368,39 @@ class FakeUI(ui.UI):
         *,
         answers: Sequence[str] = (),
         confirms: Sequence[bool] = (),
+        secrets: Sequence[str | None] = (),
         reader: ui.Reader | None = None,
         confirm_reader: ui.Reader | None = None,
+        secret_reader: ui.SecretReader | None = None,
         no_terminal: bool = False,
     ) -> None:
         self.answers = list(answers)
         self.confirms = list(confirms)
+        self.secrets = list(secrets)
         self.caller_reader = reader
         self.caller_confirm_reader = confirm_reader
+        self.caller_secret_reader = secret_reader
         self.no_terminal = no_terminal
         self.asked: list[tuple[str, dict[str, Any]]] = []
         self.confirmed: list[tuple[str, dict[str, Any]]] = []
+        self.secret_prompts: list[str] = []
         self.progress_labels: list[str] = []
         self.reports: list[tuple[int, int]] = []
-        super().__init__(reader=self._read, confirm_reader=self._read_confirm)
+        super().__init__(
+            reader=self._read,
+            confirm_reader=self._read_confirm,
+            secret_reader=self._read_secret,
+        )
+
+    def _read_secret(self, prompt: str) -> str | None:
+        self.secret_prompts.append(prompt)
+        if self.no_terminal:
+            return None
+        if self.caller_secret_reader is not None:
+            return self.caller_secret_reader(prompt)
+        if not self.secrets:
+            raise UnansweredQuestion(f"FakeUI was not given a secret for {prompt!r}")
+        return self.secrets.pop(0)
 
     def _read(self, prompt: str, **kwargs: Any) -> Any:
         self.asked.append((prompt, kwargs))

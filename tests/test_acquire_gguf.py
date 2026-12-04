@@ -86,13 +86,16 @@ def gated(monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path) 
 
     def download(repo: str, dest: Path, token: str = "", *, files: Any = (), sys: Any) -> None:
         state.downloaded.append({"repo": repo, "dest": dest, "token": token, "files": files})
-        # As `hf download --local-dir` leaves it: the file, its metadata, a .gitignore.
+        # As real `hf download --local-dir` leaves it: the file, its metadata, the
+        # lock filelock never unlinks on POSIX, a .gitignore and a CACHEDIR.TAG.
         meta = dest / ".cache" / "huggingface"
         for name in files:
-            for path in (dest / name, meta / "download" / f"{name}.metadata"):
+            download = meta / "download"
+            for path in (dest / name, download / f"{name}.metadata", download / f"{name}.lock"):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"GGUF")
         (meta / ".gitignore").write_text("*")
+        (meta / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
 
     def create(
         url: str, name: str, files: Any, key: str = "", managed: bool = True, **k: Any
@@ -160,6 +163,29 @@ def test_a_successful_install_removes_only_its_own_build(gated: Gated, isolated_
     assert all(path.is_file() for path in siblings)
     assert not (dest / "r-Q4_K_M.gguf").exists()
     assert not (meta / "r-Q4_K_M.gguf.metadata").exists()
+
+
+@pytest.mark.parametrize(
+    "state", [("r-Q8_0.gguf.metadata", "abc.etag.incomplete"), ("abc.etag.incomplete",)]
+)
+def test_another_builds_resume_state_keeps_the_cache(
+    gated: Gated, isolated_home: Path, state: tuple[str, ...]
+) -> None:
+    """A partial download resumes from `.cache/huggingface`: only this build's lock goes."""
+    dest = isolated_home / "hf" / "o" / "r-GGUF"
+    meta = dest / ".cache" / "huggingface"
+    (meta / "download").mkdir(parents=True)
+    kept = [meta / "download" / name for name in state]
+    for path in kept:
+        path.write_bytes(b"partial")
+    result = _add(REF, gated.deps())
+    assert result.exit_code == 0, result.output
+    assert all(path.is_file() for path in kept)
+    assert (meta / "CACHEDIR.TAG").is_file()
+    assert (meta / ".gitignore").is_file()
+    assert not (meta / "download" / "r-Q4_K_M.gguf.lock").exists()
+    assert not (meta / "download" / "r-Q4_K_M.gguf.metadata").exists()
+    assert not (dest / "r-Q4_K_M.gguf").exists()
 
 
 def test_failed_create_keeps_the_staged_file(gated: Gated, isolated_home: Path) -> None:

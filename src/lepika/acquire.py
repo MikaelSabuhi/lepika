@@ -193,18 +193,24 @@ def _rmdir_up(path: Path, top: Path) -> None:
 def _unstage_build(dest: Path, files: Sequence[str]) -> None:
     """Remove one GGUF build's staged files once Ollama holds its own copy.
 
-    Only the build's own files and the metadata `hf download` kept for them: another
-    build's partial download, or a mixed repo's staged safetensors, stays put.
+    Only the build's own files and what `hf download` kept for them: another build's
+    partial download, or a mixed repo's staged safetensors, stays put.
     """
     meta = dest / ".cache" / "huggingface"
+    download = meta / "download"
     for name in files:
-        for path in (dest / name, meta / "download" / f"{name}.metadata"):
+        # filelock never unlinks its lock on POSIX, so the build's .lock is ours to remove.
+        for path in (dest / name, download / f"{name}.metadata", download / f"{name}.lock"):
             path.unlink(missing_ok=True)
             _rmdir_up(path.parent, dest)
-    if not (meta / "download").exists():
-        # No metadata left for any file: the cache's .gitignore is all that remains.
-        (meta / ".gitignore").unlink(missing_ok=True)
-        _rmdir_up(meta, dest)
+    resumable = download.is_dir() and any(
+        path.suffix in (".metadata", ".incomplete") for path in download.rglob("*")
+    )
+    if not resumable:
+        # No download left to resume: CACHEDIR.TAG, .gitignore and stray locks are all
+        # that remains of the cache.
+        shutil.rmtree(meta, ignore_errors=True)
+        _rmdir_up(meta.parent, dest)
     # The repo directory, and `<org>/` too when this was its last repo.
     _rmdir_up(dest, dest.parent)
 

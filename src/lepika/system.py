@@ -259,6 +259,10 @@ class RealSystem:
         return shutil.which(name)
 
     def open_url(self, request: urllib.request.Request, *, timeout: float) -> Response:
+        # An ordinary header, not an unredirected one, so a redirect's next hop is sent
+        # the same generic User-Agent rather than urllib's own.
+        if not request.has_header("User-agent"):
+            request.add_header("User-Agent", privacy.USER_AGENT)
         # B310 suppressed: every caller builds an http(s) URL; none comes from a file name.
         response: Response = urllib.request.urlopen(request, timeout=timeout)  # nosec B310
         return response
@@ -334,8 +338,9 @@ class RealSystem:
         )
 
     def head_location(self, url: str, *, timeout: float) -> str | None:
-        # A generic User-Agent replaces urllib's, which names the Python version.
-        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "lepika"})
+        # The generic User-Agent replaces urllib's, which names the Python version.
+        request = urllib.request.Request(url, method="HEAD")
+        request.add_header("User-Agent", privacy.USER_AGENT)
         opener = urllib.request.build_opener(_NoRedirect())
         try:
             # B310 suppressed: every caller passes a fixed https URL.

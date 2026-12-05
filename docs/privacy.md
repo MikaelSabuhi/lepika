@@ -9,6 +9,9 @@ LePika forces to keep the rest at home.
 The curated model list ships with LePika; only `lepika update` refreshes it, from
 raw.githubusercontent.com.
 
+LePika's own web requests send the generic User-Agent `Mozilla/5.0` — no product
+name, version or OS.
+
 Every process LePika starts takes its environment from one table,
 [`src/lepika/privacy.py`](https://github.com/MikaelSabuhi/lepika/blob/main/src/lepika/privacy.py).
 This page explains that table. It covers Express mode's Ollama and OpenWebUI for now.

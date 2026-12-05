@@ -576,12 +576,20 @@ def _update_target(info: Machine, *, sys: System) -> tuple[str | None, bool]:
     return latest_linux_release(info.arch, sys=sys), True
 
 
-def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
+def upgrade_ollama(
+    info: Machine,
+    *,
+    version: str = "",
+    unit: tuple[bool, bool] | None = None,
+    sys: System,
+) -> None:
     """Upgrade the native Ollama in place, each OS through its own package manager.
 
     On Linux the install script re-enables and starts `ollama.service`; the caller
     puts the unit back (`_restore_unit`) whether or not the script succeeded.
     `version` pins the release the script installs there; empty, it takes the latest.
+    `unit` is the unit's (enabled, active) as read before (`unit_state`), None when
+    systemd could not say: it decides whether the unit gets `UNIT_DROPIN_SCRIPT`.
     """
     if info.os == "macos":
         # No Homebrew means the Ollama.app installer, which updates itself.
@@ -596,9 +604,15 @@ def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
         if "ollama" in str(outdated.stdout or "").split():
             sys.run(["brew", "upgrade", "ollama"], check=True)
     elif info.os == "linux":
-        # The script enables and starts the unit again: from now on it starts with the
-        # cloud calls off, whichever state `_restore_unit` puts it back in.
-        write_unit_dropin(sys=sys)
+        if unit == (True, True):
+            # Enabled and running before: the user's own Ollama, which LePika asks
+            # about once (`ollama_cloud.offer`) instead of changing it unasked.
+            log.get_logger().info("ollama.unit_dropin.skipped", reason="user_service")
+        else:
+            # The unit LePika disabled, or one systemd could not describe: the script
+            # enables and starts it again, so from now on it starts with the cloud
+            # calls off, whichever state `_restore_unit` puts it back in.
+            write_unit_dropin(sys=sys)
         # Streamed, not captured: the script may prompt for sudo. Pinned to the
         # release just compared, so a release published in between is not taken.
         if sys.call(install_command(version)) != 0:
@@ -720,7 +734,7 @@ def _update_ollama(
     restored = True
     if upgrade:
         try:
-            upgrade_ollama(info, version=version, sys=sys)
+            upgrade_ollama(info, version=version, unit=unit, sys=sys)
         except FriendlyError as exc:
             failure = exc
         finally:

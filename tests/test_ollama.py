@@ -230,6 +230,38 @@ def test_linux_upgrade_writes_dropin_before_script() -> None:
     assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script("0.40.21")]
 
 
+@pytest.mark.parametrize(
+    "unit",
+    [(False, False), (True, False), (False, True)],
+    ids=["disabled by LePika", "enabled, stopped", "running, not enabled"],
+)
+def test_upgrade_writes_the_dropin_for_a_unit_the_user_does_not_run(
+    unit: tuple[bool, bool],
+) -> None:
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=unit, sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script("0.40.21")]
+
+
+def test_upgrade_never_changes_a_service_the_user_runs() -> None:
+    """Enabled and running before the upgrade: the user's own Ollama, which LePika asks
+    about once (`ollama_cloud.offer`) rather than changing on its own."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=(True, True), sys=machine)
+    assert machine.called == [_script("0.40.21")]
+    events = [json.loads(line) for line in (logs_dir() / "lepika.log").read_text().splitlines()]
+    skipped = [e for e in events if e["event"] == "ollama.unit_dropin.skipped"]
+    assert [(e["level"], e["reason"]) for e in skipped] == [("info", "user_service")]
+
+
+def test_upgrade_writes_the_dropin_when_systemd_could_not_say() -> None:
+    """An unread state is no evidence of a service the user runs, and the script is
+    about to enable and start the unit: the privacy default applies."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=None, sys=machine)
+    assert machine.called[0] == ["sudo", "sh", "-c", _DROPIN]
+
+
 def test_linux_upgrade_survives_a_failed_dropin() -> None:
     machine = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1}, euid=1000)
     ollama.upgrade_ollama(info_for("linux"), sys=machine)

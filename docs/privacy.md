@@ -26,7 +26,10 @@ every other process, so its cloud calls are off from its first start.
 LePika writes the systemd drop-in
 `/etc/systemd/system/ollama.service.d/lepika-privacy.conf`, which gives the script's
 `ollama.service` `OLLAMA_NO_CLOUD=1`: whenever that service starts, its cloud calls
-are already off.
+are already off. An update leaves out the drop-in when you run that service yourself
+(enabled and running before the update); `lepika up` asks you about that Ollama
+instead. To remove the drop-in:
+`sudo rm /etc/systemd/system/ollama.service.d/lepika-privacy.conf && sudo systemctl daemon-reload`.
 
 **An Ollama you already run** (the desktop app, a `brew services` Ollama, the Linux
 `ollama.service`, or your own `ollama serve`) keeps its own environment, so LePika

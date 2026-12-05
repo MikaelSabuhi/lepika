@@ -139,6 +139,25 @@ def test_update_leaves_an_enabled_systemd_unit_enabled(restarts: list[str]) -> N
     assert not any("disable" in c or "stop" in c for c in machine.called)
 
 
+def _wrote_dropin(machine: FakeSystem) -> bool:
+    return any(ollama.UNIT_DROPIN_SCRIPT in c for c in machine.called)
+
+
+def test_update_leaves_a_service_the_user_runs_without_the_dropin(restarts: list[str]) -> None:
+    machine = _linux_run(0, 0)
+    _update(_info("linux"), machine, engine=_serving("0.34.0"))
+    assert ollama.install_command(_NEWEST) in machine.called
+    assert not _wrote_dropin(machine)
+
+
+def test_update_writes_the_dropin_for_the_unit_lepika_disabled(restarts: list[str]) -> None:
+    machine = _linux_run(1, 3)
+    _update(_info("linux"), machine, engine=_serving("0.34.0"))
+    script = machine.called.index(ollama.install_command(_NEWEST))
+    assert _wrote_dropin(machine)
+    assert ollama.UNIT_DROPIN_SCRIPT in machine.called[script - 1]
+
+
 def test_update_disables_again_a_unit_that_was_disabled(restarts: list[str]) -> None:
     machine = _linux_run(1, 3)
     _update(_info("linux"), machine, engine=_serving("0.34.0"))

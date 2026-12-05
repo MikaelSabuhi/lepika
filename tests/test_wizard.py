@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeSystem, FakeUI
+from fakes import FakeSystem, FakeUI, offline_models_present
 from typer.testing import CliRunner
 
 from lepika import (
@@ -21,6 +21,7 @@ from lepika import (
     models,
     ollama,
     openwebui,
+    paths,
     system,
     ui,
     wizard,
@@ -738,6 +739,8 @@ def test_the_cli_announces_the_wizards_stack_once_it_is_up_then_opens_it(
     served: str | None, said_last: str, monkeypatch: pytest.MonkeyPatch, isolated_home: Path
 ) -> None:
     """The wizard hands back what it started; "Ready" and the browser come after the UI."""
+    # With OpenWebUI's offline models in place, nothing is said about them in between.
+    offline_models_present(paths.openwebui_data_dir())
     events: list[str] = []
     monkeypatch.setattr(detect, "detect", lambda **k: INFO)
     monkeypatch.setattr(system, "REAL", FakeSystem())  # no Docker: Express, unasked

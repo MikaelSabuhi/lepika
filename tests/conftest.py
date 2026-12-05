@@ -63,10 +63,14 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     HF_HUB_CACHE goes with it: `hf.preflight` stats the hub cache to size a file the
     listing reports as `-`, and the fallback is `~/.cache/huggingface/hub` — a real
     directory on a developer's machine, whose contents would decide the assertion.
+    The user's home goes too: a `FakeSystem` names no HF_HUB_CACHE, so the fallback is
+    read from `Path.home()`, and a start seeds OpenWebUI's models from what is there.
     """
     home = tmp_path / "lepika-home"
     monkeypatch.setenv("LEPIKA_HOME", str(home))
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub-cache"))
+    monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "user-home"))
     return home
 
 

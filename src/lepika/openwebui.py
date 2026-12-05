@@ -8,7 +8,7 @@ import secrets
 from itertools import pairwise
 from pathlib import Path
 
-from lepika import fsio, health, log, pids, ports, privacy
+from lepika import fsio, health, log, offline_models, pids, ports, privacy
 from lepika.config import Config, config_path
 from lepika.errors import CommandNotFound, FriendlyError
 from lepika.paths import lepika_home, logs_dir, openwebui_data_dir
@@ -78,8 +78,8 @@ def start_openwebui(port: int, engine_url: str, engine_key: str = "", *, sys: Sy
     # saved on first run and ignores the env from then on, so `lepika connect` would
     # move the engine everywhere except in the UI.
     env["ENABLE_PERSISTENT_CONFIG"] = "false"
-    # OpenWebUI keys its engines by index; ours is the only one, and no key is said
-    # outright rather than left to whatever OpenWebUI would fall back to.
+    # OpenWebUI keys its engines by index; ours is the only one. With no key, an empty
+    # config is sent explicitly so nothing upstream fills one in.
     configs = {"0": {"key": engine_key}} if engine_key else {}
     env["OLLAMA_API_CONFIGS"] = json.dumps(configs)
     env["DATA_DIR"] = str(data_dir)
@@ -271,11 +271,30 @@ def ensure_openwebui(cfg: Config, *, os_name: str, sys: System) -> bool:
         )
     # Installed already, a start asks the package index nothing: even a no-op
     # `uv tool install` may resolve online, and upgrading is `lepika update`'s job.
-    if openwebui_version(sys=sys) is None:
+    installing = openwebui_version(sys=sys) is None
+    if installing:
         install_openwebui(sys=sys)
+    data_dir = openwebui_data_dir()
+    # Local and cheap: the embedding model an earlier OpenWebUI downloaded into the
+    # default cache is copied over, not downloaded again.
+    offline_models.seed_from_default_cache(data_dir, sys.environ)
+    if installing:
+        _fetch_offline_models(data_dir, sys=sys)
     start_openwebui(cfg.webui_port, cfg.engine_url, engine_key=cfg.engine_key, sys=sys)
     health.wait_for(lambda: health.webui_up(cfg.webui_port, sys=sys), 180, "OpenWebUI", sys=sys)
     return False
+
+
+def _fetch_offline_models(data_dir: Path, *, sys: System) -> None:
+    """The first install is online anyway: fetch the models offline mode needs now.
+
+    Chat works without them, so a failed download does not stop the start; the warning
+    `lepika up` prints names `lepika update` as the way to get them.
+    """
+    try:
+        offline_models.fetch(data_dir, sys=sys)
+    except FriendlyError:
+        log.get_logger().warning("webui.offline_models", result="failed")
 
 
 def wait_until_down(port: int, attempts: int = 30, *, sys: System) -> None:

@@ -11,7 +11,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from lepika import backend, cli, proc, ui
+from lepika import backend, cli, offline_models, openwebui, proc, ui
 from lepika.backend import Backend
 from lepika.config import Config
 from lepika.detect import Machine
@@ -602,3 +602,17 @@ def deps(
         machine=_no_machine if machine is None else (lambda: machine),
         backends=real_backends if backends is None else backends,
     )
+
+
+def offline_models_present(data_dir: Path) -> None:
+    """Every model OpenWebUI needs offline, laid out as `hf download --cache-dir` leaves
+    it: refs/main naming a commit, and a file for each include pattern under it."""
+    for model in offline_models.OFFLINE_MODELS:
+        cache = openwebui.cache_dirs(data_dir)[model.cache_var]
+        root = cache / ("models--" + model.repo.replace("/", "--"))
+        (root / "refs").mkdir(parents=True, exist_ok=True)
+        (root / "refs" / "main").write_text("c0ffee")
+        for pattern in model.include:
+            path = root / "snapshots" / "c0ffee" / pattern.replace("*", "x")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(pattern)

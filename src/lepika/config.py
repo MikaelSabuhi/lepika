@@ -48,6 +48,10 @@ class Config:
     # `ollama serve` environment; Server: the container's). An engine LePika only
     # adopted keeps its own — `context_note` says so.
     context_length: int = DEFAULT_CONTEXT_LENGTH
+    # The full-weight repo vLLM last answered with (Server mode). Its weights are then
+    # in the stack's hf-cache volume, so vLLM starts with the Hub switched off while
+    # `model` still names it. Written by LePika; "" until vLLM has answered once.
+    vllm_cached_model: str = ""
 
 
 def config_path() -> Path:

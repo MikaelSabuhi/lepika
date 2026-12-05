@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.resources
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from lepika import health, log, serving, stack_env
+from lepika import config, health, log, serving, stack_env
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -142,6 +143,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
         "LEPIKA_OPENAI_API_BASE_URL": "",
         "LEPIKA_OPENAI_API_KEY": "",
         "LEPIKA_VLLM_MODEL": "",
+        "LEPIKA_VLLM_OFFLINE": "0",
         "LEPIKA_API_PORT": str(cfg.api_port),
         "LEPIKA_UPSTREAM": upstream,
     }
@@ -150,6 +152,9 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
         # OpenWebUI then lists no Ollama models, so the only model offered is vLLM's.
         values |= {
             "LEPIKA_VLLM_MODEL": cfg.model,
+            # Offline only once this model's weights are known to be in the volume: a
+            # model vLLM has not served yet is the user asking for its download.
+            "LEPIKA_VLLM_OFFLINE": "1" if cfg.vllm_cached_model == cfg.model else "0",
             "LEPIKA_ENABLE_OPENAI_API": "true",
             "LEPIKA_OPENAI_API_BASE_URL": "http://vllm:8000/v1",
             "LEPIKA_OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
@@ -285,6 +290,56 @@ def _image_ids(base: list[str], *, sys: System) -> str:
     return f"{ids.returncode}\n{ids.stdout}"
 
 
+def _missing_images(base: list[str], *, sys: System) -> list[str]:
+    """The images the active profiles use that are not on this machine yet.
+
+    Asked of Docker's local store only, so the answer costs no registry a request. A
+    project compose cannot read names nothing: `up` then fails and says why itself.
+    """
+    listed = sys.run([*base, "config", "--images"], check=False, log=False)
+    if listed.returncode != 0:
+        return []
+    missing: list[str] = []
+    for image in dict.fromkeys(str(listed.stdout or "").split()):
+        found = sys.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image], check=False, log=False
+        )
+        if found.returncode != 0:
+            missing.append(image)
+    return missing
+
+
+def _services_using(base: list[str], images: list[str], *, sys: System) -> list[str]:
+    """The active services that run one of `images`; empty when compose cannot say.
+
+    Asked one service at a time: `config --images` lists in no order that matches
+    `config --services`, and `config --format json` would hand back every secret in
+    .env along with the image names.
+    """
+    services = sys.run([*base, "config", "--services"], check=False, log=False)
+    if services.returncode != 0:
+        return []
+    using: list[str] = []
+    for service in str(services.stdout or "").split():
+        own = sys.run([*base, "config", "--images", service], check=False, log=False)
+        if own.returncode != 0:
+            return []
+        if set(str(own.stdout or "").split()) & set(images):
+            using.append(service)
+    return using
+
+
+def _record_vllm_cached(cfg: Config) -> None:
+    """Note in config.toml that vLLM has served `cfg.model`, so its next start is offline.
+
+    Read and written back here rather than left to the caller: every caller has already
+    saved what it meant to by now, and only this one setting changes.
+    """
+    saved = config.load()
+    if saved.vllm_cached_model != cfg.model:
+        config.save(dataclasses.replace(saved, vllm_cached_model=cfg.model))
+
+
 class ServerBackend:
     """Server mode's lifecycle: the docker compose stack."""
 
@@ -339,9 +394,18 @@ class ServerBackend:
         stack_env.write_env(env_path, values)
         base = compose_cmd(stack, active, gpu_overlay=gpu)
         log.get_logger().info("stack.up", mode="server", profiles=active, gpu=info.gpu)
-        # Streamed, not captured: the first run pulls gigabytes of images and a silent
-        # terminal for minutes looks like a hang.
-        if self.sys.call([*base, "up", "-d", "--remove-orphans"]) != 0:
+        # Only what is missing is fetched, and `up` itself never pulls: compose would
+        # otherwise ask a registry about every image on every start. Newer images are
+        # `lepika update`'s job, which the user runs on purpose.
+        missing = _missing_images(base, sys=self.sys)
+        if missing:
+            self.ui.say("Downloading container images (first start)…")
+            # Streamed, not captured: gigabytes of images and a silent terminal for
+            # minutes looks like a hang. No services named pulls the active set.
+            services = _services_using(base, missing, sys=self.sys)
+            if self.sys.call([*base, "pull", *services]) != 0:
+                raise _compose_failed("pull")
+        if self.sys.call([*base, "up", "-d", "--remove-orphans", "--pull", "never"]) != 0:
             raise _compose_failed("up")
         # Compose does not stop services whose profile just went inactive; we do —
         # in one call, since compose takes several profiles and several services.
@@ -368,12 +432,24 @@ class ServerBackend:
                 "vLLM is loading the model — the first time this downloads the full "
                 "weights; watch with `lepika logs`."
             )
-            health.wait_for(
-                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
-                _VLLM_READY_SECONDS,
-                "vLLM",
-                sys=self.sys,
-            )
+            try:
+                health.wait_for(
+                    lambda: health.vllm_up(VLLM_URL, sys=self.sys),
+                    _VLLM_READY_SECONDS,
+                    "vLLM",
+                    sys=self.sys,
+                )
+            except FriendlyError as exc:
+                if values["LEPIKA_VLLM_OFFLINE"] != "1":
+                    raise
+                # Never retried online here: whether to reach the Hub is the user's call.
+                raise FriendlyError(
+                    f"{exc.problem} It started offline, from the copy of the model it "
+                    "downloaded before.",
+                    "If that copy is gone (a removed Docker volume), `lepika update` starts "
+                    "vLLM online to fetch it again; `lepika logs` shows why it stopped.",
+                ) from exc
+            _record_vllm_cached(cfg)
         else:
             if cfg.engine_managed:
                 health.wait_for(
@@ -423,12 +499,17 @@ class ServerBackend:
         ensure_docker(retry="lepika update", sys=self.sys)
         stack = install_stack()
         log.get_logger().info("stack.update")
+        # Online for this run: an update is the user asking for what is new, and the
+        # one way back for a cached model whose volume was removed. The start below
+        # records the model as cached again, so the next `lepika up` is offline.
+        online = dataclasses.replace(cfg, vllm_cached_model="")
+        stack_env.write_env(stack / stack_env.ENV_FILE, {"LEPIKA_VLLM_OFFLINE": "0"})
         base = compose_cmd(stack, profiles(cfg), gpu_overlay=False)
         before = _image_ids(base, sys=self.sys)
         if self.sys.call([*base, "pull"]) != 0:
             raise _compose_failed("pull")
         after = _image_ids(base, sys=self.sys)
-        self.start(info, cfg)
+        self.start(info, online)
         if not after:
             # Nothing to compare: "up to date" would be a claim nobody checked. Unreadable
             # before but readable after is different: the pull certainly fetched something.

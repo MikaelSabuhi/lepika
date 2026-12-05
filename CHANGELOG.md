@@ -99,6 +99,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`LEPIKA_OLLAMA_IMAGE`, `LEPIKA_HF_TOKEN`…). An existing file is moved to the new
   names automatically, image pins included, by the first `lepika up`, `down` or
   `update`.
+- `lepika up` in Server mode no longer contacts image registries once the images are
+  present; vLLM starts offline once its model is cached.
 
 ### Security
 

@@ -33,6 +33,13 @@ first Server-mode command that runs compose (`lepika up`, `down` or `update`). A
 fixed in `compose.yml` itself. Models and chats live in named Docker volumes and
 survive `lepika down`.
 
+`lepika up` downloads container images only the first time it needs them — the first
+start, or a profile you just switched on, like `lepika expose`'s proxy. Once they are
+on the machine, `up` starts them without contacting any image registry; `lepika
+update` is what fetches newer ones. vLLM downloads a full-weight model on its first
+start, then starts offline every time after that; `lepika update`, or switching to
+a different model, starts it online once.
+
 Both modes serve the UI on the same port, so switching between them stops the stack
 you're leaving before it starts the one you're moving to — including the native Ollama
 LePika started for Express, since the Server stack wants that port. An Ollama you

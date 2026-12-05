@@ -514,3 +514,86 @@ def test_model_add_vllm_refused_before_compose_up_leaves_the_config(
     assert "Container Toolkit" in result.exception.fix
     assert machine.called == []
     assert config.load() == config.Config(mode="server", model="qwen3:8b")
+
+
+def _start_vllm(machine: FakeSystem, cfg: config.Config) -> str:
+    """One Server-mode start of `cfg`; the `LEPIKA_VLLM_OFFLINE` its `compose up` read."""
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    return stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"]
+
+
+def test_compose_hands_vllm_the_offline_switch() -> None:
+    text = (Path(server.__file__).parent / "stack" / "compose.yml").read_text(encoding="utf-8")
+    vllm_block = text.split("\n  vllm:")[1].split("\n  caddy:")[0]
+    assert "      HF_HUB_OFFLINE: ${LEPIKA_VLLM_OFFLINE}\n" in vllm_block
+
+
+def test_vllm_cached_model_round_trips_and_defaults_to_empty(isolated_home: Path) -> None:
+    assert config.Config().vllm_cached_model == ""
+    config.save(config.Config(mode="server", model=REPO, vllm_cached_model=REPO))
+    assert config.load().vllm_cached_model == REPO
+    # A config.toml written before the setting existed.
+    config.config_path().write_text('mode = "server"\n', encoding="utf-8")
+    assert config.load().vllm_cached_model == ""
+
+
+def test_vllm_offline_after_first_ready(isolated_home: Path) -> None:
+    """The first start downloads the weights; every one after that asks the Hub nothing."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    assert _start_vllm(_vllm_box(FakeResponse()), cfg) == "0"
+    assert config.load().vllm_cached_model == REPO
+    assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "1"
+
+
+def test_vllm_online_for_new_model(isolated_home: Path) -> None:
+    """A different model is the user asking for a download: that start goes online."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model="org/older-model")
+    config.save(cfg)
+    assert _start_vllm(_vllm_box(FakeResponse()), cfg) == "0"
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_vllm_is_not_recorded_as_cached_before_it_answered(isolated_home: Path) -> None:
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    with pytest.raises(FriendlyError):
+        _start_vllm(_vllm_box(OSError("connection refused")), cfg)
+    assert config.load().vllm_cached_model == ""
+
+
+def test_an_offline_vllm_that_never_answers_says_to_run_update(isolated_home: Path) -> None:
+    """Its weights may be gone (a removed volume); going online is the user's call."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(OSError("connection refused"))
+    with pytest.raises(FriendlyError) as exc:
+        _start_vllm(machine, cfg)
+    assert "vLLM did not become ready" in exc.value.problem
+    assert "offline" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    # Never retried online behind the user's back.
+    assert len([c for c in machine.called if "up" in c]) == 1
+    assert stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"] == "1"
+
+
+def test_update_starts_vllm_online_then_the_next_up_is_offline(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    env_path = paths.stack_dir() / ".env"
+    machine = _vllm_box(FakeResponse())
+    at_compose: list[tuple[str, str]] = []
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        step = "pull" if "pull" in cmd and "--pull" not in cmd else "up"
+        at_compose.append((step, stack_env.read_env(env_path).get("LEPIKA_VLLM_OFFLINE", "")))
+        return call(cmd, env=env)
+
+    monkeypatch.setattr(machine, "call", recorded)
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, cfg)
+    assert at_compose == [("pull", "0"), ("up", "0")]
+    assert config.load().vllm_cached_model == REPO
+    assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "1"

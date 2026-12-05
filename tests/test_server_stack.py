@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -109,7 +110,7 @@ def test_start_stack_writes_env_ups_and_waits(isolated_home: Path) -> None:
     )
     assert url == "http://localhost:3000"
     up_cmd = next(c for c in machine.called if "up" in c)
-    assert up_cmd[-3:] == ["up", "-d", "--remove-orphans"]
+    assert up_cmd[-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"]
     assert "--profile" in up_cmd and "engine" in up_cmd
     assert str(isolated_home / "stack" / "compose.nvidia.yml") in up_cmd
     env = stack_env.read_env(isolated_home / "stack" / ".env")
@@ -207,7 +208,9 @@ def test_start_stack_proceeds_when_the_engine_on_11434_is_our_own_container(
     machine = _with_ps("9f8e7d6c5b4a\n")
     url = ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
     assert url == "http://localhost:3000"
-    assert any(c[-3:] == ["up", "-d", "--remove-orphans"] for c in machine.called)
+    assert any(
+        c[-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"] for c in machine.called
+    )
     ps_cmd = next(c for c in machine.ran if "ps" in c)
     assert ps_cmd[-4:] == ["-q", "--status", "running", "ollama"]
 
@@ -297,6 +300,130 @@ def test_start_stack_with_remote_engine_does_not_wait_for_a_container(
     ]
     up_cmd = next(c for c in machine.called if "up" in c)
     assert "engine" not in up_cmd
+
+
+_OWUI = "ghcr.io/open-webui/open-webui:main"
+_OLLAMA = "ollama/ollama:latest"
+
+
+class _ImageBox(FakeSystem):
+    """A Docker host whose project runs `images` (service -> image), `present` of them
+    already on the machine.
+
+    It answers the compose questions an image check asks — `config --images`, `config
+    --services`, and `config --images <service>` — as compose does for the active
+    profiles, and `docker image inspect` exits 1 for an image it does not have.
+    `services_code` is what `config --services` exits with.
+    """
+
+    def __init__(
+        self, images: dict[str, str], present: set[str], services_code: int = 0, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.images = images
+        self.present = present
+        self.services_code = services_code
+
+    def run(self, cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        done = super().run(cmd, **kwargs)
+        argv = list(cmd)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            code = 0 if argv[-1] in self.present else 1
+            return subprocess.CompletedProcess(argv, code, stdout="", stderr="")
+        if "config" not in argv:
+            return done
+        tail = argv[argv.index("config") + 1 :]
+        code = 0
+        if tail == ["--images"]:
+            out = "\n".join(self.images.values())
+        elif tail == ["--services"]:
+            out, code = "\n".join(self.images), self.services_code
+        else:
+            out = self.images[tail[-1]]
+        return subprocess.CompletedProcess(argv, code, stdout=out + "\n", stderr="")
+
+
+def _image_box(present: set[str], **kwargs: Any) -> _ImageBox:
+    """An Ollama stack (OpenWebUI + the ollama container) whose engine answers once up."""
+    webui = routes({_UI: _UP})
+
+    def answer(request: urllib.request.Request) -> Any:
+        if request.full_url != _ENGINE:
+            return webui(request)
+        if any("up" in c for c in machine.called):
+            return _UP
+        raise OSError("connection refused")
+
+    machine = _ImageBox(
+        {"openwebui": _OWUI, "ollama": _OLLAMA},
+        present,
+        stdout={"docker info": "{}"},
+        which=DOCKER,
+        urls=answer,
+        **kwargs,
+    )
+    return machine
+
+
+def _said(face: FakeUI) -> list[str]:
+    said: list[str] = []
+    face.say = lambda text, **k: said.append(str(text))  # type: ignore[method-assign]
+    return said
+
+
+def test_up_never_pulls_when_images_present(isolated_home: Path) -> None:
+    """Once the images are on the machine, an ordinary start asks no registry anything."""
+    machine = _image_box({_OWUI, _OLLAMA})
+    face = FakeUI()
+    said = _said(face)
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called == [[*base, "up", "-d", "--remove-orphans", "--pull", "never"]]
+    # Asked of the active profiles, and quietly: the answers are not worth a log line.
+    asked = [
+        (c, kw["log"])
+        for c, kw in zip(machine.ran, machine.ran_kwargs, strict=True)
+        if "config" in c or c[:3] == ["docker", "image", "inspect"]
+    ]
+    assert [c for c, _ in asked] == [
+        [*base, "config", "--images"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", _OWUI],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", _OLLAMA],
+    ]
+    assert all(quiet is False for _, quiet in asked)
+    assert not any("Downloading" in line for line in said)
+
+
+def test_up_pulls_only_missing_images_first(isolated_home: Path) -> None:
+    """A first start, or a profile switched on since: only what is missing is fetched."""
+    machine = _image_box({_OWUI})
+    face = FakeUI()
+    said = _said(face)
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called == [
+        [*base, "pull", "ollama"],
+        [*base, "up", "-d", "--remove-orphans", "--pull", "never"],
+    ]
+    assert said.count("Downloading container images (first start)…") == 1
+
+
+def test_up_pulls_the_active_set_when_compose_cannot_name_the_services(
+    isolated_home: Path,
+) -> None:
+    machine = _image_box(set(), services_code=1)
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called[0] == [*base, "pull"]
+
+
+def test_a_failed_first_pull_is_friendly_and_starts_nothing(isolated_home: Path) -> None:
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    machine = _image_box({_OWUI}, codes={" ".join([*base, "pull"]): 1})
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    assert exc.value.problem == "`docker compose pull` failed."
+    assert not any("up" in c for c in machine.called)
 
 
 def _every_profile(*tail: str) -> str:
@@ -612,7 +739,7 @@ def test_vllm_runs_the_hook_once_compose_up_succeeded_before_its_long_wait(
     cfg = config.Config(mode="server", model="org/repo")
     ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, cfg, after_engine=hook)
     # `compose up` and the stop of the inactive profiles have run; vLLM was not yet asked.
-    assert machine.called[0][-3:] == ["up", "-d", "--remove-orphans"]
+    assert machine.called[0][-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"]
     assert at_hook == [(1, True, [_ENGINE])]
     assert _probed(machine) == [_ENGINE, _VLLM, _UI]
     loading = next(i for i, line in enumerate(said) if "vLLM is loading" in line)

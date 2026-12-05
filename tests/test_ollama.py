@@ -1130,6 +1130,36 @@ def test_desktop_app_running_on_linux_asks_nothing() -> None:
     assert machine.ran == []
 
 
+def _undecodable() -> UnicodeDecodeError:
+    """What `text=True` raises on a German Windows: tasklist writes its OEM code page
+    (cp850, where ü is 0x81) and Python decodes with the ANSI one (cp1252)."""
+    try:
+        "Kriterien ausgeführt.".encode("cp850").decode("cp1252")
+    except UnicodeDecodeError as exc:
+        return exc
+    raise AssertionError("cp1252 decoded 0x81")  # pragma: no cover
+
+
+@pytest.mark.parametrize(("os_name", "program"), [("windows", "tasklist"), ("macos", "ps")])
+def test_a_process_list_that_cannot_be_decoded_is_no_desktop_app(
+    os_name: str, program: str
+) -> None:
+    machine = FakeSystem(raises={program: _undecodable()})
+    assert ollama.desktop_app_running(os_name, sys=machine) is False
+
+
+@pytest.mark.parametrize(("os_name", "program"), [("windows", "tasklist"), ("linux", "ps")])
+def test_a_pid_whose_listing_cannot_be_decoded_is_never_signalled(
+    isolated_home: Path, os_name: str, program: str
+) -> None:
+    """Undecodable means unproven: the pid is not treated as our Ollama (rule 7)."""
+    paths.pid_file("ollama").write_text("4242")
+    machine = answering(True, raises={program: _undecodable()})
+    assert ollama.stop_ollama(os_name, _URL, sys=machine) is False
+    assert machine.signals == []
+    assert not any(cmd[0] == "taskkill" for cmd in machine.ran)
+
+
 @pytest.mark.parametrize("os_name", ["macos", "windows"])
 def test_desktop_app_running_is_bounded_by_a_timeout(os_name: str) -> None:
     machine = FakeSystem()

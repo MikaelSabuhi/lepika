@@ -187,23 +187,37 @@ def _privacy_record() -> Path:
     return lepika_home() / "ollama.privacy"
 
 
+def _process_listing(cmd: list[str], *, sys: System, timeout: float | None = None) -> str:
+    """What `ps`/`tasklist` printed, or "" when it can't be read as text.
+
+    log=False: a pure read, and a pid that is simply gone is not a failure. A
+    non-English Windows writes `tasklist`'s piped output in its OEM code page (cp850
+    in German, where "ausgeführt" holds 0x81) while Python decodes with the ANSI one
+    (cp1252), which raises. Text we can't read names no process, so it is no match.
+    """
+    try:
+        return str(sys.run(cmd, check=False, log=False, timeout=timeout).stdout)
+    except ValueError:  # UnicodeDecodeError
+        return ""
+
+
 def _is_ollama_process(pid: int, os_name: str, *, sys: System) -> bool:
     """Does this pid belong to an Ollama, or has the number been recycled?
 
     `ollama.pid` outlives `lepika down`, which leaves the engine running on purpose,
     so it is the one pid file that routinely survives a reboot. By then the OS may
     have handed the number to a stranger while its own Ollama service answers on
-    11434 — the API probe alone would approve signalling that stranger.
+    11434 — the API probe alone would approve signalling that stranger. A listing
+    that can't be decoded proves nothing, so it is False: never signal on a guess.
     """
-    # log=False: a pure read, and a pid that is simply gone is not a failure.
     if os_name == "windows":
-        listed = sys.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], check=False, log=False
+        listed = _process_listing(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], sys=sys
         )
-        return "ollama" in str(listed.stdout).lower()
-    listed = sys.run(["ps", "-p", str(pid), "-o", "comm="], check=False, log=False)
+        return "ollama" in listed.lower()
+    listed = _process_listing(["ps", "-p", str(pid), "-o", "comm="], sys=sys)
     # `comm=` is a bare name on Linux and a full path on macOS; both end in the binary.
-    return PurePosixPath(str(listed.stdout).strip()).name.startswith("ollama")
+    return PurePosixPath(listed.strip()).name.startswith("ollama")
 
 
 _DESKTOP_APP_TIMEOUT = 20
@@ -216,24 +230,22 @@ _WINDOWS_APP_IMAGE = "ollama app.exe"  # MyAppExeName in Ollama's app/ollama.iss
 def desktop_app_running(os_name: str, *, sys: System) -> bool:
     """Is Ollama's desktop app running? It checks ollama.com for updates every hour.
 
-    Linux has no desktop app. A pure read: nothing is logged, and no match is no app.
+    Linux has no desktop app. A pure read: nothing is logged, and no match (or a
+    listing that can't be decoded) is no app.
     """
     if os_name == "macos":
-        listed = sys.run(
-            ["ps", "-axo", "comm="], check=False, log=False, timeout=_DESKTOP_APP_TIMEOUT
-        )
-        return any(_MAC_APP_EXECUTABLE in line for line in str(listed.stdout).splitlines())
+        listed = _process_listing(["ps", "-axo", "comm="], sys=sys, timeout=_DESKTOP_APP_TIMEOUT)
+        return any(_MAC_APP_EXECUTABLE in line for line in listed.splitlines())
     if os_name == "windows":
-        listed = sys.run(
+        listed = _process_listing(
             ["tasklist", "/FI", f"IMAGENAME eq {_WINDOWS_APP_IMAGE}", "/FO", "CSV", "/NH"],
-            check=False,
-            log=False,
+            sys=sys,
             timeout=_DESKTOP_APP_TIMEOUT,
         )
         # A match is a CSV row whose first field is the image name. No match is a
         # single "INFO: …" line, translated on a non-English Windows, so it is never
         # read for its words: it simply is not a row naming the app.
-        rows = csv.reader(str(listed.stdout).splitlines())
+        rows = csv.reader(listed.splitlines())
         return any(row and row[0].strip().lower() == _WINDOWS_APP_IMAGE for row in rows)
     return False
 

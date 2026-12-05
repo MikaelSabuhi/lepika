@@ -404,6 +404,18 @@ def test_a_process_list_that_times_out_is_no_row_and_no_abort(isolated_home: Pat
     assert DESKTOP_ROW not in {r.name for r in results}
 
 
+@pytest.mark.parametrize(("os_name", "program"), [("windows", "tasklist"), ("macos", "ps")])
+def test_a_process_list_it_cannot_decode_still_gives_every_row(
+    isolated_home: Path, os_name: str, program: str
+) -> None:
+    """A German Windows' tasklist (cp850) read as cp1252 must not abort doctor."""
+    undecodable = UnicodeDecodeError("charmap", b"\x81", 0, 1, "character maps to <undefined>")
+    results = doctor.run_checks(info(os_name=os_name), sys=machine(raises={program: undecodable}))
+    names = [r.name for r in results]
+    assert DESKTOP_ROW not in names
+    assert {"Engine responding", CLOUD_ROW, "OpenWebUI responding", doctor.RAM_CHECK} <= set(names)
+
+
 def test_the_cloud_probe_keeps_an_engine_key_out_of_every_row(isolated_home: Path) -> None:
     from lepika import config
 

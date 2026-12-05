@@ -51,10 +51,15 @@ UNIT_DROPIN_SCRIPT = (
 )
 
 
-# winget's APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE ("No applicable update found"):
-# `winget upgrade` exits with it when Ollama is already the latest version. Python
-# reports it unsigned on Windows; the signed 32-bit form is accepted as well.
-_WINGET_OK = (0, 0x8A15002B, 0x8A15002B - 2**32)
+def _brew_env(*, sys: System) -> dict[str, str]:
+    """The environment of a brew call that installs Ollama or asks whether it is current.
+
+    The brew profile turns Homebrew's auto-update off, and with it the refresh of its
+    formula data: `brew install` would take a stale Ollama and `brew outdated` would
+    call one current for good. This one switch refreshes that data alone, without the
+    git update of the taps (`HOMEBREW_FORCE_API_AUTO_UPDATE`, Homebrew's api.rb).
+    """
+    return privacy.base_env("brew", sys.environ) | {"HOMEBREW_FORCE_API_AUTO_UPDATE": "1"}
 
 
 # systemctl(1) uses LSB codes: `is-active` 0 active, 3 not active, 4 no such unit;
@@ -155,7 +160,7 @@ def write_unit_dropin(*, sys: System) -> bool:
 def install_ollama(info: Machine, *, sys: System) -> None:
     if info.os == "macos":
         if sys.which("brew") is not None:
-            sys.run(["brew", "install", "ollama"])
+            sys.run(["brew", "install", "ollama"], env=_brew_env(sys=sys))
         else:
             raise FriendlyError(
                 "Ollama is not installed and Homebrew was not found.",
@@ -812,7 +817,7 @@ def _release_behind(url: str, *, sys: System) -> str | None:
 
 def _own_windows_build(info: Machine, *, sys: System) -> bool:
     """Is the Ollama in use LePika's own Windows build? Only that one LePika updates
-    itself there; a desktop app or PATH install goes through winget as before."""
+    there; a desktop app or PATH install is left to update the way it was installed."""
     return info.os == "windows" and mlx.ollama_binary(sys=sys) != "ollama"
 
 
@@ -852,7 +857,7 @@ def upgrade_ollama(
     `unit` is the unit's (enabled, active) as read before (`unit_state`), None when
     systemd could not say: it decides whether the unit gets `UNIT_DROPIN_SCRIPT`.
     LePika's own Windows build is downloaded again (`install_windows`, which runs
-    `before_swap`); any other Windows Ollama goes through winget.
+    `before_swap`); any other Windows Ollama is never touched.
     """
     if info.os == "macos":
         # No Homebrew means the Ollama.app installer, which updates itself.
@@ -861,11 +866,12 @@ def upgrade_ollama(
         # Asked first, so the upgrade itself can be checked. `outdated` names the
         # formula only when there is something to do — and then exits 1, as it does
         # for any outdated formula named on its command line: an answer, not a failure.
+        env = _brew_env(sys=sys)
         outdated = sys.run(
-            ["brew", "outdated", "--quiet", "ollama"], check=False, log=False, ok=(0, 1)
+            ["brew", "outdated", "--quiet", "ollama"], check=False, env=env, log=False, ok=(0, 1)
         )
         if "ollama" in str(outdated.stdout or "").split():
-            sys.run(["brew", "upgrade", "ollama"], check=True)
+            sys.run(["brew", "upgrade", "ollama"], check=True, env=env)
     elif info.os == "linux":
         if unit == (True, True):
             # Enabled and running before: the user's own Ollama, which LePika asks
@@ -885,26 +891,8 @@ def upgrade_ollama(
             )
     elif _own_windows_build(info, sys=sys):
         install_windows(info, version, sys=sys, before_swap=before_swap)
-    else:  # windows: the desktop app, or an install of the user's own
-        result = sys.run(
-            [
-                "winget",
-                "upgrade",
-                "--id",
-                "Ollama.Ollama",
-                "-e",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-            ],
-            check=False,
-            # "No applicable update" is an answer: a current Ollama logs no failure.
-            ok=_WINGET_OK,
-        )
-        if result.returncode not in _WINGET_OK:
-            raise FriendlyError(
-                "Ollama upgrade failed.",
-                "Run `winget upgrade --id Ollama.Ollama -e` to see why, then `lepika update`.",
-            )
+    # Any other Windows Ollama is left alone: the desktop app updates itself, and
+    # winget would run its installer again; one of the user's own is theirs to update.
 
 
 def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
@@ -914,7 +902,8 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     target: str | None = None
     asked = False
     due = True
-    if info.os == "linux" or _own_windows_build(info, sys=sys):
+    own_windows = _own_windows_build(info, sys=sys)
+    if info.os == "linux" or own_windows:
         # The script downloads Ollama in full (1-2 GB) and asks for sudo every time
         # it runs, and LePika's own Windows build is a 1.7 GB download: either runs
         # only for a newer release, or when that is unknown.
@@ -922,6 +911,10 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
         due = release_due(before, target)
         if not due:
             log.get_logger().info("ollama.update.skipped", installed=before, target=target)
+    elif info.os == "windows":
+        # Not LePika's own build: nothing is installed over it (`upgrade_ollama`), and
+        # only an engine of ours still on an older binary is restarted.
+        due = False
     # Read before the install script runs: it re-enables and starts the unit. A
     # script that will not run changes nothing, so there is nothing to put back.
     systemd = due and info.os == "linux" and sys.which("systemctl") is not None
@@ -929,6 +922,8 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     step, restored = _update_ollama(
         info, cfg, unit, before, upgrade=due, version=target or "", sys=sys
     )
+    if info.os == "windows" and not own_windows and step.outcome == "current":
+        step = UpdateStep("Ollama", "note", _updates_itself(info, sys=sys))
     steps.append(step)
     if asked and target is None:
         steps.append(
@@ -959,6 +954,13 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
             )
         )
     return steps
+
+
+def _updates_itself(info: Machine, *, sys: System) -> str:
+    """Who updates a Windows Ollama LePika did not install."""
+    if desktop_app_running(info.os, sys=sys) or mlx.desktop_build(sys=sys):
+        return "the Ollama desktop app updates itself"
+    return "LePika didn't install this Ollama — update it the way you installed it"
 
 
 def _restart_after_failed_swap(cfg: Config, *, sys: System) -> None:
@@ -1055,8 +1057,8 @@ def _update_ollama(
                     f"{installed}the running engine is not answering — "
                     "run `lepika update` again to restart it",
                 ), restored
-            # Really gone — the installer stopped it (winget replaces a running
-            # Ollama): ours, so the command that stopped it brings it back.
+            # Really gone — the installer stopped it to replace it: ours, so the
+            # command that stopped it brings it back.
             log.get_logger().info("engine.restart", reason="update", stopped_by="installer")
             start = True
         else:

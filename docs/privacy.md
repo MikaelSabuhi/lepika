@@ -31,7 +31,6 @@ yourself and chose to leave as it is still makes its own calls; see
 | Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, which may ask about huggingface_hub on any run; uv's own Python download if it has no Python 3.12 yet | huggingface_hub |
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
-| `lepika update` on Windows, with an Ollama LePika did not install (the desktop app, your own install) | winget's sources, through `winget upgrade --id Ollama.Ollama` | A newer Ollama |
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on |
 
@@ -83,7 +82,7 @@ else the process gets, so a value in your shell never overrides them.
 | Every process | Removes `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `OPENAI_API_KEY(S)`, `OPENAI_API_BASE_URL(S)` and `LEPIKA_ENGINE_KEY` | A token in your shell is yours, not the tool's; one that needs a token gets it from LePika, and only when it must | — |
 | Ollama | `OLLAMA_NO_CLOUD=1` | No calls to ollama.com for cloud features ([below](#ollama)) | `envconfig/config.go:443` (Ollama v0.40.21) |
 | The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
-| Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1` | No analytics, no index update on every call, no hints | `man brew`, "Environment" |
+| Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
 | docker compose | Removes every `LEPIKA_*` variable of your shell | Compose would let it override the stack's `.env` | — |
@@ -152,7 +151,8 @@ sums that release publishes. On an amd64 machine without an NVIDIA GPU, the rele
 ROCm runtime comes along, so an AMD GPU can be used. That build checks for no
 updates; `lepika update` downloads a newer release only when there is one. An Ollama
 you installed yourself (the desktop app among them) stays the one LePika uses, and
-`lepika update` upgrades it through winget.
+`lepika update` leaves it alone: the desktop app updates itself, and any other you
+update the way you installed it.
 
 ## OpenWebUI
 

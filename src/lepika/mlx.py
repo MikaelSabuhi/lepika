@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from pathlib import Path
@@ -33,6 +34,24 @@ def ollama_path(*, sys: System) -> str | None:
     standalone build count, which is never on PATH.
     """
     return sys.which("ollama") or _standalone(sys=sys)
+
+
+def _desktop_dir(*, sys: System) -> Path | None:
+    """Where the Ollama desktop app installs on Windows (OllamaSetup.exe's default)."""
+    local = sys.environ.get("LOCALAPPDATA", "")
+    if sys.platform() != "win32" or not local:
+        return None
+    return Path(local) / "Programs" / "Ollama"
+
+
+def desktop_build(*, sys: System) -> bool:
+    """Is the Ollama this machine runs the Windows desktop app's?"""
+    home = _desktop_dir(sys=sys)
+    exe = ollama_path(sys=sys)
+    if home is None or exe is None:
+        return False
+    # Windows paths compare without regard to case or slash direction.
+    return os.path.normcase(str(Path(exe).parent)) == os.path.normcase(str(home))
 
 
 def ollama_binary(*, sys: System) -> str:

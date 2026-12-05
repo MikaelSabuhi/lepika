@@ -304,18 +304,14 @@ def test_update_does_not_start_a_second_engine_when_the_stop_was_refused(
 def test_update_brings_back_its_own_engine_when_the_upgrade_stopped_it(
     restarts: list[str], isolated_home: Path
 ) -> None:
-    """winget may stop a running Ollama to replace it: ours is started again."""
+    """An installer may stop a running Ollama to replace it: ours is started again."""
     _pid_file()
-    machine = _machine(
-        {
-            "ollama --version": [_version("0.33.2"), _version("0.34.0")],
-            # An Ollama before the upgrade; gone after it.
-            "tasklist": ['"ollama.exe","4242"\n', "INFO: No tasks are running\n"],
-        }
-    )
+    machine = _linux_run(1, 3, ["0.33.2", "0.34.0"])
+    # An Ollama before the upgrade; gone after it.
+    machine.stdout["ps -p 4242"] = ["ollama\n", ""]
     # Up before the upgrade, down after it, and up again once started.
     engine = [_serving("0.34.0"), _DOWN, _serving("0.34.0")]
-    steps = _update(_info("windows"), machine, engine=engine)
+    steps = _update(_info("linux"), machine, engine=engine)
     assert restarts == ["start", "ui"]
     assert steps[0] == UpdateStep("Ollama", "upgraded", "0.33.2 → 0.34.0")
 
@@ -526,15 +522,55 @@ def _windows_update(exe: Path, engine: list[Answer]) -> FakeSystem:
     return machine
 
 
-def test_update_on_windows_accepts_no_applicable_update(restarts: list[str]) -> None:
-    for code in (0x8A15002B, 0x8A15002B - 2**32, 0):
-        machine = _machine({"ollama --version": _version("0.34.0")}, codes={"winget upgrade": code})
-        _update(_info("windows"), machine, engine=_serving("0.34.0"))
-        assert any(c[:2] == ["winget", "upgrade"] for c in machine.ran)
+_APP_ROW = '"ollama app.exe","5150","Console","1","61,440 K"\n'
 
-    machine = _machine({"ollama --version": _version("0.34.0")}, codes={"winget upgrade": 1})
-    with pytest.raises(FriendlyError):
-        _update(_info("windows"), machine, engine=_serving("0.34.0"))
+
+def _windows_other(path: str, app_row: str = "", **kwargs: Any) -> FakeSystem:
+    """A Windows machine whose Ollama on PATH is `path`, not LePika's own build."""
+    return FakeSystem(
+        stdout={
+            "ollama --version": _version("0.34.0"),
+            "tasklist /FI IMAGENAME": app_row or "INFO: No tasks are running\n",
+        },
+        which={"ollama": path},
+        platform="win32",
+        **kwargs,
+    )
+
+
+def _no_installer_ran(machine: FakeSystem) -> bool:
+    launched = machine.ran + machine.called + [argv for argv, _kw in machine.streamed]
+    return not any(c[0] in ("winget", "powershell", "sh") for c in launched)
+
+
+def test_update_leaves_a_running_desktop_app_to_update_itself(restarts: list[str]) -> None:
+    """Running winget would run the desktop app's installer again, unasked."""
+    machine = _windows_other("C:\\Tools\\ollama.exe", _APP_ROW)
+    steps = _update(_info("windows"), machine, engine=_serving("0.34.0"))
+    assert steps[0] == UpdateStep("Ollama", "note", "the Ollama desktop app updates itself")
+    assert _no_installer_ran(machine)
+    assert machine.head_requests == []
+
+
+def test_update_knows_the_desktop_app_by_where_it_is_installed(
+    restarts: list[str], tmp_path: Path
+) -> None:
+    local = tmp_path / "Local"
+    exe = local / "Programs" / "Ollama" / "ollama.exe"
+    machine = _windows_other(str(exe), environ={"LOCALAPPDATA": str(local)})
+    steps = _update(_info("windows"), machine, engine=_serving("0.34.0"))
+    assert steps[0] == UpdateStep("Ollama", "note", "the Ollama desktop app updates itself")
+    assert _no_installer_ran(machine)
+
+
+def test_update_leaves_an_ollama_of_the_users_own_to_them(restarts: list[str]) -> None:
+    machine = _windows_other("C:\\Tools\\ollama.exe")
+    steps = _update(_info("windows"), machine, engine=_serving("0.34.0"))
+    assert steps[0] == UpdateStep(
+        "Ollama", "note", "LePika didn't install this Ollama — update it the way you installed it"
+    )
+    assert _no_installer_ran(machine)
+    assert machine.head_requests == []
 
 
 def test_update_fails_loudly_when_openwebui_cannot_upgrade(restarts: list[str]) -> None:

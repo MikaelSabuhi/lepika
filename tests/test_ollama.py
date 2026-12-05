@@ -54,11 +54,14 @@ def test_install_ollama_macos_uses_brew() -> None:
     assert ["brew", "install", "ollama"] in machine.ran
 
 
-def test_every_brew_launch_takes_the_brew_profile() -> None:
-    """No brew call builds an env of its own, so `System` starts each from the brew
-    profile: no analytics, no self-update, no shell tokens."""
+def test_every_brew_launch_takes_the_brew_profile_and_fresh_formula_data() -> None:
+    """Every brew call starts from the brew profile: no analytics, no self-update, no
+    shell tokens. The install and the upgrade check read Homebrew's current formula
+    data, or `lepika update` would call a stale Ollama current for good."""
     machine = FakeSystem(
-        which={"brew": "/opt/homebrew/bin/brew"}, stdout={"brew outdated": "ollama\n"}
+        which={"brew": "/opt/homebrew/bin/brew"},
+        stdout={"brew outdated": "ollama\n"},
+        environ={"HF_TOKEN": "canary", "PATH": "/bin"},
     )
     ollama.install_ollama(info_for("macos"), sys=machine)
     ollama.upgrade_ollama(info_for("macos"), sys=machine)
@@ -68,12 +71,20 @@ def test_every_brew_launch_takes_the_brew_profile() -> None:
         ["brew", "upgrade"],
     ]
     for cmd, kwargs in zip(machine.ran, machine.ran_kwargs, strict=True):
-        assert kwargs["env"] is None, cmd
         assert privacy.component_for(cmd) == "brew", cmd
         env = privacy.enforce(cmd, kwargs["env"], {"HF_TOKEN": "canary", "PATH": "/bin"})
         assert env["HOMEBREW_NO_ANALYTICS"] == "1", cmd
+        assert env["HOMEBREW_NO_AUTO_UPDATE"] == "1", cmd
+        assert env["HOMEBREW_FORCE_API_AUTO_UPDATE"] == "1", cmd
+        assert env["PATH"] == "/bin", cmd
         leaked = "HF_TOKEN" in env
         assert not leaked, "canary leaked"
+
+
+def test_the_fresh_formula_switch_is_only_for_the_ollama_calls() -> None:
+    """It is set per call, never in the profile every brew call takes."""
+    profile = privacy.base_env("brew", {"PATH": "/bin"})
+    assert "HOMEBREW_FORCE_API_AUTO_UPDATE" not in profile
 
 
 def test_install_ollama_macos_without_brew_gives_download_link() -> None:
@@ -1611,12 +1622,13 @@ def test_binary_prefers_path_then_bundled() -> None:
     assert mlx.ollama_path(sys=FakeSystem(platform="linux")) is None
 
 
-def test_an_ollama_on_path_is_upgraded_through_winget_as_before() -> None:
-    """The desktop app or the user's own install: LePika never downloads over it."""
+def test_an_ollama_on_path_is_never_upgraded_by_lepika() -> None:
+    """The desktop app or the user's own install: LePika neither downloads over it nor
+    runs its installer again."""
     _standalone_installed()
     machine = FakeSystem(platform="win32", which={"ollama": "C:\\Ollama\\ollama.exe"})
     ollama.upgrade_ollama(WIN_NVIDIA, version="0.40.21", sys=machine)
-    assert [c[:2] for c in machine.ran] == [["winget", "upgrade"]]
+    assert machine.ran == [] and machine.called == []
     assert machine.requested == [] and machine.head_requests == []
 
 

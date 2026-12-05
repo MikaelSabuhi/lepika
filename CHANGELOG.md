@@ -97,7 +97,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;
   the context-length note on `lepika up` follows `engine_url`.
 - LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
-  change.
+  change. On Windows, restart OpenWebUI yourself once after upgrading: `lepika down`,
+  then `lepika up`.
 - In Express mode, OpenWebUI features that only work by reaching the internet are
   forced off at every start: community sharing, external profile pictures, code
   interpreter and code execution, web search, image generation, direct connections
@@ -122,6 +123,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Security
 
+- Nothing leaves your machine unless you ask: see `docs/privacy.md` for every exception,
+  and for how to check it yourself.
 - LePika's log now scrubs anything shaped like a Hugging Face token or a Bearer
   credential from every line — including command output and crash tracebacks — and
   is readable only by you.
@@ -143,7 +146,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The API proxy `lepika expose` runs never forwards LePika's key or the client's
   address (`X-Forwarded-*`) to the engine; a remote engine with its own key gets only
   that key.
-- On Linux, Ollama's service starts with its cloud calls off from the first start.
+- On Linux, the `ollama.service` LePika's setup installs starts with its cloud calls
+  off from its first start; one you already ran is asked about instead.
 - LePika's web requests no longer identify LePika, Python or your OS.
 - Your Hugging Face token is sent only to repos that need it.
 

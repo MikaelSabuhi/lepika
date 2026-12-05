@@ -113,6 +113,8 @@ _DOWNLOAD_TIMEOUT = 60.0  # per read: a stalled download fails instead of hangin
 _CHUNK = 1 << 20
 # A drive letter ("C:", "c:/") opens a member onto another root, as "/" does.
 _DRIVE = re.compile(r"[A-Za-z]:")
+# Between tries to move the old build aside: about 10 s in all (`_move_aside`).
+_SWAP_WAITS = (0.5, 1.0, 1.5, 2.0, 2.5, 2.5)
 
 
 def _as_root(*argv: str, sys: System) -> list[str]:
@@ -326,13 +328,27 @@ def _unpack(archive: Path, into: Path) -> None:
         ) from exc
 
 
-def _swap_in(staging: Path, target: Path) -> None:
+def _move_aside(target: Path, old: Path, *, sys: System) -> None:
+    """Rename `target` to `old`, retried for about 10 s. Windows lets go of a stopped
+    ollama.exe's files (and its runners') a moment after the API stops answering, and
+    a virus scanner can hold freshly written files briefly: one refusal is not final."""
+    for wait in (*_SWAP_WAITS, None):
+        try:
+            target.rename(old)
+            return
+        except OSError:
+            if wait is None:
+                raise
+            sys.sleep(wait)
+
+
+def _swap_in(staging: Path, target: Path, *, sys: System) -> None:
     """Make `staging` the new `target`; the old one is kept until that has worked."""
     old = target.with_name("ollama.old")
     shutil.rmtree(old, ignore_errors=True)
     try:
         if target.exists():
-            target.rename(old)
+            _move_aside(target, old, sys=sys)
         try:
             staging.rename(target)
         except OSError:
@@ -395,7 +411,7 @@ def install_windows(
             )
         if before_swap is not None:
             before_swap()
-        _swap_in(staging, target)
+        _swap_in(staging, target, sys=sys)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     log.get_logger().info("ollama.install.windows", version=version, assets=assets)
@@ -945,6 +961,16 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     return steps
 
 
+def _restart_after_failed_swap(cfg: Config, *, sys: System) -> None:
+    """Start the engine `lepika update` stopped. Never raises: the update's own failure
+    is on its way out, and a start that fails too is logged, not put in its place."""
+    try:
+        start_ollama(context_length=cfg.context_length, sys=sys)
+        health.wait_for(lambda: health.api_up(cfg.engine_url, sys=sys), 30, "Ollama API", sys=sys)
+    except FriendlyError as exc:
+        log.get_logger().warning("ollama.update.restart_failed", error=exc.problem)
+
+
 def _update_ollama(
     info: Machine,
     cfg: Config,
@@ -980,13 +1006,17 @@ def _update_ollama(
     # Decided before anything changes: the upgrade may stop the process, and then
     # the pid file can no longer be vouched for by a running Ollama.
     ours_and_up = answering() and _ours(info.os, sys=sys)
+    released = False
 
     def release_engine() -> None:
         """Windows cannot replace a folder whose ollama.exe runs. Stopped only once the
         new build is downloaded and verified, and started again below, like an engine
         an installer stopped."""
+        nonlocal released
         if ours_and_up:
-            stop_ollama(info.os, cfg.engine_url, key=cfg.engine_key, rerun="lepika update", sys=sys)
+            released = stop_ollama(
+                info.os, cfg.engine_url, key=cfg.engine_key, rerun="lepika update", sys=sys
+            )
 
     failure: FriendlyError | None = None
     restored = True
@@ -1005,6 +1035,10 @@ def _update_ollama(
         # happened: the script aborts on its optional systemd steps with the new
         # engine already in place — the same rule `install_ollama` follows.
         if info.os != "linux" or after == before:
+            if released:
+                # Stopped for a swap that never happened: the old build is still whole,
+                # so the engine runs again from it and only the update has failed.
+                _restart_after_failed_swap(cfg, sys=sys)
             raise failure
         log.get_logger().warning("ollama.update.optional_step_failed")
     if ours_and_up:

@@ -1544,6 +1544,33 @@ def test_a_windows_build_in_use_is_left_whole_and_said_so(
     assert "in use" in exc.value.problem
     assert (old / "ollama.exe").read_bytes() == b"MZ old"
     assert _leftovers(isolated_home) == []
+    # Retried before giving up, for a bounded while: never a real sleep in a test.
+    assert len(machine.slept) > 1
+    assert 5 <= sum(machine.slept) <= 10
+
+
+def test_a_windows_build_locked_for_a_moment_is_still_replaced(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows lets go of a stopped ollama.exe's files a moment after it exits, and a
+    virus scanner may hold them briefly too: one refusal is not the answer."""
+    old = paths.ollama_dir()
+    old.mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ old")
+    rename = Path.rename
+    refusals = [PermissionError(13, "in use")]
+
+    def locked_once(self: Path, target: Any) -> Path:
+        if self == old and refusals:
+            raise refusals.pop()
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", locked_once)
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    ollama.install_windows(WIN_NVIDIA, "0.40.21", sys=machine)
+    assert (old / "ollama.exe").read_bytes() == b"MZ 0.40.21"
+    assert len(machine.slept) == 1
+    assert _leftovers(isolated_home) == []
 
 
 def test_a_windows_update_keeps_an_installed_mlx_engine() -> None:

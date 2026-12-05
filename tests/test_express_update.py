@@ -457,6 +457,49 @@ def test_update_stops_its_own_standalone_engine_only_to_replace_it(
         "stop_ollama",
         lambda os_name, url, **k: bool(seen_at_stop.append(exe.read_bytes())) or True,
     )
+    machine = _windows_update(exe, [_serving("0.34.0"), _DOWN, _serving("0.35.0")])
+    steps = ExpressBackend(sys=machine, ui=FakeUI()).update(_WINDOWS, config.Config())
+    assert seen_at_stop == [b"MZ old"]  # stopped after the download, before the swap
+    assert exe.read_bytes() == b"MZ new"
+    assert restarts[0] == "start"
+    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.34.0 → 0.35.0")
+    assert not any(c[0] == "winget" for c in machine.ran)
+
+
+def test_a_windows_update_that_cannot_swap_starts_the_engine_it_stopped_again(
+    restarts: list[str], isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The old build is still whole, so the engine stopped for the swap runs again from
+    it before the failure is reported."""
+    _pid_file()
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ old")
+    monkeypatch.setattr(
+        ollama, "stop_ollama", lambda os_name, url, **k: bool(restarts.append("stop")) or True
+    )
+    rename = Path.rename
+
+    def locked(self: Path, target: Any) -> Path:
+        if self == exe.parent:  # never let go of: a scanner, or a runner still exiting
+            raise PermissionError(13, "in use")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", locked)
+    machine = _windows_update(exe, [_serving("0.34.0"), _DOWN, _serving("0.34.0")])
+    with pytest.raises(FriendlyError) as exc:
+        ExpressBackend(sys=machine, ui=FakeUI()).update(_WINDOWS, config.Config())
+    assert "in use" in exc.value.problem
+    assert restarts == ["stop", "start"]
+    assert exe.read_bytes() == b"MZ old"
+
+
+_WINDOWS = detect.Machine("windows", "amd64", "nvidia", 32.0)
+
+
+def _windows_update(exe: Path, engine: list[Answer]) -> FakeSystem:
+    """A Windows machine running LePika's own Ollama 0.34.0 from `exe`, whose GitHub
+    offers 0.35.0; `engine` answers its `/api/version`, the last answer repeating."""
     releases = "https://github.com/ollama/ollama/releases"
     asset = "ollama-windows-amd64.zip"
     tag = f"{releases}/download/v0.35.0"
@@ -478,17 +521,9 @@ def test_update_stops_its_own_standalone_engine_only_to_replace_it(
         f"{tag}/sha256sum.txt": FakeResponse(listing),
         f"{tag}/{asset}": FakeResponse(data, headers={"Content-Length": str(len(data))}),
     }
-    engine: list[Answer] = [_serving("0.34.0"), _DOWN, _serving("0.35.0")]
     served = routes({_VERSION_URL: engine})
     machine.urls = lambda r: downloads[r.full_url] if r.full_url in downloads else served(r)
-    steps = ExpressBackend(sys=machine, ui=FakeUI()).update(
-        detect.Machine("windows", "amd64", "nvidia", 32.0), config.Config()
-    )
-    assert seen_at_stop == [b"MZ old"]  # stopped after the download, before the swap
-    assert exe.read_bytes() == b"MZ new"
-    assert restarts[0] == "start"
-    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.34.0 → 0.35.0")
-    assert not any(c[0] == "winget" for c in machine.ran)
+    return machine
 
 
 def test_update_on_windows_accepts_no_applicable_update(restarts: list[str]) -> None:

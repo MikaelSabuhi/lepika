@@ -21,6 +21,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   both keep working with OpenWebUI offline. An embedding model an earlier OpenWebUI
   already downloaded is copied over instead. When they are missing, `lepika up` still
   starts and says to run `lepika update` while online.
+- In Server mode, the same models are downloaded once, anonymously, into the OpenWebUI
+  container when its volume lacks them (one from an older or slimmer image), so
+  document uploads and voice input work with OpenWebUI offline there too. The default
+  image already ships them, and then nothing is downloaded.
 - `docs/privacy.md`: what leaves your machine, and each setting that keeps the rest
   at home, with where OpenWebUI reads it.
 

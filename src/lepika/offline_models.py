@@ -45,6 +45,12 @@ OFFLINE_MODELS: tuple[OfflineModel, ...] = (
     ),
 )
 
+# What `lepika up` says, in either mode, when the models are still missing.
+MISSING_WARNING = (
+    "[yellow]Document uploads and voice input need models that aren't downloaded yet — "
+    "run `lepika update` while online.[/yellow]"
+)
+
 
 def _repo_dir(cache: Path, repo: str) -> Path:
     """Where the hub cache keeps `repo`: `models--<org>--<name>`."""
@@ -136,6 +142,68 @@ def seed_from_default_cache(data_dir: Path, environ: Mapping[str, str]) -> None:
             log.get_logger().warning("offline_models.seed", repo=model.repo, error=str(exc))
             continue
         log.get_logger().info("offline_models.seed", repo=model.repo)
+
+
+# Server mode: the same caches inside the OpenWebUI container, at the paths its image
+# sets SENTENCE_TRANSFORMERS_HOME and WHISPER_MODEL_DIR to — in the named volume.
+CONTAINER_CACHE = {
+    "SENTENCE_TRANSFORMERS_HOME": "/app/backend/data/cache/embedding/models",
+    "WHISPER_MODEL_DIR": "/app/backend/data/cache/whisper/models",
+}
+# What `container_check` exits with when a model is missing: neither 0 nor the 1 and 2
+# of a python, or a container, that could not run the check at all.
+CONTAINER_MISSING = 3
+
+# `_present`, for the container's python: the same rule, so both modes agree on missing.
+_CHECK = """
+import fnmatch, pathlib, sys
+def present(cache, repo, include):
+    root = pathlib.Path(cache, "models--" + repo.replace("/", "--"))
+    try:
+        commit = (root / "refs" / "main").read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return False
+    if not commit:
+        return False
+    snapshot = root / "snapshots" / commit
+    files = [p.relative_to(snapshot).as_posix() for p in snapshot.rglob("*") if p.is_file()]
+    return all(any(fnmatch.fnmatch(f, p) for f in files) for p in include)
+sys.exit(0 if all(present(*m) for m in MODELS) else MISSING)
+"""
+
+# `fetch`, with the image's own huggingface_hub: token=False sends no token whatever the
+# container holds, and the tree listing goes for the reason `_drop_tree_listing` gives.
+_FETCH = """
+import pathlib, shutil, sys
+from huggingface_hub import snapshot_download
+for cache, repo, include in MODELS:
+    try:
+        snapshot_download(repo, cache_dir=cache, allow_patterns=include, token=False)
+    except Exception as exc:
+        print(f"Couldn't download {repo}: {exc}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        root = pathlib.Path(cache, "models--" + repo.replace("/", "--"))
+        shutil.rmtree(root / "trees", ignore_errors=True)
+"""
+
+
+def _container_models() -> str:
+    """OFFLINE_MODELS as a python literal: LePika's own constants, never user input."""
+    models = [(CONTAINER_CACHE[m.cache_var], m.repo, list(m.include)) for m in OFFLINE_MODELS]
+    return f"MODELS = {models!r}\nMISSING = {CONTAINER_MISSING}\n"
+
+
+def container_check() -> str:
+    """A `python -c` program: exits 0 when the container holds every model, else
+    CONTAINER_MISSING."""
+    return _container_models() + _CHECK
+
+
+def container_fetch() -> str:
+    """A `python -c` program that downloads every model into the container's caches;
+    exits 1 with the Hub's reason, not a traceback, when a download fails."""
+    return _container_models() + _FETCH
 
 
 def _copy_snapshot(model: OfflineModel, source: Path, target_root: Path) -> None:

@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from lepika import config, health, log, serving, stack_env
+from lepika import config, health, log, offline_models, serving, stack_env
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -329,6 +329,63 @@ def _services_using(base: list[str], images: list[str], *, sys: System) -> list[
     return using
 
 
+def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
+    """Download the models OpenWebUI's offline mode reads when its container lacks them;
+    True when OpenWebUI was restarted to load them.
+
+    Asked of the running container: the volume hides whatever the image ships at
+    /app/backend/data once it exists, and a volume from an older or slimmer image may
+    lack them. The default image ships them, so this is normally one quick check.
+    """
+    logger = log.get_logger()
+    check = [*base, "exec", "-T", "openwebui", "python", "-c", offline_models.container_check()]
+    try:
+        checked = sys.run(check, check=False, log=False, timeout=60)
+    except FriendlyError:
+        checked = None
+    if checked is None or checked.returncode not in (0, offline_models.CONTAINER_MISSING):
+        # No answer is no reason to download: chat works without these models either way.
+        logger.warning("stack.offline_models", result="unknown")
+        return False
+    if checked.returncode == 0:
+        return False
+    ui.say(
+        "Downloading the models OpenWebUI needs for document uploads and voice input (first start)…"
+    )
+    # Public repos, fetched anonymously: online for this one command only, with no token
+    # of the user's set, sent, or picked up from anything the container holds.
+    fetch = [
+        *base,
+        "exec",
+        "-T",
+        "-e",
+        "HF_HUB_OFFLINE=0",
+        "-e",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN=1",
+        "-e",
+        "HF_TOKEN=",
+        "openwebui",
+        "python",
+        "-c",
+        offline_models.container_fetch(),
+    ]
+    if sys.call(fetch) != 0:
+        logger.warning("stack.offline_models", result="failed")
+        ui.say(offline_models.MISSING_WARNING)
+        return False
+    logger.info("stack.offline_models", result="success")
+    # OpenWebUI loads its embedding model once, at startup. The next start finds the
+    # models present and restarts nothing, so a failure here says how to finish the job.
+    if sys.run([*base, "restart", "openwebui"], check=False, timeout=120).returncode != 0:
+        logger.warning("stack.offline_models", result="restart failed")
+        ui.say(
+            "[yellow]Couldn't restart OpenWebUI to load the downloaded models — run "
+            "`lepika down`, then `lepika up`.[/yellow]"
+        )
+        return False
+    return True
+
+
 class ServerBackend:
     """Server mode's lifecycle: the docker compose stack."""
 
@@ -450,6 +507,13 @@ class ServerBackend:
         health.wait_for(
             lambda: health.webui_up(cfg.webui_port, sys=self.sys), 180, "OpenWebUI", sys=self.sys
         )
+        if _seed_container_models(base, sys=self.sys, ui=self.ui):
+            health.wait_for(
+                lambda: health.webui_up(cfg.webui_port, sys=self.sys),
+                180,
+                "OpenWebUI",
+                sys=self.sys,
+            )
         return health.webui_url(cfg.webui_port)
 
     def _wait_for_vllm(self, *, offline: bool) -> None:

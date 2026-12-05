@@ -39,7 +39,12 @@ on the machine, `up` starts them without contacting any image registry; `lepika
 update` is what fetches newer ones. vLLM downloads a full-weight model on its first
 start, and as soon as it has, LePika restarts it offline from the downloaded copy —
 so a reboot never sends it back to Hugging Face. `lepika update`, or switching to a
-different model, goes online for that one download the same way.
+different model, goes online for that one download the same way. OpenWebUI runs
+offline, so the models behind document uploads and voice input must already be in its
+volume; the default image ships them. When they are missing (a volume from an older or
+slimmer image), `lepika up` or `lepika update` downloads them once, anonymously, into
+the container and restarts OpenWebUI; a failed download leaves chat working and says to
+run `lepika update` while online.
 
 Both modes serve the UI on the same port, so switching between them stops the stack
 you're leaving before it starts the one you're moving to — including the native Ollama

@@ -783,3 +783,123 @@ def test_a_remote_engine_runs_the_hook_after_it_answered(isolated_home: Path) ->
     )
     assert at_hook == [[remote]]
     assert _probed(machine) == [remote, _UI]
+
+
+_SEED_SAID = (
+    "Downloading the models OpenWebUI needs for document uploads and voice input (first start)…"
+)
+_SEED_CANARY = "hf_CANARYserverSEEDtoken0123456789"
+
+
+def _seed_box(check: int, fetch: int = 0, **kwargs: Any) -> FakeSystem:
+    """A Docker host whose OpenWebUI container answers the model check with `check`
+    (0: every model there, 3: one missing) and the download with `fetch`."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    codes = {
+        " ".join([*base, "exec", "-T", "openwebui"]): check,
+        " ".join([*base, "exec", "-T", "-e"]): fetch,
+    }
+    return _box({"docker info": "{}"}, codes=codes, **kwargs)
+
+
+def _seed_start(machine: FakeSystem) -> tuple[str, list[str]]:
+    face = FakeUI()
+    said = _said(face)
+    url = ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    return url, said
+
+
+def _container(machine: FakeSystem, *tail: str) -> list[list[str]]:
+    """Every compose command, run or called, that went on with `tail` after the base."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    every = [*machine.ran, *machine.called]
+    return [c for c in every if c[: len(base) + len(tail)] == [*base, *tail]]
+
+
+def test_server_seeds_models_only_when_missing(isolated_home: Path) -> None:
+    """The default image ships the models, and a volume created from it holds them: a
+    start that finds them downloads nothing and restarts nothing."""
+    present = _seed_box(check=0)
+    url, said = _seed_start(present)
+    assert url == "http://localhost:3000"
+    checks = _container(present, "exec", "-T", "openwebui")
+    assert len(checks) == 1
+    assert checks[0][-3:-1] == ["python", "-c"]
+    kw = present.ran_kwargs[present.ran.index(checks[0])]
+    assert (kw["check"], kw["log"]) == (False, False)
+    assert _container(present, "exec", "-T", "-e") == []
+    assert _container(present, "restart") == []
+    assert _SEED_SAID not in said
+    assert _probed(present) == [_ENGINE, _ENGINE, _UI]
+
+    missing = _seed_box(check=3)
+    url, said = _seed_start(missing)
+    assert url == "http://localhost:3000"
+    fetches = _container(missing, "exec", "-T", "-e")
+    assert len(fetches) == 1
+    fetch = fetches[0]
+    assert fetch[fetch.index("openwebui") + 1 : -1] == ["python", "-c"]
+    flags = fetch[: fetch.index("openwebui")]
+    for value in ("HF_HUB_OFFLINE=0", "HF_HUB_DISABLE_IMPLICIT_TOKEN=1", "HF_TOKEN="):
+        assert flags[flags.index(value) - 1] == "-e"
+    # After the stack is up and the UI answered; then only OpenWebUI restarts, as its
+    # embedding model loads at startup, and is waited for again.
+    up = next(i for i, c in enumerate(missing.called) if "up" in c)
+    assert missing.called.index(fetch) > up
+    assert said.count(_SEED_SAID) == 1
+    restarts = _container(missing, "restart")
+    assert [c[-2:] for c in restarts] == [["restart", "openwebui"]]
+    assert _probed(missing) == [_ENGINE, _ENGINE, _UI, _UI]
+
+
+def test_seed_snippet_has_no_token(isolated_home: Path) -> None:
+    """The download is anonymous: no token of the user's is handed to the container."""
+    (paths.stack_dir() / ".env").write_text(f"LEPIKA_HF_TOKEN='{_SEED_CANARY}'\n")
+    machine = _seed_box(check=3, environ={"HF_TOKEN": _SEED_CANARY})
+    _seed_start(machine)
+    fetch = _container(machine, "exec", "-T", "-e")[0]
+    text = "\n".join(" ".join(c) for c in [*machine.ran, *machine.called])
+    leaked = "HF_TOKEN=" + _SEED_CANARY in text or _SEED_CANARY in text
+    assert not leaked, "canary leaked"
+    assert fetch[fetch.index("HF_TOKEN=") - 1] == "-e"
+    assert "token=False" in fetch[-1]
+    # Nothing beyond what the docker privacy profile leaves of LePika's own environment.
+    assert machine.called_env[machine.called.index(fetch)] is None
+
+
+def test_a_failed_seed_warns_and_still_starts(isolated_home: Path) -> None:
+    machine = _seed_box(check=3, fetch=1)
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    assert _container(machine, "restart") == []
+    warning = [line for line in said if "aren't downloaded yet" in line]
+    assert len(warning) == 1 and "`lepika update`" in warning[0]
+
+
+def test_a_failed_restart_after_the_seed_says_how_to_finish(isolated_home: Path) -> None:
+    """The next start finds the models present and restarts nothing, so it says so now."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    machine = _seed_box(check=3)
+    machine.codes[" ".join([*base, "restart"])] = 1
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    warning = [line for line in said if "Couldn't restart OpenWebUI" in line]
+    assert len(warning) == 1 and "`lepika down`, then `lepika up`" in warning[0]
+    assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
+
+
+def test_a_seed_check_that_cannot_run_downloads_nothing(isolated_home: Path) -> None:
+    """Any other answer (no container, no python) cannot say a model is missing."""
+    machine = _seed_box(check=1)
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    assert _container(machine, "exec", "-T", "-e") == []
+    assert _SEED_SAID not in said
+
+
+def test_update_repairs_missing_models(isolated_home: Path) -> None:
+    """A volume from an older or slimmer image keeps lacking them; update fills them in."""
+    machine = _seed_box(check=3)
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.Config(mode="server"))
+    assert len(_container(machine, "exec", "-T", "-e")) == 1
+    assert [c[-2:] for c in _container(machine, "restart")] == [["restart", "openwebui"]]

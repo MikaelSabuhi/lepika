@@ -698,6 +698,74 @@ def test_token_for_prefers_the_environment_then_the_config() -> None:
     assert hf.token_for(config.Config(), sys=FakeSystem()) == ""
 
 
+# A token-shaped value no test would hold by accident: found anywhere, it leaked.
+LOGIN_CANARY = "hf_CANARY0000000000000000000000"
+
+
+def _login_file(path: Path, text: str = f"{LOGIN_CANARY}\n") -> Path:
+    """The file `hf auth login` writes: the token and a newline."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_token_for_falls_back_to_the_hf_login_file_in_hf_home(tmp_path: Path) -> None:
+    _login_file(tmp_path / "hf-home" / "token")
+    sys = FakeSystem(environ={"HF_HOME": str(tmp_path / "hf-home")})
+    found = hf.token_for(config.Config(), sys=sys) == LOGIN_CANARY
+    assert found, "the login file's token was not found under HF_HOME"
+
+
+def test_token_for_reads_hf_token_path_before_hf_home(tmp_path: Path) -> None:
+    _login_file(tmp_path / "hf-home" / "token", "hf_other\n")
+    _login_file(tmp_path / "elsewhere" / "tok")
+    environ = {
+        "HF_HOME": str(tmp_path / "hf-home"),
+        "HF_TOKEN_PATH": str(tmp_path / "elsewhere" / "tok"),
+    }
+    found = hf.token_for(config.Config(), sys=FakeSystem(environ=environ)) == LOGIN_CANARY
+    assert found, "HF_TOKEN_PATH did not win over HF_HOME"
+
+
+def test_token_for_falls_back_to_the_default_login_file() -> None:
+    _login_file(Path.home() / ".cache" / "huggingface" / "token")
+    found = hf.token_for(config.Config(), sys=FakeSystem()) == LOGIN_CANARY
+    assert found, "the default ~/.cache/huggingface/token was not read"
+
+
+def test_token_for_follows_xdg_cache_home_as_huggingface_hub_does(tmp_path: Path) -> None:
+    _login_file(tmp_path / "xdg" / "huggingface" / "token")
+    sys = FakeSystem(environ={"XDG_CACHE_HOME": str(tmp_path / "xdg")})
+    found = hf.token_for(config.Config(), sys=sys) == LOGIN_CANARY
+    assert found, "the login file under XDG_CACHE_HOME was not read"
+
+
+def test_the_login_file_is_the_last_fallback(tmp_path: Path) -> None:
+    _login_file(tmp_path / "hf-home" / "token")
+    environ = {"HF_HOME": str(tmp_path / "hf-home")}
+    cfg = config.Config(hf_token="from-config")
+    assert hf.token_for(cfg, sys=FakeSystem(environ=environ)) == "from-config"
+    with_env = {**environ, "HF_TOKEN": "from-env"}
+    assert hf.token_for(cfg, sys=FakeSystem(environ=with_env)) == "from-env"
+
+
+@pytest.mark.parametrize("text", ["", "  \n"])
+def test_an_empty_login_file_is_no_token(tmp_path: Path, text: str) -> None:
+    _login_file(tmp_path / "hf-home" / "token", text)
+    sys = FakeSystem(environ={"HF_HOME": str(tmp_path / "hf-home")})
+    assert hf.token_for(config.Config(), sys=sys) == ""
+
+
+def test_an_unreadable_login_file_is_no_token(tmp_path: Path) -> None:
+    # A directory where the file should be: reading it fails on every OS.
+    (tmp_path / "hf-home" / "token").mkdir(parents=True)
+    sys = FakeSystem(environ={"HF_HOME": str(tmp_path / "hf-home")})
+    assert hf.token_for(config.Config(), sys=sys) == ""
+    _login_file(tmp_path / "bad" / "token").write_bytes(b"\xff\xfe not utf-8")
+    sys = FakeSystem(environ={"HF_HOME": str(tmp_path / "bad")})
+    assert hf.token_for(config.Config(), sys=sys) == ""
+
+
 def test_ask_token_asks_privately_and_saves_nothing(isolated_home: Path) -> None:
     fake = FakeUI(secrets=[" hf_new "])
     assert hf.ask_token(ui=fake) == "hf_new"
@@ -808,8 +876,13 @@ def test_rejected_saved_token_with_no_terminal_points_to_hf_token(
 def _preflight_by_token(
     monkeypatch: pytest.MonkeyPatch, answers: dict[str, FriendlyError | hf.Preflight]
 ) -> list[str]:
-    """`hf.preflight` faked per token: an error is raised, a listing returned."""
+    """`hf.preflight` faked per token: an error is raised, a listing returned.
+
+    Without a token the repo is gated unless `answers` says otherwise: the token is
+    only ever tried once the anonymous listing was refused.
+    """
     calls: list[str] = []
+    answers = {"": hf.gated_repo("x/y"), **answers}
 
     def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
         calls.append(token)
@@ -835,7 +908,7 @@ def test_rejected_saved_token_is_asked_again_once(
     pre, token, now = acquire.preflight_with_token(
         "x/y", config.Config(hf_token="hf_old"), sys=FakeSystem(), ui=ui
     )
-    assert (pre, token, calls) == (_LISTED, "hf_new", ["hf_old", "hf_new"])
+    assert (pre, token, calls) == (_LISTED, "hf_new", ["", "hf_old", "hf_new"])
     assert now.hf_token == "hf_new"
     assert config.load().hf_token == "hf_new"
     assert len(ui.secret_prompts) == 1

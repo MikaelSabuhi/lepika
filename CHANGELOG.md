@@ -11,8 +11,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Gated and private Hugging Face GGUF repos install with your Hugging Face token:
   accept the licence on the repo's page, then `lepika model add hf.co/<org>/<repo>`
-  asks for a read token once (or uses `HF_TOKEN`), downloads the build and loads it
-  into Ollama under the same name — on any engine, remote ones included.
+  asks for a read token once (or uses `HF_TOKEN`, or the token `hf auth login`
+  saved), downloads the build and loads it into Ollama under the same name — on any
+  engine, remote ones included.
 - The quantization picker lists GGUF builds whose file names carry no standard
   quantization (e.g. `…-Mix-31G.gguf`) under their file name, instead of hiding them.
 - In Express mode, the models OpenWebUI needs for document uploads and voice input
@@ -144,6 +145,7 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that key.
 - On Linux, Ollama's service starts with its cloud calls off from the first start.
 - LePika's web requests no longer identify LePika, Python or your OS.
+- Your Hugging Face token is sent only to repos that need it.
 
 ## [0.2.0] - 2026-11-10
 

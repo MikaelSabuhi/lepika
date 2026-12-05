@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
+from email.message import Message
 from typing import Any
 
 import pytest
@@ -222,6 +224,86 @@ def test_list_builds_is_unavailable_on_a_body_that_is_not_json() -> None:
     sys = FakeSystem(urls=routes({_BLOBS.format("unsloth/x-GGUF"): html}))
     with pytest.raises(gguf.Unavailable):
         gguf.list_builds("unsloth/x-GGUF", sys=sys)
+
+
+# A token-shaped value no test would hold by accident: found anywhere, it leaked.
+CANARY = "hf_CANARY0000000000000000000000"
+_REPO = "unsloth/x-GGUF"
+
+
+def _refused(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(_BLOBS.format(_REPO), code, "refused", Message(), None)
+
+
+def _bearers(sys: FakeSystem) -> list[bool]:
+    """Per request, in order: did it carry an Authorization header? Never the value."""
+    return [bool(r.unredirected_hdrs.get("Authorization")) for r in sys.requested]
+
+
+@pytest.mark.parametrize(
+    ("failure", "status"),
+    [
+        (_refused(404), 404),
+        (_refused(429), 429),
+        (OSError("no network"), None),
+        (FakeResponse(b"<html>rate limited</html>"), None),
+    ],
+)
+def test_unavailable_carries_the_hubs_status(failure: Any, status: int | None) -> None:
+    sys = FakeSystem(urls=routes({_BLOBS.format(_REPO): failure}))
+    with pytest.raises(gguf.Unavailable) as exc:
+        gguf.list_builds(_REPO, sys=sys)
+    assert exc.value.status == status
+
+
+def test_public_listing_sends_no_token() -> None:
+    sys = _serving(_REPO, UNSLOTH)
+    builds = gguf.list_builds_anonymous_first(_REPO, CANARY, sys=sys)
+    assert quants(builds)[0] == "UD-IQ4_XS"
+    leaked = any(r.unredirected_hdrs.get("Authorization") for r in sys.requested)
+    assert not leaked, "a public listing carried the token"
+    assert len(sys.requested) == 1
+
+
+@pytest.mark.parametrize("code", [401, 403, 404])
+def test_private_repo_retries_with_token_after_404(code: int) -> None:
+    """404 too: the Hub answers a private repo it will not reveal as missing."""
+    body = FakeResponse(json.dumps(UNSLOTH).encode())
+    sys = FakeSystem(urls=routes({_BLOBS.format(_REPO): [_refused(code), body]}))
+    builds = gguf.list_builds_anonymous_first(_REPO, CANARY, sys=sys)
+    assert quants(builds)[0] == "UD-IQ4_XS"
+    assert _bearers(sys) == [False, True]
+    sent = sys.requested[1].unredirected_hdrs.get("Authorization") == f"Bearer {CANARY}"
+    assert sent, "the retry did not carry the token"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_refused(429), _refused(500), _refused(503), OSError("timed out"), TimeoutError()],
+    ids=["429", "500", "503", "offline", "timeout"],
+)
+def test_no_retry_on_429_or_timeout(failure: BaseException) -> None:
+    """A token cannot change these answers, so it is never sent for them."""
+    sys = FakeSystem(urls=routes({_BLOBS.format(_REPO): failure}))
+    with pytest.raises(gguf.Unavailable):
+        gguf.list_builds_anonymous_first(_REPO, CANARY, sys=sys)
+    assert _bearers(sys) == [False]
+
+
+def test_no_retry_without_a_token() -> None:
+    sys = FakeSystem(urls=routes({_BLOBS.format(_REPO): _refused(404)}))
+    with pytest.raises(gguf.Unavailable) as exc:
+        gguf.list_builds_anonymous_first(_REPO, "", sys=sys)
+    assert exc.value.status == 404
+    assert _bearers(sys) == [False]
+
+
+def test_a_refused_token_is_unavailable_with_the_hubs_status() -> None:
+    sys = FakeSystem(urls=routes({_BLOBS.format(_REPO): [_refused(404), _refused(401)]}))
+    with pytest.raises(gguf.Unavailable) as exc:
+        gguf.list_builds_anonymous_first(_REPO, CANARY, sys=sys)
+    assert exc.value.status == 401
+    assert _bearers(sys) == [False, True]
 
 
 def test_list_builds_returns_nothing_for_a_repo_without_gguf_files() -> None:

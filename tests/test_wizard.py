@@ -437,17 +437,39 @@ def test_choose_quant_reprompts_once_then_takes_the_recommendation(
     assert "Pick 1 to 3." in capsys.readouterr().out
 
 
-def test_choose_quant_sends_the_saved_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, str] = {}
+def test_choose_quant_lists_a_public_repo_without_the_saved_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
 
     def fake(repo: str, token: str = "", *, sys: Any) -> list[gguf.Build]:
-        seen["token"] = token
+        seen.append(token)
         return BUILDS
 
     monkeypatch.setattr(gguf, "list_builds", fake)
     cfg = config.Config(hf_token="hf_saved")
     wizard.choose_quant(GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem())
-    assert seen["token"] == "hf_saved"
+    assert seen == [""]
+
+
+def test_choose_quant_sends_the_saved_token_only_after_a_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake(repo: str, token: str = "", *, sys: Any) -> list[gguf.Build]:
+        seen.append(token)
+        if not token:
+            raise gguf.Unavailable("HTTP Error 404", status=404)
+        return BUILDS
+
+    monkeypatch.setattr(gguf, "list_builds", fake)
+    cfg = config.Config(hf_token="hf_saved")
+    ref = wizard.choose_quant(
+        GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem()
+    )
+    assert seen == ["", "hf_saved"]
+    assert ref.raw == "hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS"
 
 
 def test_choose_quant_leaves_an_explicit_tag_alone_without_asking_anyone(

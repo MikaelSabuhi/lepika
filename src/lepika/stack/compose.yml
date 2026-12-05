@@ -69,7 +69,9 @@ services:
     restart: unless-stopped
     command: ["--model", "${LEPIKA_VLLM_MODEL}", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      HF_TOKEN: ${LEPIKA_HF_TOKEN}
+      # Empty unless this repo refused an anonymous request: a public one never learns
+      # whose account downloads it.
+      HF_TOKEN: ${LEPIKA_VLLM_HF_TOKEN}
       # "1" once vLLM has served this model: its weights are in hf-cache by then.
       HF_HUB_OFFLINE: ${LEPIKA_VLLM_OFFLINE}
       VLLM_NO_USAGE_STATS: "1"

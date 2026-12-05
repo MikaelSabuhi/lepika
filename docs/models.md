@@ -78,8 +78,10 @@ Gated Hugging Face repos need two things: the licence accepted on the repo's pag
 [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) — export
 `HF_TOKEN` or answer the one-time prompt. The prompt needs a terminal, since the token
 is typed with echo off; with none (a pipe, CI, cron) only `HF_TOKEN` works. A private
-repo needs a token that can read it, set beforehand as `HF_TOKEN` or already saved:
-LePika can't tell a private repo from a typo, so it never prompts for one.
+repo needs a token that can read it, set beforehand as `HF_TOKEN`, already saved, or
+the one `hf auth login` saved: LePika can't tell a private repo from a typo, so it
+never prompts for one. Every repo is asked without the token first; the token goes
+only to one that refuses.
 The token is stored in `~/.lepika/config.toml` (mode `0600`); Server mode keeps it in
 `stack/.env` (also `0600`). It is never written to logs.
 

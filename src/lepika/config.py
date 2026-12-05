@@ -52,6 +52,11 @@ class Config:
     # in the stack's hf-cache volume, so vLLM starts with the Hub switched off while
     # `model` still names it. Written by LePika; "" until vLLM has answered once.
     vllm_cached_model: str = ""
+    # Whether the repo vLLM serves refused an anonymous request, so vLLM is handed the
+    # Hugging Face token (Server mode). Asked of the Hub afresh by each start that has
+    # vLLM going online with a token to give, so a repo that changed since is answered
+    # as it is now; an offline vLLM contacts nobody and gets none.
+    vllm_needs_token: bool = False
     # The server.json of each Ollama whose owner said no to turning its cloud calls
     # off (`ollama_cloud.offer`), so the question is never asked of it again.
     ollama_cloud_declined: tuple[str, ...] = ()

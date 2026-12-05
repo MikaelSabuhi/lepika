@@ -343,6 +343,23 @@ def restricted(repo: str, token: str, *, sys: System) -> bool:
     return False
 
 
+def needs_token(repo: str, *, sys: System) -> bool:
+    """Does the repo refuse an anonymous download — gated, private, or unseen?
+
+    Asked anonymously, for a download someone else makes (vLLM's): True means a token
+    is worth handing over. A Hub that cannot say — no answer, a rate limit, a server
+    error — is no reason to hand one over, and a token could not reach it either.
+    """
+    try:
+        status, payload = _model_info(repo, "", sys=sys)
+    except HubUnreachable:
+        return False
+    if status == 200:
+        return bool(payload.get("gated")) or bool(payload.get("private"))
+    # 404 too: the Hub's answer for a private repo it will not admit exists.
+    return status in (401, 403, 404)
+
+
 def _listing_failure(repo: str, token: str, *, sys: System) -> FriendlyError:
     """Why `hf` could not list the repo, asked of the Hub itself.
 
@@ -512,13 +529,37 @@ def download(
     logger.info("hf.download", repo=repo, dest=str(dest), result="success")
 
 
-def token_for(cfg: Config, *, sys: System) -> str:
-    """HF_TOKEN from the environment wins; the one saved in config.toml is the fallback.
+def _login_token(environ: Mapping[str, str]) -> str:
+    """The token `hf auth login` saved, found where huggingface_hub looks; "" if none.
 
-    Both are stripped: `export HF_TOKEN=$(cat token.txt)` carries a trailing newline,
-    which the Hub rejects as a malformed bearer token.
+    Read here, never by asking `hf auth token`: that would be one more child holding it.
+    An empty or unreadable file is no token, never an error.
     """
-    return sys.environ.get("HF_TOKEN", "").strip() or cfg.hf_token.strip()
+    if path := environ.get("HF_TOKEN_PATH", "").strip():
+        file = Path(path).expanduser()
+    elif home := environ.get("HF_HOME", "").strip():
+        file = Path(home).expanduser() / "token"
+    elif cache := environ.get("XDG_CACHE_HOME", "").strip():
+        file = Path(cache).expanduser() / "huggingface" / "token"
+    else:
+        file = Path.home() / ".cache" / "huggingface" / "token"
+    try:
+        return file.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def token_for(cfg: Config, *, sys: System) -> str:
+    """HF_TOKEN from the environment wins, then the one saved in config.toml, then the
+    one `hf auth login` left on this machine.
+
+    All are stripped: `export HF_TOKEN=$(cat token.txt)` carries a trailing newline,
+    which the Hub rejects as a malformed bearer token. Only asked once the Hub has
+    refused an anonymous request: a public repo never learns whose machine asked.
+    """
+    return (
+        sys.environ.get("HF_TOKEN", "").strip() or cfg.hf_token.strip() or _login_token(sys.environ)
+    )
 
 
 def ask_token(*, ui: UI) -> str | None:

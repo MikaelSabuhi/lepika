@@ -90,6 +90,17 @@ def test_an_allowlist_profile_starts_from_only_what_it_names() -> None:
     assert env["OFFLINE_MODE"] == "true"
 
 
+def test_csp_has_no_external_host() -> None:
+    """The UI may load from itself only: an image, font or script from another site
+    is a request that tells that site who is chatting and when."""
+    local = {"'self'", "'none'", "'unsafe-inline'", "'unsafe-eval'", "'wasm-unsafe-eval'"}
+    local |= {"data:", "blob:"}
+    directives = [d.split() for d in privacy.CSP.split(";") if d.strip()]
+    assert {d[0] for d in directives} >= {"default-src", "connect-src", "img-src"}
+    sources = {token for d in directives for token in d[1:]}
+    assert sources <= local, sources - local
+
+
 def test_enforce_reapplies_force_over_explicit_env() -> None:
     env = privacy.enforce(["ollama", "serve"], {"OLLAMA_NO_CLOUD": "0"}, {})
     assert env["OLLAMA_NO_CLOUD"] == "1"

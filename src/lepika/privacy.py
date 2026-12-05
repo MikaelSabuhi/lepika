@@ -41,6 +41,60 @@ _TOKENS = frozenset(
     }
 )
 
+# The UI loads only from itself: an image, font or script from another site would be a
+# request telling that site who is chatting and when. Inline and eval are for the UI's
+# own bundle; data: and blob: are what it builds in the page itself.
+CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-src 'self' blob:; "
+    "worker-src 'self' blob:; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'"
+)
+
+# What OpenWebUI is started with whatever the shell says. Each comment names where
+# the variable is read, in open-webui 0.13.3's site-packages, or what it stops.
+_OPENWEBUI_FORCE = {
+    "OFFLINE_MODE": "true",  # open_webui/env.py:1199: no hub downloads, no pip installs
+    "DO_NOT_TRACK": "true",  # huggingface_hub/constants.py:247
+    "SCARF_NO_ANALYTICS": "true",  # the upstream Docker image's own default: no Scarf pings
+    "ANONYMIZED_TELEMETRY": "false",  # chromadb/config.py:227
+    "HF_HUB_DISABLE_TELEMETRY": "1",  # huggingface_hub/constants.py:244
+    # huggingface_hub/constants.py:288: a switch, not a credential.
+    "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",  # nosec B105
+    "ENABLE_VERSION_UPDATE_CHECK": "false",  # open_webui/env.py:1198: GitHub releases API
+    "RAG_EMBEDDING_MODEL_AUTO_UPDATE": "false",  # open_webui/config.py:1022
+    "RAG_RERANKING_MODEL_AUTO_UPDATE": "false",  # open_webui/config.py:1049
+    "WHISPER_MODEL_AUTO_UPDATE": "false",  # open_webui/config.py:1572
+    "ENABLE_OTEL": "false",  # open_webui/env.py:1255
+    "ENABLE_OTEL_TRACES": "false",  # open_webui/env.py:1256
+    "ENABLE_OTEL_METRICS": "false",  # open_webui/env.py:1257
+    "ENABLE_OTEL_LOGS": "false",  # open_webui/env.py:1258
+    "ENABLE_OPENAI_API": "false",  # open_webui/config.py:309: api.openai.com by default
+    "ENABLE_COMMUNITY_SHARING": "false",  # open_webui/config.py:2164: openwebui.com
+    "ENABLE_PROFILE_IMAGE_URL_FORWARDING": "false",  # open_webui/env.py:982
+    "ENABLE_CODE_INTERPRETER": "false",  # open_webui/config.py:406
+    "ENABLE_CODE_EXECUTION": "false",  # open_webui/config.py:391
+    "ENABLE_WEB_SEARCH": "false",  # open_webui/config.py:1169
+    "ENABLE_IMAGE_GENERATION": "false",  # open_webui/config.py:1359
+    "ENABLE_DIRECT_CONNECTIONS": "false",  # open_webui/config.py:224
+    "ENABLE_OAUTH_SIGNUP": "false",  # open_webui/config.py:2598
+    # open_webui/routers/retrieval.py:1484: the token splitter downloads its encoding.
+    "RAG_TEXT_SPLITTER": "character",
+    "AUDIO_STT_ENGINE": "",  # open_webui/config.py:1592: empty is local faster-whisper
+    "WHISPER_MODEL": "base",  # open_webui/config.py:1568
+    # open_webui/config.py:1017: pinned, so the model on disk is the one searched with.
+    "RAG_EMBEDDING_MODEL": "sentence-transformers/all-MiniLM-L6-v2",
+    "CONTENT_SECURITY_POLICY": CSP,  # open_webui/utils/security_headers.py:44
+}
+
 PROFILES: Mapping[str, Profile] = MappingProxyType(
     {
         # Anything without a profile of its own still never sees the shell's tokens.
@@ -76,7 +130,7 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
         # OpenWebUI reads dozens of variables, provider keys among them, so it starts
         # from only what a process needs to run, and is kept offline and untracked.
         "openwebui": Profile(
-            force={"OFFLINE_MODE": "true", "DO_NOT_TRACK": "true"},
+            force=_OPENWEBUI_FORCE,
             strip=frozenset(),
             allow=frozenset(
                 {

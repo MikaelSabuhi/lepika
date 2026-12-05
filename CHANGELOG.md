@@ -80,6 +80,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the context-length note on `lepika up` follows `engine_url`.
 - LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
   change.
+- In Express mode, OpenWebUI features that only work by reaching the internet are
+  forced off at every start: community sharing, external profile pictures, code
+  interpreter and code execution, web search, image generation, direct connections
+  and OAuth sign-up. Images from other sites no longer load in chats: the UI loads
+  only from itself.
+- `lepika up` no longer runs `uv tool install` when OpenWebUI is already installed,
+  and starts it without asking the package index anything.
 
 ### Security
 
@@ -93,6 +100,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Homebrew analytics are off for LePika's brew calls.
 - Tokens exported in your shell no longer reach processes that don't need them.
 - ollama.log and openwebui.log are readable only by you.
+- In Express mode, OpenWebUI's telemetry, update check and OpenAI connection are off,
+  and so are the usage reports of the libraries it runs on.
+- Variables set in your shell (provider keys, engine lists, webhooks, proxies) no
+  longer reach OpenWebUI in Express mode; it starts from only what it needs to run.
 
 ## [0.2.0] - 2026-11-10
 

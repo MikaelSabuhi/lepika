@@ -37,17 +37,20 @@ means yes, and LePika adds `"disable_ollama_cloud": true` to that Ollama's
 | Ollama | File |
 | --- | --- |
 | The desktop app, a brew service, your own `ollama serve` | `~/.ollama/server.json` |
-| The Linux `ollama.service` (runs as the `ollama` user) | `/usr/share/ollama/.ollama/server.json`, written with `sudo` |
+| The Linux `ollama.service` (runs as the `ollama` user) | `.ollama/server.json` in the `ollama` user's home, written with `sudo` |
 
-The `/usr/share/ollama` path assumes the service Ollama's official Linux installer
-sets up, which runs as the `ollama` user with that home directory.
+LePika reads the `ollama` user's home from the user database (`getent passwd
+ollama`). The official Linux installer puts it at `/usr/share/ollama`, and that is the
+path LePika uses when the user database can't say. If that home doesn't exist, LePika
+creates nothing there and says what to add by hand instead.
 
 Ollama reads the file when it starts, so the change takes effect when that Ollama
 next restarts; until then `lepika up` says so in one line. If the file can't be
-written (sudo said no, or the file isn't JSON LePika can safely add to), `lepika up`
-says what to add by hand and starts anyway, and asks again next time. A "no" is
-remembered, in `ollama_cloud_declined` in `~/.lepika/config.toml`, and that Ollama
-is not asked again; to be asked again, delete its path from that list. Without a
+written (sudo said no, the file can't be read, or it isn't JSON LePika can safely add
+to), `lepika up` says what to add by hand and starts anyway, and asks again next time.
+A "no" is remembered, in `ollama_cloud_declined` in `~/.lepika/config.toml`, and that
+Ollama is not asked again (`lepika doctor` says so); to be asked again, delete its
+path from that list. Without a
 terminal (a script, cron, CI) nothing is asked and nothing is changed. An engine you
 `lepika connect` to is never touched.
 

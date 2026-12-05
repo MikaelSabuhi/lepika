@@ -30,7 +30,24 @@ DESKTOP_NOTE = (
     "turned off — quit it and turn off 'Open at login' to stop it."
 )
 PENDING_LINE = "Ollama's cloud calls turn off when it next restarts."
-SERVICE_JSON = "/usr/share/ollama/.ollama/server.json"
+# Where `cat` says a file is missing, in the C locale LePika runs it in.
+MISSING = "cat: {path}: No such file or directory\n"
+# Read before the fixture below swaps it for a temp folder.
+INSTALLER_HOME = ollama_cloud.SERVICE_HOME
+
+
+@pytest.fixture(autouse=True)
+def service_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The `ollama` user's home when `getent` can't say: a real folder, so a write
+    into it can succeed, and never /usr/share/ollama on the machine running the tests."""
+    home = tmp_path / "service-home"
+    home.mkdir()
+    monkeypatch.setattr(ollama_cloud, "SERVICE_HOME", home)
+    return home
+
+
+def service_json() -> str:
+    return str(ollama_cloud.SERVICE_HOME / ".ollama" / "server.json")
 
 
 def systemd_active() -> dict[str, Any]:
@@ -153,6 +170,49 @@ def test_merge_disable_never_overwrites_a_file_it_cannot_read(tmp_path: Path, te
     assert path.read_text() == text
 
 
+def test_merge_disable_writes_through_a_symlink(tmp_path: Path) -> None:
+    """A server.json kept elsewhere (a dotfiles repo) stays linked, and gets the key."""
+    target = tmp_path / "dotfiles" / "server.json"
+    target.parent.mkdir()
+    target.write_text('{"foo": 1}')
+    link = tmp_path / "server.json"
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("this Windows account may not create symlinks")
+    ollama_cloud.merge_disable(link)
+    assert link.is_symlink()
+    assert json.loads(target.read_text()) == {"foo": 1, "disable_ollama_cloud": True}
+    assert sorted(p.name for p in target.parent.iterdir()) == ["server.json"]
+
+
+def test_merge_disable_leaves_no_temp_file_beside_a_read_only_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows refuses to replace or delete a read-only file, and the temp file took the
+    read-only mode of the file it was to replace: it must still be cleaned up."""
+    path = tmp_path / "ollama" / "server.json"
+    path.parent.mkdir()
+    path.write_text("{}")
+    path.chmod(stat.S_IREAD)
+    real_unlink = Path.unlink
+
+    def windows_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.exists() and not self.stat().st_mode & stat.S_IWRITE:
+            raise PermissionError(13, "Access is denied", str(self))
+        real_unlink(self, missing_ok=missing_ok)
+
+    def windows_replace(src: object, dst: object) -> None:
+        raise PermissionError(13, "Access is denied", str(dst))
+
+    monkeypatch.setattr(Path, "unlink", windows_unlink)
+    monkeypatch.setattr(os, "replace", windows_replace)
+    with pytest.raises(PermissionError):
+        ollama_cloud.merge_disable(path)
+    assert [p.name for p in path.parent.iterdir()] == ["server.json"]
+    assert path.read_text() == "{}"
+
+
 # --- server_json_path -------------------------------------------------------------
 
 
@@ -161,8 +221,44 @@ def test_server_json_path_is_the_users_without_systemd() -> None:
 
 
 def test_server_json_path_is_the_service_users_when_its_unit_is_active() -> None:
-    path, needs_root = ollama_cloud.server_json_path(sys=FakeSystem(**systemd_active()))
-    assert (path.as_posix(), needs_root) == (SERVICE_JSON, True)
+    fake = FakeSystem(**systemd_active())
+    fake.stdout["getent passwd ollama"] = "ollama:x:998:998::/usr/share/ollama:/bin/false\n"
+    path, needs_root = ollama_cloud.server_json_path(sys=fake)
+    assert (path.as_posix(), needs_root) == ("/usr/share/ollama/.ollama/server.json", True)
+    getent = fake.ran.index(["getent", "passwd", "ollama"])
+    assert fake.ran_kwargs[getent]["log"] is False
+
+
+def test_server_json_path_follows_the_service_users_home() -> None:
+    """A packaged Ollama may give its user another home than the official installer's."""
+    fake = FakeSystem(**systemd_active())
+    fake.stdout["getent passwd ollama"] = "ollama:x:998:998:Ollama:/var/lib/ollama:/sbin/nologin\n"
+    path, _needs_root = ollama_cloud.server_json_path(sys=fake)
+    assert path.as_posix() == "/var/lib/ollama/.ollama/server.json"
+
+
+@pytest.mark.parametrize(
+    "getent",
+    [
+        {"missing": {"getent"}},
+        {"codes": {"getent": 2}},
+        {"stdout": {"getent": "garbled\n"}},
+        {"raises": {"getent": FriendlyError("Command timed out after 10s: getent", "Try again")}},
+        {"raises": {"getent": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")}},
+    ],
+    ids=["no getent", "no such user", "garbled", "timed out", "undecodable"],
+)
+def test_server_json_path_falls_back_to_the_installers_home(
+    getent: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The shipped fallback, not this file's temp folder.
+    monkeypatch.setattr(ollama_cloud, "SERVICE_HOME", INSTALLER_HOME)
+    kwargs = systemd_active()
+    extra = dict(getent)
+    kwargs["stdout"] |= extra.pop("stdout", {})
+    fake = FakeSystem(**kwargs, **extra)
+    path, needs_root = ollama_cloud.server_json_path(sys=fake)
+    assert (path.as_posix(), needs_root) == ("/usr/share/ollama/.ollama/server.json", True)
 
 
 def test_server_json_path_is_the_users_when_the_unit_is_not_running() -> None:
@@ -344,6 +440,20 @@ def test_offer_without_the_desktop_app_says_nothing_of_it(
     assert "desktop app" not in capsys.readouterr().out
 
 
+def test_a_process_listing_that_times_out_is_no_desktop_app(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A hung `ps` says nothing either way, and never stops `lepika up`."""
+    hang = FriendlyError("Command timed out after 20s: ps -axo comm=", "Try again")
+    fake = machine(raises={"ps -axo": hang})
+    ui = FakeUI(confirms=[True])
+    ollama_cloud.offer(info("macos"), saved_config(), sys=fake, ui=ui)
+    assert [q for q, _ in ui.confirmed] == [QUESTION]
+    out = " ".join(capsys.readouterr().out.split())
+    assert "desktop app" not in out
+    assert "Done — it takes effect when Ollama restarts (restart Ollama)." in out
+
+
 # --- the restart line -------------------------------------------------------------
 
 
@@ -381,7 +491,7 @@ def test_offer_linux_systemd_uses_sudo_install(capsys: pytest.CaptureFixture[str
     fake = spy(**systemd_active())
     fake.stdout["sudo cat"] = '{"foo": 1}\n'
     ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
-    cat = fake.ran.index(["sudo", "cat", SERVICE_JSON])
+    cat = fake.ran.index(["sudo", "cat", service_json()])
     assert fake.ran_kwargs[cat]["log"] is False
     assert fake.called[0] == ["sudo", "-v"]
     tmp = fake.called[1][-2]
@@ -396,7 +506,7 @@ def test_offer_linux_systemd_uses_sudo_install(capsys: pytest.CaptureFixture[str
         "0644",
         "-D",
         tmp,
-        SERVICE_JSON,
+        service_json(),
     ]
     assert Path(tmp).parent == Path(os.environ["LEPIKA_HOME"])
     assert not Path(tmp).exists(), "the temp file outlived the install"
@@ -413,16 +523,31 @@ def test_offer_linux_systemd_uses_sudo_install(capsys: pytest.CaptureFixture[str
 
 def test_a_missing_service_file_is_created_through_sudo() -> None:
     fake = spy(**systemd_active(), codes={"sudo cat": 1})
+    fake.stderr["sudo cat"] = MISSING.format(path=service_json())
     ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
     [(content, _mode)] = fake.installed
     assert json.loads(content) == {"disable_ollama_cloud": True}
 
 
+def test_the_service_file_is_read_in_the_c_locale() -> None:
+    """`cat`'s "No such file or directory" is matched as text: never a translation of it.
+    The environment is otherwise the default one, with no tokens in it."""
+    canary = "canary-token-5d2e"
+    fake = spy(**systemd_active(), environ={"PATH": "/usr/bin", "HF_TOKEN": canary})
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+    env = fake.ran_kwargs[fake.ran.index(["sudo", "cat", service_json()])]["env"]
+    assert env["LC_ALL"] == "C"
+    assert env["PATH"] == "/usr/bin"
+    leaked = canary in env.values()
+    assert not leaked, "canary leaked"
+
+
 def test_as_root_nothing_goes_through_sudo(capsys: pytest.CaptureFixture[str]) -> None:
     fake = spy(**systemd_active(), euid=0)
     fake.codes["cat"] = 1
+    fake.stderr["cat"] = MISSING.format(path=service_json())
     ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
-    assert ["cat", SERVICE_JSON] in fake.ran
+    assert ["cat", service_json()] in fake.ran
     assert [c[0] for c in fake.called] == ["install"]
     assert "(`systemctl restart ollama`)" in _done_line(capsys)
 
@@ -439,23 +564,46 @@ def _fix(path: str) -> str:
 
 
 def _sudo_refused() -> tuple[FakeSystem, str]:
-    return spy(**systemd_active(), codes={"sudo -v": 1}), SERVICE_JSON
+    return spy(**systemd_active(), codes={"sudo -v": 1}), service_json()
 
 
 def _install_failed() -> tuple[FakeSystem, str]:
-    return spy(**systemd_active(), codes={"sudo install": 1}), SERVICE_JSON
+    return spy(**systemd_active(), codes={"sudo install": 1}), service_json()
 
 
 def _service_file_not_json() -> tuple[FakeSystem, str]:
     fake = spy(**systemd_active())
     fake.stdout["sudo cat"] = "{oops " + CONTENT_CANARY
-    return fake, SERVICE_JSON
+    return fake, service_json()
 
 
 def _service_file_not_an_object() -> tuple[FakeSystem, str]:
     fake = spy(**systemd_active())
     fake.stdout["sudo cat"] = f'["{CONTENT_CANARY}"]'
-    return fake, SERVICE_JSON
+    return fake, service_json()
+
+
+def _cat_fails(stderr: str) -> tuple[FakeSystem, str]:
+    fake = spy(**systemd_active(), codes={"sudo cat": 1}, stderr={"sudo cat": stderr})
+    return fake, service_json()
+
+
+def _service_file_unreadable() -> tuple[FakeSystem, str]:
+    return _cat_fails(f"cat: {service_json()}: Permission denied\n")
+
+
+def _sudo_refused_the_read() -> tuple[FakeSystem, str]:
+    # `sudo -v` said yes, and then sudo asked again (timestamp_timeout=0) and got no answer.
+    return _cat_fails("sudo: a password is required\n")
+
+
+def _service_file_read_failed_silently() -> tuple[FakeSystem, str]:
+    return _cat_fails("")
+
+
+def _service_home_missing() -> tuple[FakeSystem, str]:
+    ollama_cloud.SERVICE_HOME.rmdir()
+    return spy(**systemd_active()), service_json()
 
 
 def _user_file_not_text() -> tuple[FakeSystem, str]:
@@ -482,6 +630,10 @@ FAILURES = {
     "install failed": _install_failed,
     "service file not JSON": _service_file_not_json,
     "service file not an object": _service_file_not_an_object,
+    "service file unreadable": _service_file_unreadable,
+    "sudo refused the read": _sudo_refused_the_read,
+    "service file read failed silently": _service_file_read_failed_silently,
+    "service home missing": _service_home_missing,
     "user file not text": _user_file_not_text,
     "user file not JSON": _user_file_not_json,
     "user file unwritable": _user_file_unwritable,
@@ -543,12 +695,34 @@ def test_after_a_refused_sudo_nothing_is_read_or_written() -> None:
     assert fake.installed == []
 
 
-@pytest.mark.parametrize("failure", ["service file not JSON", "service file not an object"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "service file not JSON",
+        "service file not an object",
+        "service file unreadable",
+        "sudo refused the read",
+        "service file read failed silently",
+    ],
+)
 def test_an_unreadable_service_file_is_never_overwritten(failure: str) -> None:
+    """Only `cat`'s own "No such file or directory" means there is nothing to keep."""
     fake, _path = FAILURES[failure]()
     assert isinstance(fake, InstallSpy)
     ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
     assert fake.installed == []
+    assert not any("install" in c for c in fake.called)
+
+
+def test_a_service_user_without_a_home_gets_no_folders_made_for_it() -> None:
+    """`install -D` would make the home and its .ollama, owned by root, and Ollama would
+    never read the file there: a "pending" line that never clears. Nothing is asked of
+    sudo either."""
+    fake, _path = _service_home_missing()
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+    assert not ollama_cloud.SERVICE_HOME.exists()
+    assert fake.called == []
+    assert not any("cat" in c for c in fake.ran)
 
 
 @pytest.mark.parametrize("failure", ["user file not text", "user file not JSON"])

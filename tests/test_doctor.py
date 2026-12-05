@@ -456,6 +456,42 @@ def test_the_cloud_fix_names_the_system_services_file(
     assert "~/.ollama" not in hint
 
 
+def test_the_cloud_fix_follows_the_service_users_home(isolated_home: Path) -> None:
+    fake = machine(
+        cloud=CLOUD_ON,
+        which=SYSTEMD,
+        stdout={
+            "systemctl is-enabled": "enabled\n",
+            "getent passwd ollama": "ollama:x:998:998::/var/lib/ollama:/usr/sbin/nologin\n",
+        },
+    )
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=fake)}
+    assert "/var/lib/ollama/.ollama/server.json and restart Ollama" in rows[CLOUD_ROW].hint
+
+
+def test_the_cloud_fix_says_when_the_user_said_no(isolated_home: Path) -> None:
+    """`lepika` won't ask again, so "run `lepika`" alone would be a fix that does nothing."""
+    from lepika import config
+
+    declined = str(Path.home() / ".ollama" / "server.json")
+    config.save(config.Config(ollama_cloud_declined=(declined,)))
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=CLOUD_ON))}
+    config_toml = str(isolated_home / "config.toml")
+    assert rows[CLOUD_ROW].hint == (
+        "You said no when LePika asked. To be asked again, remove its path from "
+        f"ollama_cloud_declined in {config_toml} and run `lepika`; or add "
+        '{"disable_ollama_cloud": true} to ~/.ollama/server.json and restart Ollama'
+    )
+
+
+def test_a_no_for_another_ollama_leaves_the_cloud_fix_as_it_was(isolated_home: Path) -> None:
+    from lepika import config
+
+    config.save(config.Config(ollama_cloud_declined=("/usr/share/ollama/.ollama/server.json",)))
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=CLOUD_ON))}
+    assert rows[CLOUD_ROW].hint == CLOUD_FIX
+
+
 def test_an_engine_with_its_cloud_off_asks_nothing_of_systemd(isolated_home: Path) -> None:
     fake = machine(which=SYSTEMD)
     doctor.run_checks(info(), sys=fake)

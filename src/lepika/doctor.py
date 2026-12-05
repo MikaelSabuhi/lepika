@@ -39,29 +39,34 @@ def _answers(cmd: list[str], *, sys: System) -> bool:
     return _finding(lambda: bool(sys.run(cmd, check=False, timeout=20, log=False).returncode == 0))
 
 
-def _cloud_fix(answer: str, *, sys: System) -> str:
+def _cloud_fix(answer: str, cfg: config.Config, *, sys: System) -> str:
     """The fix for a cloud row that isn't green, naming the server.json this Ollama reads."""
     if answer == "on":
+        # Asked only for a row that needs it: it may ask systemd about ollama.service.
+        path, _needs_root = ollama_cloud.server_json_path(sys=sys)
+        if str(path) in cfg.ollama_cloud_declined:
+            # `lepika` won't ask again, so running it would change nothing.
+            return (
+                "You said no when LePika asked. To be asked again, remove its path from "
+                f"ollama_cloud_declined in {ollama_cloud.shown(config.config_path())} and "
+                'run `lepika`; or add {"disable_ollama_cloud": true} to '
+                f"{ollama_cloud.shown(path)} and restart Ollama"
+            )
         return (
             'Run `lepika` to turn them off, or add {"disable_ollama_cloud": true} to '
-            f"{_server_json(sys=sys)} and restart Ollama"
+            f"{ollama_cloud.shown(path)} and restart Ollama"
         )
     if answer == "refused":
         # A 401/403: something guarding the port wants a key, which says nothing of age.
+        path, _needs_root = ollama_cloud.server_json_path(sys=sys)
         return (
             "Couldn't ask Ollama whether its cloud calls are off. To make sure, add "
-            f'{{"disable_ollama_cloud": true}} to {_server_json(sys=sys)} and restart Ollama'
+            f'{{"disable_ollama_cloud": true}} to {ollama_cloud.shown(path)} and restart Ollama'
         )
     if answer == "unknown":
         # Typically a 404: the engine predates `/api/status`.
         return "Your Ollama is too old to report it — `lepika update`"
     return ""
-
-
-def _server_json(*, sys: System) -> str:
-    # Asked only for a row that needs it: it may ask systemd about ollama.service.
-    path, _needs_root = ollama_cloud.server_json_path(sys=sys)
-    return ollama_cloud.shown(path)
 
 
 def _ollama_privacy(
@@ -76,7 +81,7 @@ def _ollama_privacy(
     if engine_ok:
         answer = engine.cloud_answer(cfg.engine_url, cfg.engine_key, sys=sys)
         rows.append(
-            CheckResult("Ollama cloud calls off", answer == "off", _cloud_fix(answer, sys=sys))
+            CheckResult("Ollama cloud calls off", answer == "off", _cloud_fix(answer, cfg, sys=sys))
         )
     if _finding(lambda: ollama.desktop_app_running(info.os, sys=sys)):
         rows.append(

@@ -11,6 +11,7 @@ its tests), so the setting takes effect when that Ollama next restarts.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -20,7 +21,7 @@ from pathlib import Path
 
 from rich.markup import escape
 
-from lepika import config, engine, fsio, log, ollama
+from lepika import config, engine, fsio, log, ollama, privacy
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -28,9 +29,13 @@ from lepika.paths import lepika_home
 from lepika.system import System
 from lepika.ui import UI, NoTerminal
 
-# The official Linux installer runs ollama.service as the `ollama` user, whose home
-# directory it creates at /usr/share/ollama.
-SERVICE_SERVER_JSON = Path("/usr/share/ollama/.ollama/server.json")
+# ollama.service runs as the `ollama` user. The official Linux installer creates its
+# home at /usr/share/ollama; a distribution's package may put it elsewhere, so the user
+# database is asked first, and this is the answer when it can't say.
+SERVICE_HOME = Path("/usr/share/ollama")
+_GETENT_TIMEOUT = 10.0
+# What `cat` prints for a file that isn't there, in the C locale it is run in.
+_MISSING = "No such file or directory"
 _KEY = "disable_ollama_cloud"
 # Ollama's own app writes the file this way (app/store/cloud_config.go).
 _NEW_FILE_MODE = 0o644
@@ -54,13 +59,40 @@ def server_json_path(*, sys: System) -> tuple[Path, bool]:
     """
     state = ollama.unit_state(sys=sys)
     if state is not None and state[1]:
-        return SERVICE_SERVER_JSON, True
+        return _service_home(sys=sys) / ".ollama" / "server.json", True
     return Path.home() / ".ollama" / "server.json", False
 
 
+def _service_home(*, sys: System) -> Path:
+    """The `ollama` user's home: the sixth field of its `passwd` entry.
+
+    A pure read, so nothing is logged; the user database may be a network one (LDAP),
+    hence the timeout. No getent, no such user, or an answer that isn't an absolute
+    path is the official installer's home.
+    """
+    try:
+        found = sys.run(
+            ["getent", "passwd", "ollama"],
+            check=False,
+            log=False,
+            # 2: no such user (getent(1)), an answer rather than a failure.
+            ok=(0, 2),
+            timeout=_GETENT_TIMEOUT,
+        )
+    # ValueError: an entry that isn't UTF-8 text, which names no path LePika can write.
+    except (FriendlyError, OSError, ValueError):
+        return SERVICE_HOME
+    lines = str(found.stdout or "").splitlines()
+    fields = lines[0].split(":") if found.returncode == 0 and lines else []
+    if len(fields) == 7 and fields[5].startswith("/"):
+        return Path(fields[5])
+    return SERVICE_HOME
+
+
 def _text(path: Path) -> str:
-    # The service's file is a Linux path, whichever OS the tests describing it run on.
-    return path.as_posix() if path == SERVICE_SERVER_JSON else str(path)
+    # The service's file is a Linux path, whichever OS the tests describing it run on:
+    # one with no drive is written with `/`, as `str` already does on every POSIX system.
+    return str(path) if path.drive else path.as_posix()
 
 
 def shown(path: Path) -> str:
@@ -100,18 +132,20 @@ def merge_disable(path: Path) -> None:
     """Set `disable_ollama_cloud` in `path`, keeping every other key and the file's mode.
 
     Atomic: the new text goes to a temp file beside it, which then replaces it. A file
-    that is missing is created, with its folder.
+    that is missing is created, with its folder. A symlink (a server.json kept with the
+    user's dotfiles) is written through, so it stays a link.
     """
+    real = Path(os.path.realpath(path))
     try:
-        text: str | None = path.read_text(encoding="utf-8")
-        mode = stat.S_IMODE(path.stat().st_mode)
+        text: str | None = real.read_text(encoding="utf-8")
+        mode = stat.S_IMODE(real.stat().st_mode)
     except FileNotFoundError:
         text, mode = None, _NEW_FILE_MODE
     content = _merged(text, path)
     if content is None:
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".lepika.tmp")
+    real.parent.mkdir(parents=True, exist_ok=True)
+    tmp = real.with_name(real.name + ".lepika.tmp")
     try:
         # O_BINARY: the text layer already writes the platform's line endings (fsio).
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
@@ -120,25 +154,43 @@ def merge_disable(path: Path) -> None:
             handle.write(content)
         # The umask narrowed the mode `open` was given; the file's own is what stays.
         os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        os.replace(tmp, real)
     finally:
+        # A read-only server.json gave the temp file its mode, and Windows deletes no
+        # read-only file (nor replaces one, so this is the path a failure takes there).
+        with contextlib.suppress(OSError):
+            os.chmod(tmp, stat.S_IWRITE)
         tmp.unlink(missing_ok=True)
 
 
 def _merge_as_root(path: Path, *, sys: System) -> None:
     """`merge_disable` for a file only root may write, every step an argv.
 
-    sudo is asked first, on the user's terminal, so that a `cat` that fails means the
-    file is missing, never that sudo said no: reading a refusal as "missing" would
-    write a fresh file over the settings in the real one. The file is read without
-    logging what it holds, and the new text travels to `install` in a 0600 temp file
-    under ~/.lepika, which is gone once `install` has copied it.
+    Nothing happens for a service user whose home isn't there: `install -D` would
+    create it, owned by root, and the Ollama that never reads the file there would stay
+    "pending" for good. sudo is asked first, on the user's terminal. A `cat` that fails
+    means the file is missing only when `cat` itself says so, in the C locale: reading
+    any other failure (sudo saying no, a file root can't read) as "missing" would write
+    a fresh file over the settings in the real one. The file is read without logging
+    what it holds, and the new text travels to `install` in a 0600 temp file under
+    ~/.lepika, which is gone once `install` has copied it.
     """
     target = _text(path)
+    if not path.parent.parent.is_dir():
+        raise _failed(path)
     if sys.euid() != 0 and sys.call(["sudo", "-v"]) != 0:
         raise _failed(path)
-    read = sys.run(ollama._as_root("cat", target, sys=sys), check=False, log=False, ok=(0, 1))
-    content = _merged(str(read.stdout) if read.returncode == 0 else None, path)
+    cat = ollama._as_root("cat", target, sys=sys)
+    # sudo passes LC_* through (its env_check list) to `cat`, and speaks C itself.
+    env = privacy.base_env(privacy.component_for(cat), sys.environ) | {"LC_ALL": "C"}
+    read = sys.run(cat, check=False, env=env, log=False, ok=(0, 1))
+    if read.returncode == 0:
+        text: str | None = str(read.stdout)
+    elif _MISSING in str(read.stderr or ""):
+        text = None
+    else:
+        raise _failed(path)
+    content = _merged(text, path)
     if content is None:
         return
     tmp = lepika_home() / "ollama-server.json.tmp"
@@ -206,7 +258,11 @@ def offer(info: Machine, cfg: Config, *, sys: System, ui: UI) -> Config:
         return cfg
     if not ui.interactive():
         return cfg
-    desktop_app = ollama.desktop_app_running(info.os, sys=sys)
+    try:
+        desktop_app = ollama.desktop_app_running(info.os, sys=sys)
+    except FriendlyError:
+        # A process listing that timed out says nothing either way, and never stops `up`.
+        desktop_app = False
     if desktop_app:
         ui.say(DESKTOP_APP_NOTE)
     try:

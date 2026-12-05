@@ -248,8 +248,8 @@ def test_start_says_when_a_child_restarted_for_privacy(
     said = [line for line in out.splitlines() if "privacy settings" in line]
     if restarted:
         assert said == [
-            "Restarting Ollama to apply privacy settings.",
-            "Restarting OpenWebUI to apply privacy settings.",
+            "Restarted Ollama to apply privacy settings.",
+            "Restarted OpenWebUI to apply privacy settings.",
         ]
     else:
         assert said == []
@@ -261,7 +261,7 @@ def test_ensure_engine_says_when_ollama_restarted_for_privacy(
     info = Machine("linux", "x86_64", "none", 16.0)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: True)
     ExpressBackend(sys=FakeSystem(), ui=FakeUI()).ensure_engine(info, Config())
-    assert "Restarting Ollama to apply privacy settings." in capsys.readouterr().out
+    assert "Restarted Ollama to apply privacy settings." in capsys.readouterr().out
 
 
 def test_stop_writes_a_stack_down_line(monkeypatch: pytest.MonkeyPatch) -> None:

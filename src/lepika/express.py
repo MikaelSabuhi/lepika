@@ -41,7 +41,7 @@ class ExpressBackend:
         if after_engine is not None:
             after_engine()
         if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
-            self.ui.say("Restarting OpenWebUI to apply privacy settings.")
+            self.ui.say("Restarted OpenWebUI to apply privacy settings.")
         return health.webui_url(cfg.webui_port)
 
     def _ensure_ollama(self, info: Machine, cfg: Config) -> None:
@@ -50,7 +50,7 @@ class ExpressBackend:
         if ollama.ensure_ollama(
             info, url=cfg.engine_url, context_length=cfg.context_length, sys=self.sys
         ):
-            self.ui.say("Restarting Ollama to apply privacy settings.")
+            self.ui.say("Restarted Ollama to apply privacy settings.")
 
     def stop(self, info: Machine, cfg: Config) -> bool:
         """`lepika down` in Express mode: stop OpenWebUI; Ollama stays as a shared service."""

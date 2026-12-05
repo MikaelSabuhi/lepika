@@ -493,6 +493,28 @@ def _run_with_canary(
     return _add(REF, deps), sys, fake_ui
 
 
+def _scrub(text: str) -> str:
+    """`text` with the token masked: what a failing check may print."""
+    return text.replace(CANARY, "***")
+
+
+def _assert_succeeded(result: Any) -> None:
+    ok = result.exit_code == 0
+    assert ok, _scrub(result.output)
+
+
+def _assert_failed_with(result: Any, kind: type[BaseException], problem: str = "") -> None:
+    """The command failed with `kind` (and, given one, a problem containing `problem`).
+
+    Checked as booleans: the exception's text is printed only with the token masked.
+    """
+    exc = result.exception
+    failed = result.exit_code != 0 and isinstance(exc, kind)
+    assert failed, _scrub(f"{type(exc).__name__}: {exc}")
+    said = problem in exc.problem if isinstance(exc, FriendlyError) else not problem
+    assert said, _scrub(str(exc))
+
+
 def _assert_no_leak(
     result: Any,
     sys: FakeSystem,
@@ -555,7 +577,7 @@ def test_the_token_never_leaks_on_a_successful_install(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
 ) -> None:
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path)
-    assert result.exit_code == 0, result.output
+    _assert_succeeded(result)
     assert config.load().model == REF
     assert not (isolated_home / "hf" / "o").exists()  # nothing staged is left behind
     _assert_no_leak(result, sys, fake_ui)
@@ -565,9 +587,7 @@ def test_the_token_never_leaks_when_the_download_fails(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
 ) -> None:
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path, stream=(1, f"401 {CANARY}"))
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == "Download of 'o/r-GGUF' failed."
+    _assert_failed_with(result, FriendlyError, "Download of 'o/r-GGUF' failed.")
     _assert_no_leak(result, sys, fake_ui)
 
 
@@ -577,9 +597,7 @@ def test_the_token_never_leaks_when_the_create_fails(
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, create=lambda: FakeResponse(b'{"error":"invalid file magic"}\n')
     )
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert "invalid file magic" in result.exception.problem
+    _assert_failed_with(result, FriendlyError, "invalid file magic")
     _assert_no_leak(result, sys, fake_ui)
 
 
@@ -589,9 +607,9 @@ def test_the_token_never_leaks_when_the_listing_fails(
 ) -> None:
     """A Hub that refuses the token's listing is unreachable, and says nothing more."""
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path, listing_error=status)
-    assert result.exit_code != 0
-    assert isinstance(result.exception, hf.HubUnreachable)
-    assert isinstance(result.exception.__cause__, gguf.Unavailable)
+    _assert_failed_with(result, hf.HubUnreachable)
+    from_listing = isinstance(result.exception.__cause__, gguf.Unavailable)
+    assert from_listing, "the failure did not come from the build listing"
     _assert_no_leak(result, sys, fake_ui, downloaded=False)
 
 
@@ -630,9 +648,9 @@ def test_the_token_never_leaks_when_the_preflight_fails(
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, hub=hub, environ=environ, secrets=secrets
     )
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == error
+    _assert_failed_with(result, FriendlyError, error)
+    exact = result.exception.problem == error
+    assert exact, _scrub(result.exception.problem)
     in_fix = CANARY in result.exception.fix
     assert not in_fix, "the token reached the fix line"
     _assert_no_leak(result, sys, fake_ui, downloaded=False, bearer_on=bearer_on)
@@ -642,7 +660,7 @@ def test_gated_repo_uses_token_after_anonymous_refusal(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
 ) -> None:
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path)
-    assert result.exit_code == 0, result.output
+    _assert_succeeded(result)
     dry_runs = [
         kw["env"].get("HF_TOKEN") == CANARY
         for cmd, kw in zip(sys.ran, sys.ran_kwargs, strict=True)
@@ -667,7 +685,7 @@ def test_the_hf_login_token_opens_a_gated_repo_after_an_anonymous_refusal(
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, saved="", environ={"HF_HOME": str(hf_home)}
     )
-    assert result.exit_code == 0, result.output
+    _assert_succeeded(result)
     assert fake_ui.secret_prompts == []
     _assert_no_leak(result, sys, fake_ui)
     # The login file stays the user's: nothing copies it into LePika's own config.

@@ -796,7 +796,8 @@ def test_vllm_gets_token_only_when_needed(isolated_home: Path, hub: Any, needed:
     # The container recreated offline is given no token: it contacts nobody.
     after = stack_env.read_env(paths.stack_dir() / ".env")
     assert after["LEPIKA_VLLM_OFFLINE"] == "1"
-    assert after["LEPIKA_VLLM_HF_TOKEN"] == ""
+    withdrawn = after["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert withdrawn, "vLLM recreated offline still holds the token"
 
 
 def test_vllm_without_a_token_asks_the_hub_nothing(isolated_home: Path) -> None:
@@ -805,7 +806,8 @@ def test_vllm_without_a_token_asks_the_hub_nothing(isolated_home: Path) -> None:
     config.save(cfg)
     machine = _vllm_box(FakeResponse())  # answers no Hub URL: one asked would fail the test
     env = _env_at_first_up(machine, cfg)
-    assert env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    blank = env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "vLLM was given a token nobody saved"
 
 
 def test_an_offline_vllm_start_gets_no_token_and_asks_the_hub_nothing(
@@ -816,7 +818,8 @@ def test_an_offline_vllm_start_gets_no_token_and_asks_the_hub_nothing(
     config.save(cfg)
     env = _env_at_first_up(_vllm_box(FakeResponse()), cfg)
     assert env["LEPIKA_VLLM_OFFLINE"] == "1"
-    assert env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    blank = env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "an offline vLLM was given the token"
 
 
 def test_the_token_vllm_gets_follows_the_model(isolated_home: Path) -> None:
@@ -832,7 +835,8 @@ def test_the_token_vllm_gets_follows_the_model(isolated_home: Path) -> None:
     machine = _vllm_hub(_hub_answer({"gated": False}))
     ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.load())
     assert any(r.full_url == MODEL_API for r in machine.requested)
-    assert stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_HF_TOKEN"] == ""
+    blank = stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "vLLM kept the token for a repo that no longer needs it"
 
 
 def test_env_values_hands_vllm_the_token_only_when_needed() -> None:

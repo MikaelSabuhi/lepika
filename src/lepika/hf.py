@@ -529,11 +529,16 @@ def download(
     logger.info("hf.download", repo=repo, dest=str(dest), result="success")
 
 
+# Far more than any token: a bigger file at the login path is not one.
+_TOKEN_FILE_LIMIT = 4096
+
+
 def _login_token(environ: Mapping[str, str]) -> str:
     """The token `hf auth login` saved, found where huggingface_hub looks; "" if none.
 
     Read here, never by asking `hf auth token`: that would be one more child holding it.
-    An empty or unreadable file is no token, never an error.
+    An empty, oversized or unreadable file, or anything but a regular file, is no token,
+    never an error.
     """
     if path := environ.get("HF_TOKEN_PATH", "").strip():
         file = Path(path).expanduser()
@@ -544,9 +549,26 @@ def _login_token(environ: Mapping[str, str]) -> str:
     else:
         file = Path.home() / ".cache" / "huggingface" / "token"
     try:
-        return file.read_text(encoding="utf-8").strip()
+        # A regular file only: opening a named pipe would wait for a writer forever.
+        if not file.is_file():
+            return ""
+        with file.open("rb") as handle:
+            raw = handle.read(_TOKEN_FILE_LIMIT + 1)
+        if len(raw) > _TOKEN_FILE_LIMIT:
+            return ""  # not a token file; a token cut short would only be rejected
+        return raw.decode("utf-8")
     except (OSError, UnicodeDecodeError):
         return ""
+
+
+def _usable(token: str) -> str:
+    """The token stripped, or "" when it could not be an HTTP header value.
+
+    A space, a control character or anything outside ASCII would make http.client
+    refuse the header with an error that quotes the value: such a token is never sent.
+    """
+    token = token.strip()
+    return token if all("!" <= ch <= "~" for ch in token) else ""
 
 
 def token_for(cfg: Config, *, sys: System) -> str:
@@ -554,11 +576,14 @@ def token_for(cfg: Config, *, sys: System) -> str:
     one `hf auth login` left on this machine.
 
     All are stripped: `export HF_TOKEN=$(cat token.txt)` carries a trailing newline,
-    which the Hub rejects as a malformed bearer token. Only asked once the Hub has
-    refused an anonymous request: a public repo never learns whose machine asked.
+    which the Hub rejects as a malformed bearer token. One that still holds a space or
+    a control character is skipped, as if it were not there. Only asked once the Hub
+    has refused an anonymous request: a public repo never learns whose machine asked.
     """
     return (
-        sys.environ.get("HF_TOKEN", "").strip() or cfg.hf_token.strip() or _login_token(sys.environ)
+        _usable(sys.environ.get("HF_TOKEN", ""))
+        or _usable(cfg.hf_token)
+        or _usable(_login_token(sys.environ))
     )
 
 

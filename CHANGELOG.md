@@ -78,6 +78,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Detecting the machine no longer probes the local Ollama port, so `down`, `update`,
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;
   the context-length note on `lepika up` follows `engine_url`.
+- LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
+  change.
 
 ### Security
 
@@ -86,6 +88,11 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is readable only by you.
 - An engine API key is no longer sent on to another host when the engine answers with a
   redirect.
+- Ollama's cloud calls (model recommendations) are off for the engine LePika starts.
+- Hugging Face CLI telemetry and update checks are off.
+- Homebrew analytics are off for LePika's brew calls.
+- Tokens exported in your shell no longer reach processes that don't need them.
+- ollama.log and openwebui.log are readable only by you.
 
 ## [0.2.0] - 2026-11-10
 

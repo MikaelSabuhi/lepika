@@ -31,9 +31,7 @@ class ExpressBackend:
         hook; the wizard passes its pull.
         """
         if cfg.engine_managed:
-            ollama.ensure_ollama(
-                info, url=cfg.engine_url, context_length=cfg.context_length, sys=self.sys
-            )
+            self._ensure_ollama(info, cfg)
         else:
             # Someone else runs this engine: never install or start anything for it.
             health.check_remote_engine(cfg, sys=self.sys)
@@ -42,8 +40,17 @@ class ExpressBackend:
         log.get_logger().info("stack.up", mode="express", engine_managed=cfg.engine_managed)
         if after_engine is not None:
             after_engine()
-        openwebui.ensure_openwebui(cfg, sys=self.sys)
+        if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
+            self.ui.say("Restarted OpenWebUI to apply privacy settings.")
         return health.webui_url(cfg.webui_port)
+
+    def _ensure_ollama(self, info: Machine, cfg: Config) -> None:
+        """Have our engine up, and say so when it was restarted for privacy settings:
+        that restart unloads every model, which the user would otherwise not expect."""
+        if ollama.ensure_ollama(
+            info, url=cfg.engine_url, context_length=cfg.context_length, sys=self.sys
+        ):
+            self.ui.say("Restarted Ollama to apply privacy settings.")
 
     def stop(self, info: Machine, cfg: Config) -> bool:
         """`lepika down` in Express mode: stop OpenWebUI; Ollama stays as a shared service."""
@@ -104,9 +111,7 @@ class ExpressBackend:
     def ensure_engine(self, info: Machine, cfg: Config) -> None:
         """Have the engine ready to pull a model into: ours started, a remote one checked."""
         if cfg.engine_managed:
-            ollama.ensure_ollama(
-                info, url=cfg.engine_url, context_length=cfg.context_length, sys=self.sys
-            )
+            self._ensure_ollama(info, cfg)
         else:
             # A remote engine is someone else's to run: check it, never install for it.
             health.check_remote_engine(cfg, sys=self.sys)

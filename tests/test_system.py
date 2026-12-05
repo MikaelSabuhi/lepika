@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -98,20 +99,25 @@ def test_real_system_run_call_and_stream_go_through_proc(
     monkeypatch.setattr(proc, "call", call)
     monkeypatch.setattr(proc, "stream", stream)
 
+    monkeypatch.setattr(os, "environ", {"PATH": "/bin", "HF_TOKEN": "t"})
     env = {"A": "1"}
     assert (
         REAL.run(["systemctl", "is-active"], check=False, env=env, timeout=5, log=False, ok=(0, 3))
         is done
     )
     assert REAL.call(["sudo", "true"]) == 7
+    assert REAL.call(["sudo", "true"], env=env) == 7
     assert REAL.stream(["hf", "download"], env=env, cwd=tmp_path) == (1, "tail")
+    # Every environment comes from `privacy`: an explicit one as given, none as the
+    # shell's with its tokens stripped.
     assert seen == [
         (
             "run",
             ["systemctl", "is-active"],
             {"check": False, "env": env, "timeout": 5, "log": False, "ok": (0, 3)},
         ),
-        ("call", ["sudo", "true"], {}),
+        ("call", ["sudo", "true"], {"env": {"PATH": "/bin"}}),
+        ("call", ["sudo", "true"], {"env": env}),
         ("stream", ["hf", "download"], {"env": env, "cwd": tmp_path}),
     ]
 
@@ -148,7 +154,8 @@ def test_spawn_returns_the_pid_and_appends_output_to_the_log(
     assert pid == 4321
     cmd, kwargs = popen.calls[0]
     assert cmd == ["ollama", "serve"]
-    assert kwargs["env"] == {"OLLAMA_HOST": "127.0.0.1"}
+    # The caller's environment, with what `privacy` forces for Ollama laid over it.
+    assert kwargs["env"] == {"OLLAMA_HOST": "127.0.0.1", "OLLAMA_NO_CLOUD": "1"}
     handle = kwargs["stdout"]
     assert kwargs["stderr"] is handle
     assert isinstance(handle, io.BufferedWriter)
@@ -159,6 +166,22 @@ def test_spawn_returns_the_pid_and_appends_output_to_the_log(
     assert set(kwargs) == {"stdout", "stderr", "env", *detach}
     # Appended to, never truncated: the previous run's output is still there.
     assert log.read_bytes() == b"earlier run\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_spawn_log_is_private(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A child's log can hold prompts, model names and what failed: owner-only, and an
+    older LePika's world-readable log is tightened."""
+    monkeypatch.setattr(subprocess, "Popen", FakePopen())
+    fresh = tmp_path / "ollama.log"
+    REAL.spawn(["ollama", "serve"], env={}, log=fresh)
+    assert stat.S_IMODE(fresh.stat().st_mode) == 0o600
+
+    older = tmp_path / "openwebui.log"
+    older.write_bytes(b"earlier run\n")
+    older.chmod(0o644)
+    REAL.spawn(["ollama", "serve"], env={}, log=older)
+    assert stat.S_IMODE(older.stat().st_mode) == 0o600
 
 
 def test_spawn_closes_its_own_copy_of_the_log(
@@ -485,7 +508,7 @@ def test_fake_system_records_every_effect_in_order(tmp_path: Path) -> None:
     fake.run(["a", "1"], timeout=3)
     fake.run(["b"], log=False)
     fake.call(["c"])
-    fake.call(["d"])
+    fake.call(["d"], env={"T": "1"})
     assert fake.stream(["e"], env={"K": "v"}, cwd=tmp_path) == (1, "boom")
     assert fake.spawn(["f"], env={"E": "1"}, log=tmp_path / "f.log") == 99
     fake.signal(99, 15)
@@ -503,6 +526,7 @@ def test_fake_system_records_every_effect_in_order(tmp_path: Path) -> None:
     assert fake.ran_kwargs[0]["timeout"] == 3
     assert fake.ran_kwargs[1]["log"] is False
     assert fake.called == [["c"], ["d"]]
+    assert fake.called_env == [None, {"T": "1"}]
     assert fake.streamed == [(["e"], {"env": {"K": "v"}, "cwd": tmp_path})]
     assert fake.spawned == [(["f"], {"E": "1"}, tmp_path / "f.log")]
     assert fake.signals == [(99, 15), (98, 9)]

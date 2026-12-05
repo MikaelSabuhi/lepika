@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import os
 import re
 from collections.abc import MutableMapping
 from typing import Any
 
 import structlog
 
+from lepika.fsio import open_private_append
 from lepika.paths import logs_dir
 
 LOG_FILE = "lepika.log"
@@ -67,22 +67,10 @@ def _scrub(_logger: Any, _method: str, event: MutableMapping[str, Any]) -> Mutab
 def _write_line(line: str) -> None:
     # Opened per event, not cached: LEPIKA_HOME can change between calls (tests do
     # this on every test), and a long-lived handle would keep writing to the old file.
-    # 0600 from the first byte, and `fchmod` tightens a log an older LePika created
-    # under the umask, because the log may hold what failed commands printed.
-    # O_BINARY and newline="\n": one line ending on every OS, and no CRT translation.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_BINARY", 0)
-    fd = os.open(logs_dir() / LOG_FILE, flags, 0o600)
-    # Windows has fchmod from 3.13, where it only toggles the read-only flag: harmless.
-    if hasattr(os, "fchmod"):
-        try:
-            os.fchmod(fd, 0o600)
-        except BaseException:
-            os.close(fd)
-            raise
-    # Not guarded above: a failing fdopen closes the fd itself, so closing it again
-    # could close a descriptor another thread was just handed.
-    with os.fdopen(fd, "a", encoding="utf-8", newline="\n") as handle:
-        handle.write(line + "\n")
+    # Private, because the log may hold what failed commands printed. Written as
+    # bytes: one line ending on every OS, and no CRT translation.
+    with open_private_append(logs_dir() / LOG_FILE) as handle:
+        handle.write((line + "\n").encode("utf-8"))
 
 
 class _FileLogger:

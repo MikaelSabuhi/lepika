@@ -183,6 +183,8 @@ class FakeSystem:
         self.ran: list[list[str]] = []
         self.ran_kwargs: list[dict[str, Any]] = []
         self.called: list[list[str]] = []
+        # The `env` each `call` was given, None where it named none, in step with `called`.
+        self.called_env: list[dict[str, str] | None] = []
         self.streamed: list[tuple[list[str], dict[str, Any]]] = []
         self.spawned: list[tuple[list[str], Mapping[str, str], Path]] = []
         self.signals: list[tuple[int, int]] = []
@@ -249,8 +251,9 @@ class FakeSystem:
         self._outputs_served[key] = index + 1
         return found[min(index, len(found) - 1)]
 
-    def call(self, cmd: Sequence[str]) -> int:
+    def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
         self.called.append(list(cmd))
+        self.called_env.append(dict(env) if env is not None else None)
         self._start(cmd)
         code: int = _leading(self.codes, cmd, 0)
         return code

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, UnansweredURL, routes
 
-from lepika import config, health, mlx, ollama, paths, serving
+from lepika import config, health, log, mlx, ollama, paths, privacy, serving
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.paths import logs_dir
@@ -49,6 +49,28 @@ def test_install_ollama_macos_uses_brew() -> None:
     machine = FakeSystem(which={"brew": "/opt/homebrew/bin/brew"})
     ollama.install_ollama(info_for("macos"), sys=machine)
     assert ["brew", "install", "ollama"] in machine.ran
+
+
+def test_every_brew_launch_takes_the_brew_profile() -> None:
+    """No brew call builds an env of its own, so `System` starts each from the brew
+    profile: no analytics, no self-update, no shell tokens."""
+    machine = FakeSystem(
+        which={"brew": "/opt/homebrew/bin/brew"}, stdout={"brew outdated": "ollama\n"}
+    )
+    ollama.install_ollama(info_for("macos"), sys=machine)
+    ollama.upgrade_ollama(info_for("macos"), sys=machine)
+    assert [cmd[:2] for cmd in machine.ran] == [
+        ["brew", "install"],
+        ["brew", "outdated"],
+        ["brew", "upgrade"],
+    ]
+    for cmd, kwargs in zip(machine.ran, machine.ran_kwargs, strict=True):
+        assert kwargs["env"] is None, cmd
+        assert privacy.component_for(cmd) == "brew", cmd
+        env = privacy.enforce(cmd, kwargs["env"], {"HF_TOKEN": "canary", "PATH": "/bin"})
+        assert env["HOMEBREW_NO_ANALYTICS"] == "1", cmd
+        leaked = "HF_TOKEN" in env
+        assert not leaked, "canary leaked"
 
 
 def test_install_ollama_macos_without_brew_gives_download_link() -> None:
@@ -148,7 +170,11 @@ def test_start_ollama_spawns_serve_with_its_log(isolated_home: Path) -> None:
     assert machine.spawned == [
         (
             ["ollama", "serve"],
-            {"HOME": "/h", "OLLAMA_CONTEXT_LENGTH": str(config.DEFAULT_CONTEXT_LENGTH)},
+            {
+                "HOME": "/h",
+                "OLLAMA_NO_CLOUD": "1",
+                "OLLAMA_CONTEXT_LENGTH": str(config.DEFAULT_CONTEXT_LENGTH),
+            },
             logs_dir() / "ollama.log",
         )
     ]
@@ -485,9 +511,9 @@ class Installs(FakeSystem):
         super().__init__(**kwargs)
         self.root = root
 
-    def call(self, cmd: Sequence[str]) -> int:
+    def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
         (self.root / "lib" / "ollama" / "mlx_cuda_v13").mkdir()
-        return super().call(cmd)
+        return super().call(cmd, env=env)
 
 
 def _linux_install(tmp_path: Path, with_mlx: bool = False) -> tuple[Path, dict[str, str]]:
@@ -686,6 +712,13 @@ def test_ollama_env_sets_the_context_length_from_config() -> None:
     assert env["PATH"] == "/usr/bin"
 
 
+def test_ollama_env_has_no_cloud_and_no_shell_token() -> None:
+    env = ollama.ollama_env(16384, {"HF_TOKEN": "canary", "PATH": "/bin"})
+    assert env["OLLAMA_NO_CLOUD"] == "1"
+    leaked = "HF_TOKEN" in env
+    assert not leaked, "canary leaked"
+
+
 def test_ollama_env_lets_the_shell_win() -> None:
     """Like HF_TOKEN: a value the user just exported is fresher than the file."""
     env = ollama.ollama_env(16384, environ={"OLLAMA_CONTEXT_LENGTH": "65536"})
@@ -800,8 +833,8 @@ class OurEngine(FakeSystem):
     def killed(self) -> list[int]:
         return [pid for pid, _sig in self.signals]
 
-    def ensure(self, context_length: int) -> None:
-        ollama.ensure_ollama(info_for("linux"), context_length=context_length, sys=self)
+    def ensure(self, context_length: int) -> bool:
+        return ollama.ensure_ollama(info_for("linux"), context_length=context_length, sys=self)
 
 
 def test_ensure_ollama_restarts_our_engine_when_the_context_length_changed(
@@ -865,6 +898,56 @@ def test_ensure_ollama_restart_that_cannot_stop_the_engine_says_to_rerun_up(
     with pytest.raises(FriendlyError) as exc:
         engine.ensure(context_length=8192)
     assert "lepika up" in exc.value.fix
+
+
+def _restart_reasons() -> list[str]:
+    log_file = logs_dir() / log.LOG_FILE
+    text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+    lines = [json.loads(line) for line in text.splitlines() if line.strip()]
+    return [line["reason"] for line in lines if line["event"] == "engine.restart"]
+
+
+def test_start_ollama_records_the_privacy_fingerprint(isolated_home: Path) -> None:
+    ollama.start_ollama(context_length=16384, sys=OurEngine())
+    record = paths.lepika_home() / "ollama.privacy"
+    assert record.read_text() == privacy.fingerprint("ollama")
+
+
+@pytest.mark.parametrize("recorded", [None, "0123456789abcdef"])
+def test_owned_ollama_restarted_once_on_new_fingerprint(
+    isolated_home: Path, recorded: str | None
+) -> None:
+    """An engine LePika started before its privacy settings changed keeps the old
+    environment until it restarts; `down` leaves it running, so `up` restarts it."""
+    paths.pid_file("ollama").write_text("4242")
+    (paths.lepika_home() / "ollama.context").write_text("16384")
+    if recorded is not None:
+        (paths.lepika_home() / "ollama.privacy").write_text(recorded)
+    engine = OurEngine()
+    assert engine.ensure(context_length=16384) is True
+    assert engine.killed == [4242]
+    assert len(engine.spawned) == 1
+    assert _restart_reasons() == ["privacy"]
+    # Once: the engine it started carries the current fingerprint.
+    assert engine.ensure(context_length=16384) is False
+    assert engine.killed == [4242]
+    assert len(engine.spawned) == 1
+
+
+def test_adopted_ollama_never_restarted_for_privacy(isolated_home: Path) -> None:
+    """brew services, systemd, the tray app: no pid file, so never LePika's to restart."""
+    engine = OurEngine()
+    assert engine.ensure(context_length=16384) is False
+    assert engine.killed == []
+    assert engine.spawned == []
+
+
+def test_context_restart_is_not_reported_as_a_privacy_restart(isolated_home: Path) -> None:
+    engine = OurEngine()
+    ollama.start_ollama(context_length=16384, sys=engine)
+    assert engine.ensure(context_length=8192) is False
+    assert engine.killed == [4242]
+    assert _restart_reasons() == ["context_length"]
 
 
 def test_install_command_is_one_fixed_program_with_the_version_as_an_argument() -> None:

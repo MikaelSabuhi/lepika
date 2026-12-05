@@ -14,7 +14,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from lepika import log
+from lepika import log, privacy
 from lepika.errors import FriendlyError
 from lepika.models import ModelRef
 from lepika.system import Response, System
@@ -479,7 +479,7 @@ def retemplate(
     bytes, not a re-download. CLI-based like `import_model`, and for the same reason
     it never runs against a remote engine: the CLI cannot send that engine's key.
     """
-    env = dict(sys.environ)
+    env = privacy.base_env("ollama", sys.environ)
     env["OLLAMA_HOST"] = url
     with tempfile.TemporaryDirectory(prefix="lepika-retemplate-") as tmp:
         modelfile = Path(tmp) / "Modelfile"
@@ -599,7 +599,7 @@ def import_model(
             f"Importing full-weight repos needs Ollama 0.32 or newer (you have {have}).",
             "Run `lepika update`.",
         )
-    env = dict(sys.environ)
+    env = privacy.base_env("ollama", sys.environ)
     env["OLLAMA_HOST"] = url  # the CLI talks to the engine LePika manages, not a default
     logger = log.get_logger()
     argv = ["ollama", "create", name, "--experimental"]

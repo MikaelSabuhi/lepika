@@ -335,3 +335,35 @@ def test_fake_ui_with_no_terminal_has_no_secret_to_read() -> None:
 def test_fake_ui_hands_secrets_to_a_callers_reader() -> None:
     fake = FakeUI(secret_reader=lambda p: f"{p}!")
     assert fake.ask_secret("Token") == "Token!"
+
+
+class _Stream(io.StringIO):
+    def __init__(self, tty: bool) -> None:
+        super().__init__()
+        self.tty = tty
+
+    def isatty(self) -> bool:
+        return self.tty
+
+
+@pytest.mark.parametrize(
+    ("stdin", "stdout", "expected"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_interactive_needs_a_terminal_on_both_ends(
+    monkeypatch: pytest.MonkeyPatch, stdin: bool, stdout: bool, expected: bool
+) -> None:
+    """Piped input can't consent, and a question nobody can see can't be answered."""
+    monkeypatch.setattr(sys, "stdin", _Stream(stdin))
+    monkeypatch.setattr(sys, "stdout", _Stream(stdout))
+    assert UI().interactive() is expected
+
+
+def test_interactive_without_any_stdin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", None)
+    assert UI().interactive() is False
+
+
+def test_fake_ui_is_interactive_unless_told_there_is_no_terminal() -> None:
+    assert FakeUI().interactive() is True
+    assert FakeUI(no_terminal=True).interactive() is False

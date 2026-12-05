@@ -399,7 +399,7 @@ def ollama_binary_version(*, sys: System) -> str | None:
     return str(found[-1]) if found else None
 
 
-def _unit_state(*, sys: System) -> tuple[bool, bool] | None:
+def unit_state(*, sys: System) -> tuple[bool, bool] | None:
     """(enabled, active) of `ollama.service`, or None when systemd cannot say.
 
     Unknown is not "disabled": restoring from a guess would run `sudo systemctl` on a
@@ -603,7 +603,7 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     # Read before the install script runs: it re-enables and starts the unit. A
     # script that will not run changes nothing, so there is nothing to put back.
     systemd = due and info.os == "linux" and sys.which("systemctl") is not None
-    unit = _unit_state(sys=sys) if systemd else None
+    unit = unit_state(sys=sys) if systemd else None
     step, restored = _update_ollama(
         info, cfg, unit, before, upgrade=due, version=target or "", sys=sys
     )
@@ -651,7 +651,7 @@ def _update_ollama(
 ) -> tuple[UpdateStep, bool]:
     """The Ollama step, and whether `ollama.service` is back as `unit` recorded it.
 
-    `unit` is the unit's (enabled, active) as read before the upgrade (`_unit_state`);
+    `unit` is the unit's (enabled, active) as read before the upgrade (`unit_state`);
     None leaves it as the install script sets it — there is none, or its state could
     not be read. `before` is the binary's version as read then. Without `upgrade` the
     binary is left alone, and only an engine of ours still on an older build moves.

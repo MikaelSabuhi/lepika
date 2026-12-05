@@ -306,3 +306,48 @@ def test_save_keeps_the_cached_vllm_model_already_on_disk(isolated_home: Path) -
     saved = config.load()
     assert saved.exposed is True
     assert saved.vllm_cached_model == "org/repo"
+
+
+def test_ollama_cloud_declined_round_trips_as_a_toml_array(isolated_home: Path) -> None:
+    cfg = config.Config(ollama_cloud_declined=('/home/a "b"/.ollama/server.json', "C:\\x"))
+    config.save(cfg)
+    assert config.load() == cfg
+    lines = config.config_path().read_text().splitlines()
+    assert 'ollama_cloud_declined = ["/home/a \\"b\\"/.ollama/server.json", "C:\\\\x"]' in lines
+
+
+def test_ollama_cloud_declined_defaults_empty(isolated_home: Path) -> None:
+    config.save(config.Config())
+    assert config.load().ollama_cloud_declined == ()
+
+
+@pytest.mark.parametrize("value", ['"/x/server.json"', "[1]", "true"])
+def test_ollama_cloud_declined_must_be_a_list_of_paths(isolated_home: Path, value: str) -> None:
+    error = _load_error(f"ollama_cloud_declined = {value}\n")
+    assert "`ollama_cloud_declined`" in error.problem
+    assert "a list of text" in error.problem
+
+
+def test_record_ollama_cloud_declined_adds_once(isolated_home: Path) -> None:
+    config.save(config.Config(model="qwen3:8b"))
+    config.record_ollama_cloud_declined("/a/server.json")
+    config.record_ollama_cloud_declined("/a/server.json")
+    saved = config.load()
+    assert saved.ollama_cloud_declined == ("/a/server.json",)
+    assert saved.model == "qwen3:8b"
+
+
+def test_record_ollama_cloud_declined_never_creates_a_config(isolated_home: Path) -> None:
+    config.record_ollama_cloud_declined("/a/server.json")
+    assert not config.config_path().exists()
+
+
+def test_save_keeps_the_declines_already_on_disk(isolated_home: Path) -> None:
+    """A Config loaded before the user said no must not write the question back."""
+    config.save(config.Config())
+    stale = config.load()
+    config.record_ollama_cloud_declined("/a/server.json")
+    config.save(dataclasses.replace(stale, model="qwen3:8b"))
+    saved = config.load()
+    assert saved.model == "qwen3:8b"
+    assert saved.ollama_cloud_declined == ("/a/server.json",)

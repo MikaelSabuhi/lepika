@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 
-from lepika import health, log, ollama, openwebui, paths, ports, privacy, system
+from lepika import health, log, ollama, ollama_cloud, openwebui, paths, ports, privacy, system
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -284,6 +284,7 @@ def test_start_stack_writes_one_stack_up_line(monkeypatch: pytest.MonkeyPatch) -
     """Server mode logs `stack.up`; the log must say the same about Express."""
     info = Machine("linux", "x86_64", "none", 16.0)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, url=None, **k: None)
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
     ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, Config())
     assert _log_events().count("stack.up") == 1
@@ -312,6 +313,7 @@ def test_start_says_when_a_child_restarted_for_privacy(
     """A restart unloads every model and drops the open page for a moment: say why."""
     info = Machine("linux", "x86_64", "none", 16.0)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: restarted)
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: restarted)
     ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, Config())
     out = capsys.readouterr().out

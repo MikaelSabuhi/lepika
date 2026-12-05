@@ -439,3 +439,24 @@ def test_doctor_prints_the_cloud_fix_and_fails(isolated_home: Path) -> None:
     assert result.exit_code == 1
     assert CLOUD_ROW in result.output
     assert "disable_ollama_cloud" in result.output
+
+
+SYSTEMD = {"uv": "/usr/bin/uv", "ollama": "/usr/bin/ollama", "systemctl": "/usr/bin/systemctl"}
+
+
+@pytest.mark.parametrize("cloud", [CLOUD_ON, _status_error(401)])
+def test_the_cloud_fix_names_the_system_services_file(
+    isolated_home: Path, cloud: FakeResponse | BaseException
+) -> None:
+    """The systemd `ollama` user's home is /usr/share/ollama, not the user's."""
+    fake = machine(cloud=cloud, which=SYSTEMD, stdout={"systemctl is-enabled": "enabled\n"})
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=fake)}
+    hint = rows[CLOUD_ROW].hint
+    assert "/usr/share/ollama/.ollama/server.json and restart Ollama" in hint
+    assert "~/.ollama" not in hint
+
+
+def test_an_engine_with_its_cloud_off_asks_nothing_of_systemd(isolated_home: Path) -> None:
+    fake = machine(which=SYSTEMD)
+    doctor.run_checks(info(), sys=fake)
+    assert not any(cmd[0] == "systemctl" for cmd in fake.ran)

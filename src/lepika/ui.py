@@ -103,6 +103,14 @@ class UI:
         self._confirm_reader = confirm_reader
         self._secret_reader = secret_reader
 
+    def interactive(self) -> bool:
+        """Is someone at a terminal to see a question and answer it?
+
+        For a question whose answer changes something outside LePika: piped input
+        is not consent, and a prompt written into a pipe is one nobody can read.
+        """
+        return all(stream is not None and stream.isatty() for stream in (_sys.stdin, _sys.stdout))
+
     def ask_secret(self, prompt: str) -> str | None:
         """Ask for a secret with echo off; None when there is no terminal to ask.
 

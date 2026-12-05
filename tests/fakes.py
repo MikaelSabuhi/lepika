@@ -357,8 +357,9 @@ class FakeUI(ui.UI):
     `answers` answer `ask` and `confirms` answer `confirm`, in order. A caller's own
     `reader`/`confirm_reader` answers instead, so a reader that asserts on what it was
     handed keeps doing so. `no_terminal` makes every question meet EOF, which the real
-    policy in `UI.ask`/`UI.confirm` then handles. Every question is recorded in
-    `asked`/`confirmed` with the keywords its reader received; one nobody scripted
+    policy in `UI.ask`/`UI.confirm` then handles, and makes `interactive` answer False.
+    Every question is recorded in `asked`/`confirmed` with the keywords its reader
+    received; one nobody scripted
     raises `UnansweredQuestion`. `secrets` (or a caller's `secret_reader`) answer
     `ask_secret` the same way, each prompt recorded in `secret_prompts`; with
     `no_terminal` there is no echo-free input, so `ask_secret` answers None.
@@ -394,6 +395,9 @@ class FakeUI(ui.UI):
             confirm_reader=self._read_confirm,
             secret_reader=self._read_secret,
         )
+
+    def interactive(self) -> bool:
+        return not self.no_terminal
 
     def _read_secret(self, prompt: str) -> str | None:
         self.secret_prompts.append(prompt)

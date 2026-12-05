@@ -117,7 +117,9 @@ themselves plus the small models OpenWebUI needs for document uploads and voice 
 fetched anonymously from Hugging Face. In both modes, telemetry and update checks
 are off, OpenWebUI's internet-only features (web search, code execution, community
 sharing…) are off at every start, and the UI loads nothing from other sites, so an
-external image in an answer won't show.
+external image in an answer won't show. An Ollama you already run yourself (the
+desktop app, a brew service, a systemd unit) is asked about once: LePika offers to
+turn off its cloud calls to ollama.com.
 [Everything, setting by setting →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/privacy.md)
 
 ## Why not just use Ollama directly?

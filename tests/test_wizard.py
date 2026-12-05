@@ -20,6 +20,7 @@ from lepika import (
     mlx,
     models,
     ollama,
+    ollama_cloud,
     openwebui,
     paths,
     system,
@@ -183,12 +184,15 @@ def test_run_wizard_orders_engine_then_pull_then_ui_then_browser(
     monkeypatch.setattr(ui, "REAL", FakeUI(reader=lambda *a, **k: "1"))
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: events.append("engine"))
     monkeypatch.setattr(engine, "pull_model", lambda url, ref, **k: events.append("pull"))
+    monkeypatch.setattr(
+        ollama_cloud, "offer", lambda info, cfg, **k: bool(events.append("cloud offer")) or cfg
+    )
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: events.append("ui"))
     monkeypatch.setattr(cli, "_open_browser", lambda url: events.append("browser"))
 
     result = runner.invoke(cli.app, [])
     assert result.exit_code == 0
-    assert events == ["engine", "pull", "ui", "browser"]
+    assert events == ["engine", "pull", "cloud offer", "ui", "browser"]
     assert config.load().model == "llama3.2:3b"
     assert "http://localhost:3000" in result.output
 
@@ -284,6 +288,7 @@ def test_wizard_acquires_the_model_through_acquire(
     monkeypatch.setattr(ui, "REAL", FakeUI(reader=lambda *a, **k: "Qwen/Qwen3.5-2B"))
     monkeypatch.setattr(models, "load_curated", lambda **k: CURATED)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: None)
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
     monkeypatch.setattr(health, "webui_up", lambda port, **k: True)
     monkeypatch.setattr(cli, "_open_browser", lambda url: None)
@@ -310,6 +315,7 @@ def test_wizard_keeps_a_token_typed_during_the_import_in_the_config_it_saves(
     )
     monkeypatch.setattr(models, "load_curated", lambda **k: CURATED)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: None)
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
     monkeypatch.setattr(health, "webui_up", lambda port, **k: True)
     monkeypatch.setattr(cli, "_open_browser", lambda url: None)
@@ -341,6 +347,7 @@ def test_wizard_declined_download_keeps_the_old_model(
     monkeypatch.setattr(ui, "REAL", FakeUI(reader=lambda *a, **k: "Qwen/Qwen3.5-2B"))
     monkeypatch.setattr(models, "load_curated", lambda **k: CURATED)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: None)
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
     monkeypatch.setattr(health, "webui_up", lambda port, **k: True)
     monkeypatch.setattr(cli, "_open_browser", lambda url: None)
@@ -749,6 +756,7 @@ def test_the_cli_announces_the_wizards_stack_once_it_is_up_then_opens_it(
     monkeypatch.setattr(face, "say", lambda text, **k: events.append(f"say:{text}"))
     monkeypatch.setattr(ui, "REAL", face)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: events.append("engine"))
+    monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
     monkeypatch.setattr(acquire, "acquire", lambda info, cfg, ref, **k: (cfg, served))
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: events.append("ui"))
     monkeypatch.setattr(cli, "_open_browser", lambda url: events.append(f"browser:{url}"))

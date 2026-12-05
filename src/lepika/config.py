@@ -52,6 +52,9 @@ class Config:
     # in the stack's hf-cache volume, so vLLM starts with the Hub switched off while
     # `model` still names it. Written by LePika; "" until vLLM has answered once.
     vllm_cached_model: str = ""
+    # The server.json of each Ollama whose owner said no to turning its cloud calls
+    # off (`ollama_cloud.offer`), so the question is never asked of it again.
+    ollama_cloud_declined: tuple[str, ...] = ()
 
 
 # Characters an engine key may not hold, beyond spaces and anything outside printable
@@ -102,6 +105,8 @@ def _dump_toml(data: dict[str, object]) -> str:
             lines.append(f"{key} = {'true' if value else 'false'}")
         elif isinstance(value, int | float):
             lines.append(f"{key} = {value}")
+        elif isinstance(value, tuple | list):
+            lines.append(f"{key} = [{', '.join(_toml_string(str(v)) for v in value)}]")
         else:
             # A free-form model ref is user input. An unescaped quote, backslash or
             # control character writes a config.toml that `load` can't read back.
@@ -114,25 +119,31 @@ def _write(cfg: Config) -> None:
     fsio.write_private(config_path(), _dump_toml(dataclasses.asdict(cfg)))
 
 
-def _cached_on_disk() -> str | None:
-    """`vllm_cached_model` as config.toml holds it now; None when there is none to read."""
+def _on_disk() -> dict[str, object]:
+    """config.toml as it is now, unvalidated; empty when there is none to read."""
     try:
-        value = tomllib.loads(config_path().read_text(encoding="utf-8")).get("vllm_cached_model")
+        return tomllib.loads(config_path().read_text(encoding="utf-8"))
     except (OSError, tomllib.TOMLDecodeError):
-        return None
-    return value if isinstance(value, str) else None
+        return {}
 
 
 def save(cfg: Config) -> None:
     """Write atomically so an interrupted save can't leave a half-written config.
 
-    `vllm_cached_model` keeps the value on disk: it records what is in the stack's
-    volume, and only `record_vllm_cached` knows that. A command holding a Config it
-    loaded before a start that recorded it would otherwise write the old value back.
+    Two settings keep what is on disk, because only their `record_` function knows
+    them, and a command holding a Config it loaded before a start that recorded one
+    would otherwise write the old value back. `vllm_cached_model` records what is in
+    the stack's volume; `ollama_cloud_declined` keeps every "no" already given.
     """
-    on_disk = _cached_on_disk()
-    if on_disk is not None:
-        cfg = dataclasses.replace(cfg, vllm_cached_model=on_disk)
+    raw = _on_disk()
+    cached = raw.get("vllm_cached_model")
+    if isinstance(cached, str):
+        cfg = dataclasses.replace(cfg, vllm_cached_model=cached)
+    declined = raw.get("ollama_cloud_declined")
+    if isinstance(declined, list):
+        kept = [p for p in declined if isinstance(p, str)]
+        added = [p for p in cfg.ollama_cloud_declined if p not in kept]
+        cfg = dataclasses.replace(cfg, ollama_cloud_declined=(*kept, *added))
     _write(cfg)
 
 
@@ -147,6 +158,18 @@ def record_vllm_cached(model: str) -> None:
     saved = load()
     if saved.vllm_cached_model != model:
         _write(dataclasses.replace(saved, vllm_cached_model=model))
+
+
+def record_ollama_cloud_declined(path: str) -> None:
+    """Remember that the owner of the Ollama reading `path` said no to turning its cloud
+    calls off. Only into a config.toml that exists, as for `record_vllm_cached`."""
+    if not config_path().exists():
+        return
+    saved = load()
+    if path not in saved.ollama_cloud_declined:
+        _write(
+            dataclasses.replace(saved, ollama_cloud_declined=(*saved.ollama_cloud_declined, path))
+        )
 
 
 T = TypeVar("T")
@@ -191,6 +214,9 @@ def _accepted(key: str, value: object, default: object) -> str | None:
         if key in ("context_length", "schema_version") and value < 1:
             return "a whole number of 1 or more"
         return None
+    if isinstance(default, tuple):
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        return None if ok else 'a list of text, like ["…"]'
     if not isinstance(value, str):
         return "text"
     if key == "mode" and value not in MODES:
@@ -241,7 +267,9 @@ def _validate(raw: dict[str, object], path: Path) -> Config:
     # Upgraded in memory, so `save` writes the current schema: an older number beside
     # a key it never had would have an older LePika call that key unknown instead of
     # saying to upgrade. Read at call time, not from the dataclass default.
-    return Config(**{**raw, "schema_version": SCHEMA_VERSION})  # type: ignore[arg-type]
+    # A TOML array arrives as a list; the frozen Config holds it as a tuple.
+    values = {k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()}
+    return Config(**{**values, "schema_version": SCHEMA_VERSION})  # type: ignore[arg-type]
 
 
 def load() -> Config:

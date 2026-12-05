@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import health, log, offline_models, ollama, openwebui
+from lepika import health, log, offline_models, ollama, ollama_cloud, openwebui
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -48,6 +48,10 @@ class ExpressBackend:
         log.get_logger().info("stack.up", mode="express", engine_managed=cfg.engine_managed)
         if after_engine is not None:
             after_engine()
+        if cfg.engine_managed:
+            # After the hook, which is where the wizard saves the config a "no" is
+            # remembered in; before the UI, so the question is not lost behind its start.
+            ollama_cloud.offer(info, cfg, sys=self.sys, ui=self.ui)
         if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
             self.ui.say("Restarted OpenWebUI to apply privacy settings.")
         # Never downloaded here: a start must work with the network off, and chat

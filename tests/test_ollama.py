@@ -1165,3 +1165,27 @@ def test_desktop_app_running_is_bounded_by_a_timeout(os_name: str) -> None:
     machine = FakeSystem()
     ollama.desktop_app_running(os_name, sys=machine)
     assert machine.ran_kwargs[0]["timeout"] == 20
+
+
+@pytest.mark.parametrize(
+    ("codes", "state", "expected"),
+    [
+        ({}, "enabled\n", (True, True)),
+        ({"systemctl is-enabled": 1, "systemctl is-active": 3}, "disabled\n", (False, False)),
+        ({"systemctl is-enabled": 1}, "", None),  # a refused bus prints no state
+    ],
+)
+def test_unit_state_is_public_for_other_modules(
+    codes: dict[str, int], state: str, expected: tuple[bool, bool] | None
+) -> None:
+    fake = FakeSystem(
+        which={"systemctl": "/usr/bin/systemctl"},
+        stdout={"systemctl is-enabled": state},
+        codes=codes,
+    )
+    assert ollama.unit_state(sys=fake) == expected
+    assert not hasattr(ollama, "_unit_state")
+
+
+def test_unit_state_without_systemd_is_unknown() -> None:
+    assert ollama.unit_state(sys=FakeSystem()) is None

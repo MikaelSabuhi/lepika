@@ -249,9 +249,15 @@ def test_seed_copies_the_files_behind_the_cache_symlinks(
 
 
 def _express_machine(*, installed: bool, **kwargs: Any) -> FakeSystem:
-    """A machine whose OpenWebUI is down until started, then answers."""
+    """A machine whose OpenWebUI is down until started, then answers, beside an Ollama
+    whose cloud calls are already off."""
     sys = FakeSystem(stdout=dict(_INSTALLED) if installed else {}, **kwargs)
-    sys.urls = routes({_HEALTH: [OSError("down"), FakeResponse()]})
+    sys.urls = routes(
+        {
+            _HEALTH: [OSError("down"), FakeResponse()],
+            "http://127.0.0.1:11434/api/status": FakeResponse(b'{"cloud":{"disabled":true}}'),
+        }
+    )
     return sys
 
 

@@ -8,7 +8,40 @@ LePika forces to keep the rest at home.
 
 Every process LePika starts takes its environment from one table,
 [`src/lepika/privacy.py`](https://github.com/MikaelSabuhi/lepika/blob/main/src/lepika/privacy.py).
-This page explains that table. It covers Express mode's OpenWebUI for now.
+This page explains that table. It covers Express mode's Ollama and OpenWebUI for now.
+
+## Ollama (Express mode)
+
+Ollama contacts ollama.com every few hours for its cloud features (cloud model
+suggestions among them). It turns that off when either of two things says so: the
+`OLLAMA_NO_CLOUD` environment variable, or `"disable_ollama_cloud": true` in
+`server.json`, in the `.ollama` folder of the home directory of whoever runs the
+Ollama server (`envconfig/config.go`). Either way, `lepika doctor` shows whether it is
+off.
+
+**The Ollama LePika starts** runs with `OLLAMA_NO_CLOUD=1`, from the same table as
+every other process, so its cloud calls are off from its first start.
+
+**An Ollama you already run** (the desktop app, a `brew services` Ollama, the Linux
+`ollama.service`, or your own `ollama serve`) keeps its own environment, so LePika
+uses it as it is and asks once, on `lepika up` from a terminal: "Turn that off?" Enter
+means yes, and LePika adds `"disable_ollama_cloud": true` to that Ollama's
+`server.json`, keeping everything else in the file:
+
+| Ollama | File |
+| --- | --- |
+| The desktop app, a brew service, your own `ollama serve` | `~/.ollama/server.json` |
+| The Linux `ollama.service` (runs as the `ollama` user) | `/usr/share/ollama/.ollama/server.json`, written with `sudo` |
+
+Ollama reads the file when it starts, so the change takes effect when that Ollama
+next restarts; until then `lepika up` says so in one line. A "no" is remembered, in
+`ollama_cloud_declined` in `~/.lepika/config.toml`, and that Ollama is not asked
+again. Without a terminal (a script, cron, CI) nothing is asked and nothing is
+changed. An engine you `lepika connect` to is never touched.
+
+**The desktop app** (macOS and Windows) also checks ollama.com for updates every
+hour, and that check can't be turned off. The only way to stop it is to quit the app
+and turn off "Open at login". `lepika doctor` lists the app while it runs.
 
 ## OpenWebUI (Express mode)
 

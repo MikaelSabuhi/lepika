@@ -27,7 +27,7 @@ yourself and chose to leave as it is still makes its own calls; see
 | Any Server-mode `lepika up` (or other start of the stack) that finds an image missing: the first one, a profile you just turned on, an image you removed or pinned anew | ghcr.io (OpenWebUI), Docker Hub (Ollama, vLLM, Caddy), unless `.env` pins images from elsewhere | Only the container images not on the machine yet |
 | Any Server-mode `lepika up` (or `lepika update`) whose OpenWebUI container lacks the models behind document uploads and voice input | huggingface.co, anonymously, from inside the container | Those three models ([below](#server-mode)) |
 | Adding a model | Ollama's registry (an Ollama tag), or huggingface.co (an `hf.co/…` or `<org>/<repo>` ref) | The model you picked; for an `hf.co/…` repo without a tag, first its list of builds |
-| The first full-weight import on Linux or Windows | ollama.com | Ollama's MLX engine bundle |
+| The first full-weight import on Linux or Windows | ollama.com; for LePika's own Windows build, github.com (Ollama's releases) | Ollama's MLX engine bundle; for LePika's own build, the one of the release it runs, checked against that release's SHA-256 sums |
 | Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, which may ask about huggingface_hub on any run; uv's own Python download if it has no Python 3.12 yet | huggingface_hub |
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
@@ -53,7 +53,7 @@ Every download tells its host your IP address and what you downloaded. Beyond th
   Python and uv versions. Downloads made through huggingface_hub — the `hf` CLI, the
   Server-mode download of OpenWebUI's models, and vLLM — name at least the
   huggingface_hub and Python versions. curl
-  (the Linux install script and MLX bundle), PowerShell (the Windows MLX bundle),
+  (the Linux install script and MLX bundle), PowerShell (the MLX bundle for a Windows Ollama LePika didn't install),
   Ollama, Docker and Homebrew each send theirs.
 
 ## Your Hugging Face token

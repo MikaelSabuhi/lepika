@@ -384,6 +384,11 @@ def install_windows(
     there before. `before_swap` runs just before that, when only the swap is left.
     Anonymous: nothing of the user's goes with these downloads.
     """
+    # An interrupted update may have left the only build moved aside, and the temp
+    # zips of a download cut short: the first goes back, the rest go.
+    mlx.recover_swap()
+    for orphan in ollama_dir().parent.glob(".ollama-*.zip"):
+        orphan.unlink(missing_ok=True)
     assets = _windows_assets(info)
     if not version:
         version = latest_release(assets[0], sys=sys) or ""
@@ -420,6 +425,32 @@ def install_windows(
     finally:
         shutil.rmtree(staging, ignore_errors=True)
     log.get_logger().info("ollama.install.windows", version=version, assets=assets)
+
+
+def install_mlx_bundle(into: Path, *, sys: System) -> None:
+    """Unpack the MLX engine of the release LePika's own Windows build runs into `into`,
+    downloaded and verified the way the build itself was (`install_windows`)."""
+    found = _RELEASE.fullmatch(ollama_binary_version(sys=sys) or "")
+    if found is None:
+        raise FriendlyError(
+            "LePika couldn't read which Ollama release it installed, so it can't fetch "
+            "the MLX engine that matches it.",
+            "Run `lepika update`, then try again.",
+        )
+    version = found.group(0).removeprefix("v")
+    digest = release_checksums(version, sys=sys).get(_MLX_ASSET)
+    if digest is None:
+        raise FriendlyError(
+            f"Ollama {version} publishes no checksum for {_MLX_ASSET}, so it was not installed.",
+            f"Try again later; if it keeps happening, report it at {ISSUES_URL}.",
+        )
+    archive = _download(
+        f"{_RELEASES}/download/v{version}/{_MLX_ASSET}", _MLX_ASSET, digest, sys=sys
+    )
+    try:
+        _unpack(archive, into)
+    finally:
+        archive.unlink(missing_ok=True)
 
 
 def ollama_env(context_length: int, environ: Mapping[str, str]) -> dict[str, str]:
@@ -818,7 +849,7 @@ def _release_behind(url: str, *, sys: System) -> str | None:
 def _own_windows_build(info: Machine, *, sys: System) -> bool:
     """Is the Ollama in use LePika's own Windows build? Only that one LePika updates
     there; a desktop app or PATH install is left to update the way it was installed."""
-    return info.os == "windows" and mlx.ollama_binary(sys=sys) != "ollama"
+    return info.os == "windows" and mlx.own_build(sys=sys)
 
 
 def _update_target(info: Machine, *, sys: System) -> tuple[str | None, bool]:
@@ -965,12 +996,14 @@ def _updates_itself(info: Machine, *, sys: System) -> str:
 
 def _restart_after_failed_swap(cfg: Config, *, sys: System) -> None:
     """Start the engine `lepika update` stopped. Never raises: the update's own failure
-    is on its way out, and a start that fails too is logged, not put in its place."""
+    is on its way out, and a start that fails too is logged, not put in its place. Any
+    failure: a refused file is an OSError, not a FriendlyError. Its type only, as its
+    text can name a path under the user's home."""
     try:
         start_ollama(context_length=cfg.context_length, sys=sys)
         health.wait_for(lambda: health.api_up(cfg.engine_url, sys=sys), 30, "Ollama API", sys=sys)
-    except FriendlyError as exc:
-        log.get_logger().warning("ollama.update.restart_failed", error=exc.problem)
+    except Exception as exc:
+        log.get_logger().warning("ollama.update.restart_failed", error=type(exc).__name__)
 
 
 def _update_ollama(

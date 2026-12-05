@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import http.client
 import re
+import shutil
+import stat
+import tempfile
 import urllib.parse
-from collections.abc import Mapping
+import urllib.request
+import zipfile
+from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 
-from lepika import engine, health, log, pids, privacy
+from lepika import engine, health, log, mlx, pids, privacy, ui
 from lepika.config import DEFAULT_CONTEXT_LENGTH, DEFAULT_ENGINE_URL, Config
 from lepika.detect import Machine
-from lepika.errors import CommandNotFound, FriendlyError
-from lepika.paths import lepika_home, logs_dir
-from lepika.system import System
+from lepika.errors import ISSUES_URL, CommandNotFound, FriendlyError
+from lepika.paths import lepika_home, logs_dir, ollama_dir
+from lepika.system import Response, System
 from lepika.updates import UpdateStep, changed
 
 # The official Linux installer, which both installs and upgrades in place. Downloaded
@@ -88,11 +94,27 @@ _RELEASE = re.compile(r"v?(\d+)\.(\d+)\.(\d+)(?:-rc\.?(\d+))?")
 # redirects to GitHub's "latest" alias and from there to the tagged release. Only those
 # two shapes are read; a redirect anywhere else is never asked.
 _RELEASE_ARCH = {"x86_64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
+_RELEASES = "https://github.com/ollama/ollama/releases"
 _LATEST_ALIAS = re.compile(r"https://github\.com/ollama/ollama/releases/latest/download/[^/?#]+")
 _TAGGED_DOWNLOAD = re.compile(
     r"https://github\.com/ollama/ollama/releases/download/v([^/?#]+)/[^/?#]+"
 )
 _PROBE_TIMEOUT = 5.0
+
+# Ollama's standalone Windows build, one zip per platform (Windows names x64 "AMD64").
+# It carries NVIDIA's CUDA runtime; AMD's ROCm runtime and the MLX engine are zips of
+# their own, unpacked into the same folder. Every asset of a release is listed in its
+# sha256sum.txt as `<sha256>  ./<asset>`.
+_WINDOWS_ARCH = {"amd64": "amd64", "x86_64": "amd64", "arm64": "arm64", "aarch64": "arm64"}
+_ROCM_ASSET = "ollama-windows-amd64-rocm.zip"
+_MLX_ASSET = "ollama-windows-amd64-mlx.zip"
+_CHECKSUM_LINE = re.compile(r"([0-9a-fA-F]{64})\s+\*?(?:\./)?(\S+)")
+_DOWNLOAD_TIMEOUT = 60.0  # per read: a stalled download fails instead of hanging
+_CHUNK = 1 << 20
+# A drive letter ("C:", "c:/") opens a member onto another root, as "/" does.
+_DRIVE = re.compile(r"[A-Za-z]:")
+# Between tries to move the old build aside: about 10 s in all (`_move_aside`).
+_SWAP_WAITS = (0.5, 1.0, 1.5, 2.0, 2.5, 2.5)
 
 
 def _as_root(*argv: str, sys: System) -> list[str]:
@@ -170,17 +192,229 @@ def install_ollama(info: Machine, *, sys: System) -> None:
             except (FriendlyError, OSError):
                 log.get_logger().warning("ollama.install.unit_disable_failed")
     else:  # windows
-        sys.run(
-            [
-                "winget",
-                "install",
-                "--id",
-                "Ollama.Ollama",
-                "-e",
-                "--accept-package-agreements",
-                "--accept-source-agreements",
-            ]
+        # Never the desktop app (winget's Ollama.Ollama): it starts at login and asks
+        # ollama.com for updates every hour, and nothing turns that off.
+        install_windows(info, sys=sys)
+
+
+def _windows_assets(info: Machine) -> list[str]:
+    """The release zips a Windows install unpacks, the Ollama build itself first."""
+    arch = _WINDOWS_ARCH.get(info.arch)
+    if arch is None:
+        raise FriendlyError(
+            f"Ollama publishes no Windows build for {info.arch}.",
+            "Install Ollama from https://ollama.com/download/windows, then run `lepika` again.",
         )
+    assets = [f"ollama-windows-{arch}.zip"]
+    if arch == "amd64":
+        # `detect` names no AMD GPU: one reads as "none", like Intel graphics and a
+        # CPU alone. The runtime ships separately, and without it an AMD GPU sits idle.
+        if info.gpu == "none":
+            assets.append(_ROCM_ASSET)
+        # An update replaces the whole folder: an MLX engine installed into it
+        # (`mlx.ensure_mlx`) comes along from the same release, or imported models stop loading.
+        if mlx.mlx_present(ollama_dir()):
+            assets.append(_MLX_ASSET)
+    return assets
+
+
+def _download_failed() -> FriendlyError:
+    return FriendlyError(
+        "Downloading Ollama from GitHub failed.",
+        "Check your internet connection and free disk space, then try again.",
+    )
+
+
+def release_checksums(version: str, *, sys: System) -> dict[str, str]:
+    """Release `version`'s published SHA-256 of each asset, by asset name."""
+    request = urllib.request.Request(f"{_RELEASES}/download/v{version}/sha256sum.txt")
+    try:
+        with sys.open_url(request, timeout=_DOWNLOAD_TIMEOUT) as response:
+            text = response.read().decode("utf-8", "replace")
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        raise _download_failed() from exc
+    found = (_CHECKSUM_LINE.fullmatch(line.strip()) for line in text.splitlines())
+    return {m.group(2): m.group(1).lower() for m in found if m is not None}
+
+
+def _content_length(response: Response) -> int | None:
+    value = response.getheader("Content-Length")
+    return int(value) if value and value.isdecimal() else None
+
+
+def _download(url: str, asset: str, digest: str, *, sys: System) -> Path:
+    """`url` streamed into a temp file beside `ollama_dir()`, hashed on the way; the file,
+    once its SHA-256 is `digest`. Nothing is left behind when it is not, or on failure."""
+    parent = ollama_dir().parent
+    sha256 = hashlib.sha256()
+    temp: Path | None = None
+
+    def discard() -> None:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+    try:
+        with sys.open_url(urllib.request.Request(url), timeout=_DOWNLOAD_TIMEOUT) as response:
+            size = _content_length(response)
+            # The zip and what unpacks from it, about as large again, both on this disk.
+            if size is not None and sys.disk_free(parent) < 2 * size:
+                raise FriendlyError(
+                    f"Installing Ollama needs about {2 * size / 1e9:.1f} GB free in {parent}.",
+                    "Free up some disk space, then try again.",
+                )
+            with (
+                tempfile.NamedTemporaryFile(
+                    dir=parent, prefix=".ollama-", suffix=".zip", delete=False
+                ) as handle,
+                ui.REAL.progress(f"Downloading {asset}") as report,
+            ):
+                temp = Path(handle.name)
+                done = 0
+                while chunk := response.read(_CHUNK):
+                    sha256.update(chunk)
+                    handle.write(chunk)
+                    done += len(chunk)
+                    report(done, size or done)
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        discard()
+        raise _download_failed() from exc
+    except BaseException:
+        # Ctrl-C included: a partial zip is never left behind.
+        discard()
+        raise
+    if temp is None or sha256.hexdigest() != digest:
+        discard()
+        log.get_logger().warning("ollama.install.checksum_mismatch", asset=asset)
+        raise FriendlyError(
+            f"The downloaded {asset} does not match the checksum Ollama published for it.",
+            f"Nothing was installed. Try again; if it keeps happening, report it at {ISSUES_URL}.",
+        )
+    return temp
+
+
+def _unsafe(member: zipfile.ZipInfo) -> bool:
+    """Would this member land outside the folder it is unpacked into, or be a link?"""
+    name = member.filename.replace("\\", "/")
+    return (
+        name.startswith("/")
+        or _DRIVE.match(name) is not None
+        or ".." in name.split("/")
+        or stat.S_ISLNK(member.external_attr >> 16)
+    )
+
+
+def _unpack(archive: Path, into: Path) -> None:
+    """Unpack `archive` into `into`, refusing it whole if any member is unsafe."""
+    try:
+        with zipfile.ZipFile(archive) as zipped:
+            members = zipped.infolist()
+            bad = next((m.filename for m in members if _unsafe(m)), None)
+            if bad is not None:
+                log.get_logger().warning("ollama.install.unsafe_member", member=bad)
+                raise FriendlyError(
+                    "Ollama's download holds a file that would be written outside its "
+                    "folder, so nothing was installed.",
+                    f"Report it at {ISSUES_URL}.",
+                )
+            zipped.extractall(into)
+    except zipfile.BadZipFile as exc:
+        raise FriendlyError(
+            f"Ollama's download {archive.name} is not a zip archive LePika can read.",
+            "Nothing was installed. Try again.",
+        ) from exc
+    except OSError as exc:
+        raise FriendlyError(
+            "Unpacking Ollama failed.", "Free up some disk space, then try again."
+        ) from exc
+
+
+def _move_aside(target: Path, old: Path, *, sys: System) -> None:
+    """Rename `target` to `old`, retried for about 10 s. Windows lets go of a stopped
+    ollama.exe's files (and its runners') a moment after the API stops answering, and
+    a virus scanner can hold freshly written files briefly: one refusal is not final."""
+    for wait in (*_SWAP_WAITS, None):
+        try:
+            target.rename(old)
+            return
+        except OSError:
+            if wait is None:
+                raise
+            sys.sleep(wait)
+
+
+def _swap_in(staging: Path, target: Path, *, sys: System) -> None:
+    """Make `staging` the new `target`; the old one is kept until that has worked."""
+    old = target.with_name("ollama.old")
+    shutil.rmtree(old, ignore_errors=True)
+    try:
+        if target.exists():
+            _move_aside(target, old, sys=sys)
+        try:
+            staging.rename(target)
+        except OSError:
+            if old.exists() and not target.exists():
+                old.rename(target)
+            raise
+    except OSError as exc:
+        raise FriendlyError(
+            f"Ollama in {target} is in use, so it could not be replaced.",
+            "Quit every running ollama.exe (Task Manager), then try again.",
+        ) from exc
+    shutil.rmtree(old, ignore_errors=True)
+
+
+def install_windows(
+    info: Machine,
+    version: str = "",
+    *,
+    sys: System,
+    before_swap: Callable[[], None] | None = None,
+) -> None:
+    """Install Ollama's standalone Windows build into `ollama_dir()`, or replace it.
+
+    `version` is the release to install; empty, the latest is resolved once, and every
+    zip and the checksum file come from that same tag, so they always match. Each zip
+    is verified before it is unpacked, all into a staging folder that replaces
+    `ollama_dir()` only once complete: a failed or interrupted install leaves what was
+    there before. `before_swap` runs just before that, when only the swap is left.
+    Anonymous: nothing of the user's goes with these downloads.
+    """
+    assets = _windows_assets(info)
+    if not version:
+        version = latest_release(assets[0], sys=sys) or ""
+        if not version:
+            raise FriendlyError(
+                "Could not find Ollama's latest release on GitHub.",
+                "Check your internet connection, then try again.",
+            )
+    checksums = release_checksums(version, sys=sys)
+    target = ollama_dir()
+    staging = target.with_name("ollama.staging")
+    shutil.rmtree(staging, ignore_errors=True)
+    try:
+        for asset in assets:
+            digest = checksums.get(asset)
+            if digest is None:
+                raise FriendlyError(
+                    f"Ollama {version} publishes no checksum for {asset}, so it was not installed.",
+                    f"Try again later; if it keeps happening, report it at {ISSUES_URL}.",
+                )
+            archive = _download(f"{_RELEASES}/download/v{version}/{asset}", asset, digest, sys=sys)
+            try:
+                _unpack(archive, staging)
+            finally:
+                archive.unlink(missing_ok=True)
+        if not (staging / "ollama.exe").is_file():
+            raise FriendlyError(
+                f"Ollama {version}'s Windows download holds no ollama.exe.",
+                f"Report it at {ISSUES_URL}.",
+            )
+        if before_swap is not None:
+            before_swap()
+        _swap_in(staging, target, sys=sys)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    log.get_logger().info("ollama.install.windows", version=version, assets=assets)
 
 
 def ollama_env(context_length: int, environ: Mapping[str, str]) -> dict[str, str]:
@@ -200,7 +434,9 @@ def ollama_env(context_length: int, environ: Mapping[str, str]) -> dict[str, str
 def start_ollama(context_length: int = DEFAULT_CONTEXT_LENGTH, *, sys: System) -> None:
     env = ollama_env(context_length, sys.environ)
     try:
-        pid = sys.spawn(["ollama", "serve"], env=env, log=logs_dir() / "ollama.log")
+        pid = sys.spawn(
+            [mlx.ollama_binary(sys=sys), "serve"], env=env, log=logs_dir() / "ollama.log"
+        )
     except CommandNotFound as exc:
         raise FriendlyError(
             "Ollama is installed but not on your PATH yet.",
@@ -355,7 +591,7 @@ def ensure_ollama(
     def answering() -> bool:
         return health.api_up(url, sys=sys)
 
-    if sys.which("ollama") is None:
+    if mlx.ollama_path(sys=sys) is None:
         install_ollama(info, sys=sys)
     for_privacy = False
     if answering():
@@ -425,13 +661,13 @@ def context_note(info: Machine, cfg: Config, *, sys: System) -> str | None:
 
 
 def ollama_binary_version(*, sys: System) -> str | None:
-    """The version of the `ollama` binary on PATH, whether or not an engine is running.
+    """The version of the `ollama` binary LePika runs, whether or not an engine is running.
 
     With an engine up it prints `ollama version is X`; without one, a warning ending
     `client version is X`. Both name the binary, which is the one this asks about.
     """
     try:
-        result = sys.run(["ollama", "--version"], check=False, log=False)
+        result = sys.run([mlx.ollama_binary(sys=sys), "--version"], check=False, log=False)
     except FriendlyError:
         return None
     found = _OLLAMA_VERSION.findall(f"{result.stdout or ''}\n{result.stderr or ''}")
@@ -528,43 +764,67 @@ def latest_linux_release(arch: str, *, sys: System) -> str | None:
     unknown answer means the installer runs, as it always did.
     """
 
-    def unknown(reason: str, host: str | None) -> None:
-        # The host only: a redirect elsewhere can carry a session in its query.
-        log.get_logger().info("ollama.update.latest_unknown", reason=reason, host=host)
-
     archive = _RELEASE_ARCH.get(arch)
     if archive is None:
-        unknown("arch", None)
+        _latest_unknown("arch", None)
         return None
-    url = f"https://ollama.com/download/ollama-linux-{archive}.tar.zst"
+    return _release_behind(f"https://ollama.com/download/ollama-linux-{archive}.tar.zst", sys=sys)
+
+
+def latest_release(asset: str, *, sys: System) -> str | None:
+    """The latest release of Ollama's `asset`, read from GitHub's `latest` alias for
+    it, or None; as `latest_linux_release`, the redirect is read and never followed."""
+    return _release_behind(f"{_RELEASES}/latest/download/{asset}", sys=sys)
+
+
+def _latest_unknown(reason: str, host: str | None) -> None:
+    # The host only: a redirect elsewhere can carry a session in its query.
+    log.get_logger().info("ollama.update.latest_unknown", reason=reason, host=host)
+
+
+def _release_behind(url: str, *, sys: System) -> str | None:
+    """The release tag a download `url` redirects to, through at most GitHub's
+    `latest` alias; None, logged, for any other answer. Never raises."""
     for _hop in range(2):
         host = _host(url)
         try:
             location = sys.head_location(url, timeout=_PROBE_TIMEOUT)
         except (OSError, http.client.HTTPException, ValueError) as exc:
-            unknown(type(exc).__name__, host)
+            _latest_unknown(type(exc).__name__, host)
             return None
         if location is None:
-            unknown("no_redirect", host)
+            _latest_unknown("no_redirect", host)
             return None
         tagged = _TAGGED_DOWNLOAD.fullmatch(location)
         if tagged is not None:
             version = tagged.group(1)
             if _RELEASE.fullmatch(version) is None:
-                unknown("unreadable_version", _host(location))
+                _latest_unknown("unreadable_version", _host(location))
                 return None
             return version
         if _LATEST_ALIAS.fullmatch(location) is None:
-            unknown("unexpected_redirect", _host(location))
+            _latest_unknown("unexpected_redirect", _host(location))
             return None
         url = location
-    unknown("too_many_redirects", _host(url))
+    _latest_unknown("too_many_redirects", _host(url))
     return None
 
 
+def _own_windows_build(info: Machine, *, sys: System) -> bool:
+    """Is the Ollama in use LePika's own Windows build? Only that one LePika updates
+    itself there; a desktop app or PATH install goes through winget as before."""
+    return info.os == "windows" and mlx.ollama_binary(sys=sys) != "ollama"
+
+
 def _update_target(info: Machine, *, sys: System) -> tuple[str | None, bool]:
-    """The release `lepika update` aims for on Linux, or None when it cannot say; and
-    whether Ollama was asked, so only an unanswered question is reported."""
+    """The release `lepika update` aims for on Linux and for LePika's own Windows
+    build, or None when it cannot say; and whether Ollama was asked, so only an
+    unanswered question is reported."""
+    if info.os == "windows":
+        arch = _WINDOWS_ARCH.get(info.arch)
+        if arch is None:
+            return None, False
+        return latest_release(f"ollama-windows-{arch}.zip", sys=sys), True
     # The install script reads both from the environment; a user who set them chose
     # the release, so nothing is asked. Nor for an arch Ollama ships no archive for.
     pinned = sys.environ.get("OLLAMA_VERSION")
@@ -582,6 +842,7 @@ def upgrade_ollama(
     version: str = "",
     unit: tuple[bool, bool] | None = None,
     sys: System,
+    before_swap: Callable[[], None] | None = None,
 ) -> None:
     """Upgrade the native Ollama in place, each OS through its own package manager.
 
@@ -590,6 +851,8 @@ def upgrade_ollama(
     `version` pins the release the script installs there; empty, it takes the latest.
     `unit` is the unit's (enabled, active) as read before (`unit_state`), None when
     systemd could not say: it decides whether the unit gets `UNIT_DROPIN_SCRIPT`.
+    LePika's own Windows build is downloaded again (`install_windows`, which runs
+    `before_swap`); any other Windows Ollama goes through winget.
     """
     if info.os == "macos":
         # No Homebrew means the Ollama.app installer, which updates itself.
@@ -620,7 +883,9 @@ def upgrade_ollama(
                 "Ollama upgrade failed.",
                 "See https://ollama.com/download/linux for manual install steps.",
             )
-    else:  # windows
+    elif _own_windows_build(info, sys=sys):
+        install_windows(info, version, sys=sys, before_swap=before_swap)
+    else:  # windows: the desktop app, or an install of the user's own
         result = sys.run(
             [
                 "winget",
@@ -649,9 +914,10 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     target: str | None = None
     asked = False
     due = True
-    if info.os == "linux":
+    if info.os == "linux" or _own_windows_build(info, sys=sys):
         # The script downloads Ollama in full (1-2 GB) and asks for sudo every time
-        # it runs, so it runs only for a newer release, or when that is unknown.
+        # it runs, and LePika's own Windows build is a 1.7 GB download: either runs
+        # only for a newer release, or when that is unknown.
         target, asked = _update_target(info, sys=sys)
         due = release_due(before, target)
         if not due:
@@ -695,6 +961,16 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     return steps
 
 
+def _restart_after_failed_swap(cfg: Config, *, sys: System) -> None:
+    """Start the engine `lepika update` stopped. Never raises: the update's own failure
+    is on its way out, and a start that fails too is logged, not put in its place."""
+    try:
+        start_ollama(context_length=cfg.context_length, sys=sys)
+        health.wait_for(lambda: health.api_up(cfg.engine_url, sys=sys), 30, "Ollama API", sys=sys)
+    except FriendlyError as exc:
+        log.get_logger().warning("ollama.update.restart_failed", error=exc.problem)
+
+
 def _update_ollama(
     info: Machine,
     cfg: Config,
@@ -730,11 +1006,23 @@ def _update_ollama(
     # Decided before anything changes: the upgrade may stop the process, and then
     # the pid file can no longer be vouched for by a running Ollama.
     ours_and_up = answering() and _ours(info.os, sys=sys)
+    released = False
+
+    def release_engine() -> None:
+        """Windows cannot replace a folder whose ollama.exe runs. Stopped only once the
+        new build is downloaded and verified, and started again below, like an engine
+        an installer stopped."""
+        nonlocal released
+        if ours_and_up:
+            released = stop_ollama(
+                info.os, cfg.engine_url, key=cfg.engine_key, rerun="lepika update", sys=sys
+            )
+
     failure: FriendlyError | None = None
     restored = True
     if upgrade:
         try:
-            upgrade_ollama(info, version=version, unit=unit, sys=sys)
+            upgrade_ollama(info, version=version, unit=unit, sys=sys, before_swap=release_engine)
         except FriendlyError as exc:
             failure = exc
         finally:
@@ -747,6 +1035,10 @@ def _update_ollama(
         # happened: the script aborts on its optional systemd steps with the new
         # engine already in place — the same rule `install_ollama` follows.
         if info.os != "linux" or after == before:
+            if released:
+                # Stopped for a swap that never happened: the old build is still whole,
+                # so the engine runs again from it and only the update has failed.
+                _restart_after_failed_swap(cfg, sys=sys)
             raise failure
         log.get_logger().warning("ollama.update.optional_step_failed")
     if ours_and_up:

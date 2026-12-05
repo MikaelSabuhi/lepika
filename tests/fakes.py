@@ -40,11 +40,13 @@ def _no_url(request: urllib.request.Request) -> Response:
 
 
 class FakeResponse:
-    """What `open_url` hands back: a body read whole or line by line, and a status.
+    """What `open_url` hands back: a body read whole, in chunks or line by line, a
+    status and headers.
 
     `body` as bytes is split after each newline when iterated, as an HTTP response
     is; as a list, each item is one line. `fails` is raised once the lines run out —
     a read timeout or a dropped connection, long after the request succeeded.
+    `headers` answers `getheader`, by exact name.
     """
 
     def __init__(
@@ -53,16 +55,29 @@ class FakeResponse:
         *,
         status: int = 200,
         fails: BaseException | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> None:
         self.lines = list(io.BytesIO(body)) if isinstance(body, bytes) else list(body)
         self.status = status
         self.fails = fails
+        self.headers = dict(headers or {})
         self.closed = False
+        self._read = 0
 
-    def read(self) -> bytes:
-        if self.fails is not None:
+    def read(self, amt: int | None = None) -> bytes:
+        body = b"".join(self.lines)
+        if amt is None:
+            if self.fails is not None:
+                raise self.fails
+            return body
+        chunk = body[self._read : self._read + amt]
+        self._read += len(chunk)
+        if not chunk and self.fails is not None:
             raise self.fails
-        return b"".join(self.lines)
+        return chunk
+
+    def getheader(self, name: str) -> str | None:
+        return self.headers.get(name)
 
     def __iter__(self) -> Iterator[bytes]:
         yield from self.lines

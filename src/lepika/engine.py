@@ -14,7 +14,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
-from lepika import log, privacy
+from lepika import log, mlx, privacy
 from lepika.errors import FriendlyError
 from lepika.models import ModelRef
 from lepika.system import Response, System
@@ -518,7 +518,9 @@ def retemplate(
     with tempfile.TemporaryDirectory(prefix="lepika-retemplate-") as tmp:
         modelfile = Path(tmp) / "Modelfile"
         modelfile.write_text(f'FROM {name}\nTEMPLATE """{template}"""\n', encoding="utf-8")
-        code, tail = sys.stream(["ollama", "create", name], env=env, cwd=Path(tmp))
+        code, tail = sys.stream(
+            [mlx.ollama_binary(sys=sys), "create", name], env=env, cwd=Path(tmp)
+        )
     logger = log.get_logger()
     if code != 0:
         logger.warning("engine.retemplate", model=name, result=tail)
@@ -636,7 +638,7 @@ def import_model(
     env = privacy.base_env("ollama", sys.environ)
     env["OLLAMA_HOST"] = url  # the CLI talks to the engine LePika manages, not a default
     logger = log.get_logger()
-    argv = ["ollama", "create", name, "--experimental"]
+    argv = [mlx.ollama_binary(sys=sys), "create", name, "--experimental"]
     if quant is not None:
         argv += ["-q", quant]
     with _staged(source, owned) as cwd:

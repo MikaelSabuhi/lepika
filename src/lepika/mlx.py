@@ -9,6 +9,7 @@ from pathlib import Path
 from lepika import log
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
+from lepika.paths import ollama_dir
 from lepika.system import System
 
 MLX_BUNDLE = {
@@ -18,13 +19,43 @@ MLX_BUNDLE = {
 _CUDA_VERSION = re.compile(r"CUDA Version:\s*(\d+)")
 
 
+def _standalone(*, sys: System) -> str | None:
+    """LePika's own Ollama on Windows (`ollama.install_windows`), when it is there."""
+    exe = ollama_dir() / "ollama.exe"
+    return str(exe) if sys.platform() == "win32" and exe.is_file() else None
+
+
+def ollama_path(*, sys: System) -> str | None:
+    """The Ollama binary this machine runs, or None when there is none.
+
+    The one on PATH comes first: an Ollama desktop app, a package manager's or the
+    user's own install stays the one LePika uses. Only without one does LePika's own
+    standalone build count, which is never on PATH.
+    """
+    return sys.which("ollama") or _standalone(sys=sys)
+
+
+def ollama_binary(*, sys: System) -> str:
+    """The program every `ollama` command LePika runs starts with.
+
+    The bare name while PATH has one, found by the OS exactly as before; the full path
+    of LePika's own build otherwise. Without either it stays the bare name, so a
+    launch fails as "not installed" the way it always has.
+    """
+    if sys.which("ollama") is not None:
+        return "ollama"
+    return _standalone(sys=sys) or "ollama"
+
+
 def ollama_install_dir(os_name: str, *, sys: System) -> Path | None:
     """Where Ollama's `lib/ollama` lives: derived from the binary, as install.sh does.
 
     Linux: `/usr/local/bin/ollama` → `/usr/local` (`OLLAMA_INSTALL_DIR=$(dirname $BINDIR)`).
-    Windows: `ollama.exe` sits next to `lib\\ollama` in `%LOCALAPPDATA%\\Programs\\Ollama`.
+    Windows: `ollama.exe` sits next to `lib\\ollama`, in `%LOCALAPPDATA%\\Programs\\Ollama`
+    for the desktop app and in `ollama_dir()` for LePika's own build — so the MLX
+    bundle lands beside whichever one runs.
     """
-    exe = sys.which("ollama")
+    exe = ollama_path(sys=sys)
     if exe is None:
         return None
     binary = Path(exe).resolve()

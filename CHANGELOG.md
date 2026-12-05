@@ -115,6 +115,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   braces is refused. `lepika expose` prints the connect line without the key, and the
   key on its own line.
 - `lepika expose` now works with a remote engine that has its own key.
+- On Windows, LePika installs Ollama's standalone build instead of the desktop app, so
+  nothing checks ollama.com for updates in the background.
 
 ### Security
 

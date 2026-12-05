@@ -155,6 +155,30 @@ def test_refresh_failure_is_a_note_not_an_error(answer: Any) -> None:
     assert [m.ref for m in models.load_curated(sys=FakeSystem())] == ["cached:1b"]
 
 
+def test_a_model_list_that_cant_be_saved_is_a_note_not_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def full_disk(path: Any, text: str) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(models, "write_private", full_disk)
+    step = models.refresh_curated(sys=_serving(_CACHED))
+    assert (step.component, step.outcome) == ("Model list", "note")
+    assert "keeping the list you have" in step.detail
+    logged = (paths.logs_dir() / log.LOG_FILE).read_text(encoding="utf-8")
+    assert "models.cache_unsaved" in logged
+    assert "No space left" not in logged
+
+
+def test_refresh_replaces_a_damaged_cache_even_with_the_shipped_list() -> None:
+    """A damaged copy left in place would be logged again on every wizard run."""
+    _cache("this is [not valid toml")
+    step = models.refresh_curated(sys=_serving(models._bundled_models_text()))
+    assert step.outcome == "upgraded"
+    cached = (paths.home_path() / "models.toml").read_text(encoding="utf-8")
+    assert models._parse_curated(cached) == models.load_curated(sys=FakeSystem())
+
+
 def test_refresh_asks_only_the_published_list() -> None:
     machine = _serving(_CACHED)
     models.refresh_curated(sys=machine)

@@ -170,11 +170,30 @@ def refresh_curated(*, sys: System) -> UpdateStep:
             "the published list isn't one this LePika reads — keeping the list you have; "
             "upgrading LePika fixes this",
         )
-    if fetched == load_curated(sys=sys):
+    if fetched == _kept_list():
         return UpdateStep("Model list", "current")
-    paths.lepika_home()  # created only now that there is something to keep
-    write_private(_cached_models_path(), text)
+    try:
+        paths.lepika_home()  # created only now that there is something to keep
+        write_private(_cached_models_path(), text)
+    except OSError as exc:
+        # The engine and the UI were upgraded before this: failing `update` here would
+        # hide what they did. The error's type only — its text names the path.
+        log.get_logger().warning("models.cache_unsaved", reason=type(exc).__name__)
+        return UpdateStep("Model list", "note", "couldn't save it — keeping the list you have")
     return UpdateStep("Model list", "upgraded", f"{len(fetched)} models")
+
+
+def _kept_list() -> list[CuratedModel] | None:
+    """What a refresh compares against: the saved copy, else the shipped one. None when
+    the saved copy is damaged, so the fetched list replaces it even if it matches the
+    shipped one — left in place, it would be logged on every wizard run."""
+    cached = _cached_models_path()
+    if not cached.is_file():
+        return _parse_curated(_bundled_models_text())
+    try:
+        return _parse_curated(cached.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def fitting(candidates: list[CuratedModel], ram_gb: float) -> list[CuratedModel]:

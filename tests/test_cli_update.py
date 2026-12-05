@@ -204,6 +204,28 @@ def test_update_survives_an_unreachable_model_list() -> None:
     assert "Traceback" not in result.output
 
 
+def test_update_survives_a_model_list_that_cant_be_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine and the UI are already upgraded by then: their lines must still show."""
+
+    def read_only(path: Any, text: str) -> None:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(models, "write_private", read_only)
+    served = fakes.routes({models.CURATED_MODELS_URL: fakes.FakeResponse(_LIST.encode())})
+    engine = [UpdateStep("Ollama", "upgraded", "0.33.2 → 0.34.0")]
+    deps = fakes.deps(
+        sys=FakeSystem(urls=served),
+        machine=LINUX,
+        backends=Backends(express=FakeBackend(on_update=lambda info, cfg, **k: engine)),
+    )
+    result = runner.invoke(cli.app, ["update"], obj=deps)
+    assert result.exit_code == 0, result.output
+    assert "✓ Ollama: upgraded (0.33.2 → 0.34.0)" in result.output
+    assert "! Model list: couldn't save it" in result.output
+
+
 def test_down_gates_the_signal_on_the_configured_port(monkeypatch: pytest.MonkeyPatch) -> None:
     """`lepika down` must tell `stop_openwebui` which port proves the pid is ours."""
     info = detect.Machine(

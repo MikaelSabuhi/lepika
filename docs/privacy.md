@@ -296,7 +296,9 @@ for the huggingface_hub it downloads with. It goes online only to download your
 model: on its first start with that model, after a model switch, and on `lepika
 update`. As soon as it answers, LePika recreates it with `HF_HUB_OFFLINE=1`, from the
 copy in its volume, so it stays offline across reboots too; `vllm_cached_model` in
-`~/.lepika/config.toml` records which model that copy is.
+`~/.lepika/config.toml` records which model that copy is. If that volume is gone (a
+`docker system prune --volumes`, say), `lepika up` says so instead of starting vLLM,
+and forgets the copy: the next `lepika up` or `lepika update` downloads it again.
 
 It gets your Hugging Face token only for such an online start, and only when an
 anonymous check says the repo needs one (gated, private, or not visible without

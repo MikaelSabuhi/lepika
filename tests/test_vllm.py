@@ -461,9 +461,10 @@ def _add_vllm_model(monkeypatch: pytest.MonkeyPatch, machine: FakeSystem) -> Any
 
 
 def _vllm_box(vllm: Any, **kwargs: Any) -> FakeSystem:
-    """Docker sees the GPU and port 11434 is free; vLLM's health answers `vllm`."""
+    """Docker sees the GPU and port 11434 is free; vLLM's health answers `vllm`. The
+    volume vLLM keeps its downloads in exists."""
     return FakeSystem(
-        stdout={"docker info": '{"nvidia": {}}'},
+        stdout={"docker info": '{"nvidia": {}}', "docker volume ls": "lepika_hf-cache\n"},
         which=DOCKER,
         urls=routes(
             {
@@ -593,6 +594,85 @@ def test_an_offline_vllm_that_never_answers_says_to_run_update(isolated_home: Pa
     # Never retried online behind the user's back.
     assert len([c for c in machine.called if "up" in c]) == 1
     assert stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"] == "1"
+
+
+def test_an_offline_vllm_whose_volume_is_gone_fails_at_once(isolated_home: Path) -> None:
+    """`docker system prune --volumes`, then `lepika up`: no half-hour wait for a vLLM
+    that cannot start, and the next start goes online to download the model again."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    machine.stdout["docker volume ls"] = "lepika_openwebui\nlepika_ollama\n"
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert "gone" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    assert machine.called == []  # nothing pulled or started
+    assert machine.slept == []
+    assert config.load().vllm_cached_model == ""
+    assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "0"
+
+
+def test_an_unreadable_volume_list_is_no_reason_to_refuse(isolated_home: Path) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse(), codes={"docker volume ls": 1})
+    machine.stdout["docker volume ls"] = ""
+    assert _start_vllm(machine, cfg) == "1"
+    assert config.load().vllm_cached_model == REPO
+
+
+def _vllm_ps(*args: str) -> str:
+    """The compose command a vLLM start asks about its container with."""
+    base = server.compose_cmd(paths.stack_dir(), ["vllm"], gpu_overlay=True)
+    return " ".join([*base, "ps", *args])
+
+
+@pytest.mark.parametrize(
+    "states",
+    [["running 0", "restarting 1"], ["running 0", "running 1"], ["running 0", "exited 0"]],
+    ids=["restarting", "restarted", "exited"],
+)
+def test_an_offline_vllm_that_stops_fails_without_waiting_out_the_clock(
+    isolated_home: Path, states: list[str]
+) -> None:
+    """Offline with its weights gone, vLLM exits and its restart policy loops: say so as
+    soon as Docker shows it, not after half an hour."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(OSError("connection refused"))
+    machine.stdout[_vllm_ps("-a", "-q", "vllm")] = "c0ffee\n"
+    machine.stdout["docker inspect"] = states
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert "vLLM stopped" in exc.value.problem
+    assert "offline" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    assert len(machine.slept) < 5
+    inspected = [c for c in machine.ran if c[:2] == ["docker", "inspect"]]
+    assert inspected and all(c[-1] == "c0ffee" for c in inspected)
+
+
+def test_an_online_vllm_is_never_watched_for_restarts(isolated_home: Path) -> None:
+    """Downloading tens of GB: a restart there is not the missing-copy failure."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    machine = _vllm_box([OSError("connection refused")] * 3 + [FakeResponse()])
+    machine.stdout[_vllm_ps("-a", "-q", "vllm")] = "c0ffee\n"
+    machine.stdout["docker inspect"] = ["running 0", "restarting 1"]
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert machine.slept.count(1) == 3
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_an_offline_vllm_docker_cannot_describe_is_waited_for(isolated_home: Path) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box([OSError("connection refused")] * 3 + [FakeResponse()])
+    machine.stdout[_vllm_ps("-a", "-q", "vllm")] = "c0ffee\n"
+    machine.codes["docker inspect"] = 1
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert machine.slept.count(1) == 3
 
 
 def _vllm_timeline(machine: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> list[str]:

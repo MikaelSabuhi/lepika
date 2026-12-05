@@ -30,6 +30,11 @@ _TOOLKIT_URL = (
 # The weights are tens of GB and vLLM compiles a graph before it answers: minutes,
 # sometimes tens of them, on a first start.
 _VLLM_READY_SECONDS = 1800
+# The volume vLLM downloads into: compose names a project's volumes `<project>_<name>`,
+# and compose.yml names the project `lepika` and the volume `hf-cache`.
+_VLLM_VOLUME = "lepika_hf-cache"
+# Container states Docker reports for a process that is not running and won't by itself.
+_STOPPED = frozenset({"exited", "dead", "restarting"})
 
 # Written only when absent: these are yours to pin or fill in.
 PRESERVED_DEFAULTS = {
@@ -345,6 +350,49 @@ def _services_using(base: list[str], images: list[str], *, sys: System) -> list[
     return using
 
 
+def _volume_missing(name: str, *, sys: System) -> bool:
+    """Is Docker sure it holds no volume `name`? A listing it cannot give says nothing."""
+    try:
+        listed = sys.run(["docker", "volume", "ls", "-q"], check=False, log=False, timeout=30)
+    except FriendlyError:
+        return False
+    return listed.returncode == 0 and name not in str(listed.stdout or "").split()
+
+
+def _stop_watch(base: list[str], service: str, *, sys: System) -> Callable[[], bool]:
+    """A check of whether `service`'s container has stopped since now: exited, or
+    restarted by its restart policy. False whenever Docker cannot say."""
+    try:
+        listed = sys.run([*base, "ps", "-a", "-q", service], check=False, log=False, timeout=30)
+    except FriendlyError:
+        return lambda: False
+    ids = str(listed.stdout or "").split() if listed.returncode == 0 else []
+    if len(ids) != 1:
+        return lambda: False
+    inspect = ["docker", "inspect", "--format", "{{.State.Status}} {{.RestartCount}}", ids[0]]
+
+    def state() -> tuple[str, int] | None:
+        try:
+            found = sys.run(inspect, check=False, log=False, timeout=30)
+        except FriendlyError:
+            return None
+        parts = str(found.stdout or "").split()
+        if found.returncode != 0 or len(parts) != 2 or not parts[1].isdecimal():
+            return None
+        return parts[0], int(parts[1])
+
+    first = state()
+
+    def stopped() -> bool:
+        now = state()
+        if now is None:
+            return False
+        status, restarts = now
+        return status in _STOPPED or (first is not None and restarts > first[1])
+
+    return stopped
+
+
 def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
     """Download the models OpenWebUI's offline mode reads when its container lacks them;
     True when OpenWebUI was restarted to load them.
@@ -468,6 +516,20 @@ class ServerBackend:
                 "vLLM needs the GPU inside Docker, and Docker can't see it.",
                 f"Install the NVIDIA Container Toolkit: {_TOOLKIT_URL}",
             )
+        if (
+            "vllm" in active
+            and values["LEPIKA_VLLM_OFFLINE"] == "1"
+            and _volume_missing(_VLLM_VOLUME, sys=self.sys)
+        ):
+            # Offline, vLLM would start from a copy that is no longer there, exit, and
+            # be restarted by its policy until the readiness wait ran out. The record
+            # goes, so the next start is the online one that downloads the model again.
+            config.record_vllm_cached("")
+            raise FriendlyError(
+                f"vLLM starts offline, from its downloaded copy of {cfg.model}, and that "
+                "copy is gone (its Docker volume was removed).",
+                "`lepika update`, or `lepika up` again, starts vLLM online to download it again.",
+            )
         if "vllm" in active and values["LEPIKA_VLLM_OFFLINE"] == "0" and values["LEPIKA_HF_TOKEN"]:
             # vLLM is about to download from the Hub, and there is a token it could send:
             # it gets it only if the repo refuses an anonymous request. Asked at every
@@ -517,7 +579,7 @@ class ServerBackend:
                 "weights; watch with `lepika logs`."
             )
             offline = values["LEPIKA_VLLM_OFFLINE"] == "1"
-            self._wait_for_vllm(offline=offline)
+            self._wait_for_vllm(base, offline=offline)
             # Answering means the weights are in the volume: from here on it runs offline.
             config.record_vllm_cached(cfg.model)
             if not offline:
@@ -530,7 +592,7 @@ class ServerBackend:
                 self.ui.say("Restarting vLLM offline, from the downloaded copy…")
                 if self.sys.call([*base, "up", "-d", "--pull", "never", "vllm"]) != 0:
                     raise _compose_failed("up")
-                self._wait_for_vllm(offline=True)
+                self._wait_for_vllm(base, offline=True)
         else:
             if cfg.engine_managed:
                 health.wait_for(
@@ -556,15 +618,25 @@ class ServerBackend:
             )
         return health.webui_url(cfg.webui_port)
 
-    def _wait_for_vllm(self, *, offline: bool) -> None:
-        """Wait for vLLM to answer; one started offline that never does says the way back."""
+    def _wait_for_vllm(self, base: list[str], *, offline: bool) -> None:
+        """Wait for vLLM to answer; one started offline that never does, or stops, says
+        the way back.
+
+        Offline, a container that stops is the answer: vLLM exits at once without its
+        weights, and its restart policy would keep that going for the whole wait. Online
+        it may be downloading for half an hour, so only the clock counts.
+        """
+        stopped = _stop_watch(base, "vllm", sys=self.sys) if offline else (lambda: False)
+
+        def ready() -> bool:
+            if health.vllm_up(VLLM_URL, sys=self.sys):
+                return True
+            if stopped():
+                raise FriendlyError("vLLM stopped.", "Run `lepika logs` to see why.")
+            return False
+
         try:
-            health.wait_for(
-                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
-                _VLLM_READY_SECONDS,
-                "vLLM",
-                sys=self.sys,
-            )
+            health.wait_for(ready, _VLLM_READY_SECONDS, "vLLM", sys=self.sys)
         except FriendlyError as exc:
             if not offline:
                 raise

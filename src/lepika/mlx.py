@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
 from pathlib import Path
@@ -19,32 +20,84 @@ MLX_BUNDLE = {
 _CUDA_VERSION = re.compile(r"CUDA Version:\s*(\d+)")
 
 
+def recover_swap() -> None:
+    """Put back LePika's own build when an update moved it aside and could put neither
+    build in its place (`ollama._swap_in`): then only `ollama.old` holds it, and the
+    next swap would delete that. Never raises: a build left aside is no worse off."""
+    target = ollama_dir()
+    old = target.with_name("ollama.old")
+    if target.exists() or not (old / "ollama.exe").is_file():
+        return
+    try:
+        old.rename(target)
+    except OSError as exc:
+        log.get_logger().warning("ollama.install.recover_failed", error=type(exc).__name__)
+        return
+    log.get_logger().info("ollama.install.recovered")
+
+
 def _standalone(*, sys: System) -> str | None:
     """LePika's own Ollama on Windows (`ollama.install_windows`), when it is there."""
+    if sys.platform() != "win32":
+        return None
+    recover_swap()
     exe = ollama_dir() / "ollama.exe"
-    return str(exe) if sys.platform() == "win32" and exe.is_file() else None
+    return str(exe) if exe.is_file() else None
+
+
+def _desktop_dir(*, sys: System) -> Path | None:
+    """Where the Ollama desktop app installs on Windows (OllamaSetup.exe's default)."""
+    local = sys.environ.get("LOCALAPPDATA", "")
+    if sys.platform() != "win32" or not local:
+        return None
+    return Path(local) / "Programs" / "Ollama"
+
+
+def _desktop(*, sys: System) -> str | None:
+    """The desktop app's ollama.exe, when it is installed. OllamaSetup.exe puts it on
+    the PATH of shells opened after it ran, not of one already open."""
+    home = _desktop_dir(sys=sys)
+    exe = home / "ollama.exe" if home is not None else None
+    return str(exe) if exe is not None and exe.is_file() else None
 
 
 def ollama_path(*, sys: System) -> str | None:
     """The Ollama binary this machine runs, or None when there is none.
 
     The one on PATH comes first: an Ollama desktop app, a package manager's or the
-    user's own install stays the one LePika uses. Only without one does LePika's own
-    standalone build count, which is never on PATH.
+    user's own install stays the one LePika uses. Then the desktop app where it
+    installs, which a shell opened before it was installed has no PATH entry for. Only
+    without either does LePika's own standalone build count, which is never on PATH.
     """
-    return sys.which("ollama") or _standalone(sys=sys)
+    return sys.which("ollama") or _desktop(sys=sys) or _standalone(sys=sys)
+
+
+def desktop_build(*, sys: System) -> bool:
+    """Is the Ollama this machine runs the Windows desktop app's?"""
+    home = _desktop_dir(sys=sys)
+    exe = ollama_path(sys=sys)
+    if home is None or exe is None:
+        return False
+    # Windows paths compare without regard to case or slash direction.
+    return os.path.normcase(str(Path(exe).parent)) == os.path.normcase(str(home))
 
 
 def ollama_binary(*, sys: System) -> str:
     """The program every `ollama` command LePika runs starts with.
 
     The bare name while PATH has one, found by the OS exactly as before; the full path
-    of LePika's own build otherwise. Without either it stays the bare name, so a
-    launch fails as "not installed" the way it always has.
+    of the desktop app or of LePika's own build otherwise (`ollama_path`). Without any
+    it stays the bare name, so a launch fails as "not installed" the way it always has.
     """
     if sys.which("ollama") is not None:
         return "ollama"
-    return _standalone(sys=sys) or "ollama"
+    return _desktop(sys=sys) or _standalone(sys=sys) or "ollama"
+
+
+def own_build(*, sys: System) -> bool:
+    """Is the Ollama this machine runs LePika's own Windows build?"""
+    standalone = _standalone(sys=sys)
+    return standalone is not None and ollama_binary(sys=sys) == standalone
 
 
 def ollama_install_dir(os_name: str, *, sys: System) -> Path | None:
@@ -138,6 +191,16 @@ def ensure_mlx(info: Machine, *, sys: System) -> None:
             f"(yours reports {major or 'none'}).",
             "Update the driver from https://www.nvidia.com/drivers, then try again.",
         )
+    logger = log.get_logger()
+    if info.os == "windows" and own_build(sys=sys):
+        # LePika's own build: the bundle of the very release it runs, from that
+        # release's tag and checked against its published checksums, as the build itself
+        # was — not ollama.com's latest, which may be another release.
+        from lepika import ollama  # here, not at the top: ollama imports this module
+
+        ollama.install_mlx_bundle(install_dir, sys=sys)
+        _check_installed(install_dir, url)
+        return
     if info.os == "linux":
         if sys.which("zstd") is None:
             raise FriendlyError(
@@ -165,6 +228,8 @@ def ensure_mlx(info: Machine, *, sys: System) -> None:
         )
         cmd = ["sh", "-c", script]
     else:
+        # An Ollama LePika did not install (the desktop app): ollama.com's bundle, which
+        # LePika can't match to a release it never chose.
         # PowerShell quoting: inside single quotes only `'` is special, and doubling
         # it escapes it — so C:\Users\O'Brien survives as 'C:\Users\O''Brien'.
         dest = str(install_dir).replace("'", "''")
@@ -179,14 +244,25 @@ def ensure_mlx(info: Machine, *, sys: System) -> None:
         )
         cmd = ["powershell", "-NoProfile", "-Command", script]
     # Safe to hand a shell: the script and the URL are constants, and the one
-    # interpolated value — a path from `which`, never user input — is quoted for the
+    # interpolated value — the binary's folder, never user input — is quoted for the
     # shell it goes to (`shlex.quote` for sh, `'` doubled for PowerShell).
-    code = sys.call(cmd)
-    logger = log.get_logger()
-    if code != 0 or not mlx_present(install_dir):
+    if sys.call(cmd) != 0:
         logger.warning("engine.mlx_install", dir=str(install_dir), result="failed")
-        raise FriendlyError(
-            "Installing Ollama's MLX engine bundle failed.",
-            f"Extract {url} over {install_dir} yourself, then try again.",
-        )
+        raise _install_failed(url, install_dir)
+    _check_installed(install_dir, url)
+
+
+def _install_failed(url: str, install_dir: Path) -> FriendlyError:
+    return FriendlyError(
+        "Installing Ollama's MLX engine bundle failed.",
+        f"Extract {url} over {install_dir} yourself, then try again.",
+    )
+
+
+def _check_installed(install_dir: Path, url: str) -> None:
+    """An installer that reported success is believed only once the runner is there."""
+    logger = log.get_logger()
+    if not mlx_present(install_dir):
+        logger.warning("engine.mlx_install", dir=str(install_dir), result="failed")
+        raise _install_failed(url, install_dir)
     logger.info("engine.mlx_install", dir=str(install_dir), result="success")

@@ -96,6 +96,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Detecting the machine no longer probes the local Ollama port, so `down`, `update`,
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;
   the context-length note on `lepika up` follows `engine_url`.
+- Going back to 0.2.0 works, with two things to know. It ignores the settings this
+  release adds to `~/.lepika/config.toml` (`ollama_cloud_declined`,
+  `vllm_cached_model`) and drops them when it next saves, so after upgrading again
+  LePika may ask once more about a reused Ollama's cloud calls, and vLLM goes online
+  once to check its model. And in Server mode it doesn't read the `LEPIKA_` names in
+  `~/.lepika/stack/.env`: image pins and the Hugging Face token there need setting
+  again under its own names (`OLLAMA_IMAGE`, `HF_TOKEN`…).
 - LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
   change. On Windows, restart OpenWebUI yourself once after upgrading: `lepika down`,
   then `lepika up`.
@@ -111,7 +118,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names automatically, image pins included, by the first `lepika up`, `down` or
   `update`.
 - `lepika up` in Server mode no longer contacts image registries once the images are
-  present; vLLM starts offline once its model is cached.
+  present; vLLM starts offline once its model is cached. If its Docker volume was
+  removed, `lepika up` says so at once instead of waiting for vLLM, and the next start
+  downloads the model again.
 - `lepika connect <url>` asks for the engine's key, with typing hidden, when the engine
   needs one, so the key stays out of your shell history; scripts can set
   `LEPIKA_ENGINE_KEY` (`--key` still works). A key with spaces, quotes, backslashes or
@@ -119,7 +128,11 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   key on its own line.
 - `lepika expose` now works with a remote engine that has its own key.
 - On Windows, LePika installs Ollama's standalone build instead of the desktop app, so
-  nothing checks ollama.com for updates in the background.
+  nothing checks ollama.com for updates in the background. If you already have the
+  desktop app, you keep it: LePika uses it (`lepika doctor` shows a ✗ while it runs,
+  for its update check), and `lepika update` no longer runs winget over it, which
+  started the app's installer again; the app updates itself. Any other Ollama you
+  installed yourself is yours to update.
 
 ### Security
 
@@ -132,7 +145,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   redirect.
 - Ollama's cloud calls (model recommendations) are off for the engine LePika starts.
 - Hugging Face CLI telemetry and update checks are off.
-- Homebrew analytics are off for LePika's brew calls.
+- Homebrew analytics are off for LePika's brew calls. Installing and updating Ollama
+  through brew still reads Homebrew's current formula list, so `lepika update` keeps
+  finding newer Ollama releases.
 - Tokens exported in your shell no longer reach processes that don't need them.
 - ollama.log and openwebui.log are readable only by you.
 - In Express mode, OpenWebUI's telemetry, update check and OpenAI connection are off,

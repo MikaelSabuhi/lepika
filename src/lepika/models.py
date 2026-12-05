@@ -144,6 +144,10 @@ def load_curated(*, sys: System) -> list[CuratedModel]:
     return _parse_curated(_bundled_models_text())
 
 
+# The published list is a few KB; anything past this is not one.
+_MAX_LIST_BYTES = 1 << 20
+
+
 def refresh_curated(*, sys: System) -> UpdateStep:
     """Fetch the published list for `lepika update`, and keep it when it reads.
 
@@ -153,7 +157,10 @@ def refresh_curated(*, sys: System) -> UpdateStep:
     host = urllib.parse.urlsplit(CURATED_MODELS_URL).hostname
     try:
         request = urllib.request.Request(CURATED_MODELS_URL)
-        body = sys.open_url(request, timeout=5).read()
+        # Closed once read, and read no further than a list could be: a host that
+        # answers with something endless is not one to keep reading from.
+        with sys.open_url(request, timeout=5) as response:
+            body = response.read(_MAX_LIST_BYTES + 1)
     except Exception:
         return UpdateStep(
             "Model list",
@@ -161,6 +168,8 @@ def refresh_curated(*, sys: System) -> UpdateStep:
             f"couldn't fetch it from {host} — keeping the list you have; try again later",
         )
     try:
+        if len(body) > _MAX_LIST_BYTES:
+            raise ValueError("larger than any model list")
         text = body.decode("utf-8")
         fetched = _parse_curated(text)
     except (ValueError, TypeError):

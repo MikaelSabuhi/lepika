@@ -122,7 +122,8 @@ update checks are off, OpenWebUI's internet-only features (web search, code
 execution…) are off at every start, and the UI loads nothing from other sites, so an
 external image in an answer won't show. An Ollama you already run (the desktop app, a
 brew service, a systemd unit) is asked once about turning off its cloud calls; the
-desktop app's own update check can't be turned off — quit the app to stop it.
+desktop app's own update check can't be turned off — quit the app to stop it. The
+desktop app updates itself, so `lepika update` leaves it alone.
 [Everything, and how to check it yourself →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/privacy.md)
 
 ## Why not just use Ollama directly?

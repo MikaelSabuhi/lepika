@@ -327,6 +327,12 @@ def _keyed_engine(monkeypatch: pytest.MonkeyPatch, wants: str) -> list[str]:
     return probed
 
 
+def _succeeded(result: Any) -> None:
+    """Fail with the output, the key replaced, when the command did not succeed."""
+    succeeded = result.exit_code == 0
+    assert succeeded, result.output.replace(CANARY, "<key>")
+
+
 def _leaked(result: Any) -> bool:
     exc = result.exception
     text = result.output
@@ -345,7 +351,7 @@ def test_connect_asks_key_on_401(monkeypatch: pytest.MonkeyPatch, isolated_home:
     result = runner.invoke(
         cli.app, ["connect", "http://gpu-box:11435"], obj=fakes.deps(ui=face, machine=INFO)
     )
-    assert result.exit_code == 0, result.output
+    _succeeded(result)
     assert face.secret_prompts == ["API key for http://gpu-box:11435"]
     retried = probed == ["", CANARY]
     assert retried, "the probe was not retried with the typed key"
@@ -381,13 +387,56 @@ def test_connect_takes_the_key_from_the_environment(
     result = runner.invoke(
         cli.app, ["connect", "http://gpu-box:11435"], obj=fakes.deps(sys=machine, machine=INFO)
     )
-    assert result.exit_code == 0, result.output
+    _succeeded(result)
     first_try = probed == [CANARY]
     assert first_try, "the environment's key was not the one probed"
     saved = config.load().engine_key == CANARY
     assert saved, "the environment's key was not saved"
     leaked = _leaked(result)
     assert not leaked, "canary leaked"
+
+
+def test_a_rejected_key_from_the_environment_says_to_check_it(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    _keyed_engine(monkeypatch, "the-right-key")
+    machine = FakeSystem(environ={"LEPIKA_ENGINE_KEY": CANARY})
+    result = runner.invoke(
+        cli.app, ["connect", "http://gpu-box:11435"], obj=fakes.deps(sys=machine, machine=INFO)
+    )
+    assert isinstance(result.exception, FriendlyError)
+    assert "rejected" in result.exception.problem
+    assert "check lepika_engine_key" in result.exception.fix.lower()
+    leaked = _leaked(result)
+    assert not leaked, "canary leaked"
+
+
+def test_an_unusable_key_from_the_environment_says_to_check_it(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    _keyed_engine(monkeypatch, "the-right-key")
+    machine = FakeSystem(environ={"LEPIKA_ENGINE_KEY": f"{CANARY} trailing"})
+    result = runner.invoke(
+        cli.app, ["connect", "http://gpu-box:11435"], obj=fakes.deps(sys=machine, machine=INFO)
+    )
+    assert isinstance(result.exception, FriendlyError)
+    assert "check lepika_engine_key" in result.exception.fix.lower()
+    leaked = _leaked(result)
+    assert not leaked, "canary leaked"
+
+
+def test_a_rejected_typed_key_does_not_blame_the_environment(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    probed = _keyed_engine(monkeypatch, "the-right-key")
+    result = runner.invoke(
+        cli.app,
+        ["connect", "http://gpu-box:11435"],
+        obj=fakes.deps(ui=FakeUI(secrets=[CANARY]), machine=INFO),
+    )
+    assert probed == ["", CANARY]
+    assert isinstance(result.exception, FriendlyError)
+    assert "LEPIKA_ENGINE_KEY" not in result.exception.fix
 
 
 def test_connect_key_option_wins_over_the_environment(

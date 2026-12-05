@@ -54,11 +54,14 @@ def test_install_ollama_macos_uses_brew() -> None:
     assert ["brew", "install", "ollama"] in machine.ran
 
 
-def test_every_brew_launch_takes_the_brew_profile() -> None:
-    """No brew call builds an env of its own, so `System` starts each from the brew
-    profile: no analytics, no self-update, no shell tokens."""
+def test_every_brew_launch_takes_the_brew_profile_and_fresh_formula_data() -> None:
+    """Every brew call starts from the brew profile: no analytics, no self-update, no
+    shell tokens. The install and the upgrade check read Homebrew's current formula
+    data, or `lepika update` would call a stale Ollama current for good."""
     machine = FakeSystem(
-        which={"brew": "/opt/homebrew/bin/brew"}, stdout={"brew outdated": "ollama\n"}
+        which={"brew": "/opt/homebrew/bin/brew"},
+        stdout={"brew outdated": "ollama\n"},
+        environ={"HF_TOKEN": "canary", "PATH": "/bin"},
     )
     ollama.install_ollama(info_for("macos"), sys=machine)
     ollama.upgrade_ollama(info_for("macos"), sys=machine)
@@ -68,12 +71,20 @@ def test_every_brew_launch_takes_the_brew_profile() -> None:
         ["brew", "upgrade"],
     ]
     for cmd, kwargs in zip(machine.ran, machine.ran_kwargs, strict=True):
-        assert kwargs["env"] is None, cmd
         assert privacy.component_for(cmd) == "brew", cmd
         env = privacy.enforce(cmd, kwargs["env"], {"HF_TOKEN": "canary", "PATH": "/bin"})
         assert env["HOMEBREW_NO_ANALYTICS"] == "1", cmd
+        assert env["HOMEBREW_NO_AUTO_UPDATE"] == "1", cmd
+        assert env["HOMEBREW_FORCE_API_AUTO_UPDATE"] == "1", cmd
+        assert env["PATH"] == "/bin", cmd
         leaked = "HF_TOKEN" in env
         assert not leaked, "canary leaked"
+
+
+def test_the_fresh_formula_switch_is_only_for_the_ollama_calls() -> None:
+    """It is set per call, never in the profile every brew call takes."""
+    profile = privacy.base_env("brew", {"PATH": "/bin"})
+    assert "HOMEBREW_FORCE_API_AUTO_UPDATE" not in profile
 
 
 def test_install_ollama_macos_without_brew_gives_download_link() -> None:
@@ -1611,12 +1622,13 @@ def test_binary_prefers_path_then_bundled() -> None:
     assert mlx.ollama_path(sys=FakeSystem(platform="linux")) is None
 
 
-def test_an_ollama_on_path_is_upgraded_through_winget_as_before() -> None:
-    """The desktop app or the user's own install: LePika never downloads over it."""
+def test_an_ollama_on_path_is_never_upgraded_by_lepika() -> None:
+    """The desktop app or the user's own install: LePika neither downloads over it nor
+    runs its installer again."""
     _standalone_installed()
     machine = FakeSystem(platform="win32", which={"ollama": "C:\\Ollama\\ollama.exe"})
     ollama.upgrade_ollama(WIN_NVIDIA, version="0.40.21", sys=machine)
-    assert [c[:2] for c in machine.ran] == [["winget", "upgrade"]]
+    assert machine.ran == [] and machine.called == []
     assert machine.requested == [] and machine.head_requests == []
 
 
@@ -1650,3 +1662,149 @@ def test_mlx_finds_the_standalone_install_dir() -> None:
     exe = _standalone_installed()
     found = mlx.ollama_install_dir("windows", sys=FakeSystem(platform="win32"))
     assert found == exe.parent.resolve()
+
+
+def _desktop_installed(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """The desktop app's ollama.exe under a LOCALAPPDATA in `tmp_path`, and that env."""
+    local = tmp_path / "AppData" / "Local"
+    exe = local / "Programs" / "Ollama" / "ollama.exe"
+    (exe.parent / "lib" / "ollama").mkdir(parents=True)
+    exe.write_bytes(b"MZ desktop")
+    return exe, {"LOCALAPPDATA": str(local)}
+
+
+def test_the_desktop_app_counts_when_this_shell_has_it_off_path(tmp_path: Path) -> None:
+    """OllamaSetup.exe puts it on the PATH of shells opened after it ran: an open one
+    would otherwise download LePika's own build over a working install."""
+    exe, environ = _desktop_installed(tmp_path)
+    _standalone_installed()  # the desktop app still comes first
+    machine = FakeSystem(platform="win32", environ=environ)
+    assert mlx.ollama_path(sys=machine) == str(exe)
+    assert mlx.ollama_binary(sys=machine) == str(exe)
+    assert mlx.desktop_build(sys=machine)
+    assert not mlx.own_build(sys=machine)
+    assert mlx.ollama_install_dir("windows", sys=machine) == exe.parent.resolve()
+    # Only on Windows: elsewhere the same variable names nothing LePika runs.
+    assert mlx.ollama_path(sys=FakeSystem(platform="linux", environ=environ)) is None
+
+
+def test_ensure_ollama_runs_an_off_path_desktop_app_without_installing(tmp_path: Path) -> None:
+    exe, environ = _desktop_installed(tmp_path)
+    machine = answering(False, True, platform="win32", environ=environ)
+    ollama.ensure_ollama(WIN_NVIDIA, context_length=16384, sys=machine)
+    assert machine.head_requests == []
+    assert all(r.full_url.endswith("/api/version") for r in machine.requested)
+    assert machine.spawned[0][0] == [str(exe), "serve"]
+
+
+def _moved_aside() -> Path:
+    """A swap that moved the build aside and could put neither build in its place."""
+    old = paths.ollama_dir().with_name("ollama.old")
+    (old / "lib" / "ollama").mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ 0.40.20")
+    return old
+
+
+def test_a_build_left_moved_aside_is_put_back_before_it_is_looked_for() -> None:
+    old = _moved_aside()
+    machine = FakeSystem(platform="win32")
+    exe = paths.ollama_dir() / "ollama.exe"
+    assert mlx.ollama_path(sys=machine) == str(exe)
+    assert exe.read_bytes() == b"MZ 0.40.20"
+    assert not old.exists()
+    assert mlx.own_build(sys=machine)
+
+
+def test_a_build_left_moved_aside_is_put_back_before_an_install(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next swap clears `ollama.old` first: without this the only build would go."""
+    _moved_aside()
+    seen: list[bytes] = []
+    rename = Path.rename
+
+    def recorded(self: Path, target: Any) -> Path:
+        if self.name == "ollama" and Path(target).name == "ollama.old":
+            seen.append((self / "ollama.exe").read_bytes())
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", recorded)
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    ollama.install_windows(WIN_NVIDIA, "0.40.21", sys=machine)
+    assert seen == [b"MZ 0.40.20"]  # what was moved aside again is the recovered build
+    assert (paths.ollama_dir() / "ollama.exe").read_bytes() == b"MZ 0.40.21"
+
+
+def test_an_install_clears_the_temp_zips_an_interrupted_one_left(isolated_home: Path) -> None:
+    home = paths.ollama_dir().parent
+    home.mkdir(parents=True, exist_ok=True)
+    (home / ".ollama-abc123.zip").write_bytes(b"partial")
+    (home / "config.toml").write_text('mode = "express"\n')
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    ollama.install_windows(WIN_NVIDIA, "0.40.21", sys=machine)
+    assert _leftovers(isolated_home) == []
+    assert (home / "config.toml").exists()
+
+
+def _own_build_for_mlx() -> Path:
+    exe = paths.ollama_dir() / "ollama.exe"
+    (exe.parent / "lib" / "ollama").mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    return exe
+
+
+def test_the_mlx_engine_of_lepikas_own_build_comes_from_its_release(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bundle of the release that runs, checked against its checksums: never
+    ollama.com's latest, which may not match it, through PowerShell."""
+    monkeypatch.setattr(ui, "REAL", FakeUI())
+    exe = _own_build_for_mlx()
+    bundle = _zip({"lib/ollama/mlx_cuda_v13/mlx.dll": b"mlx"})
+    machine = _windows_release(
+        {_MLX_ZIP: bundle}, stdout={**SMI13, f"{exe} --version": "ollama version is 0.40.21"}
+    )
+    mlx.ensure_mlx(NVIDIA_WINDOWS, sys=machine)
+    assert mlx.mlx_present(exe.parent)
+    assert machine.called == []
+    assert [r.full_url for r in machine.requested] == [
+        f"{_WIN_TAG}/sha256sum.txt",
+        f"{_WIN_TAG}/{_MLX_ZIP}",
+    ]
+    assert machine.head_requests == []
+    assert _leftovers(isolated_home) == []
+
+
+def test_the_mlx_engine_of_lepikas_own_build_is_verified(isolated_home: Path) -> None:
+    exe = _own_build_for_mlx()
+    machine = _windows_release(
+        {_MLX_ZIP: _zip({"lib/ollama/mlx_cuda_v13/mlx.dll": b"mlx"})},
+        sums={_MLX_ZIP: "0" * 64},
+        stdout={**SMI13, f"{exe} --version": "ollama version is 0.40.21"},
+    )
+    with pytest.raises(FriendlyError) as exc:
+        mlx.ensure_mlx(NVIDIA_WINDOWS, sys=machine)
+    assert "checksum" in exc.value.problem
+    assert not mlx.mlx_present(exe.parent)
+
+
+def test_the_mlx_engine_needs_to_know_which_release_lepikas_build_is() -> None:
+    exe = _own_build_for_mlx()
+    machine = FakeSystem(platform="win32", stdout={**SMI13, f"{exe} --version": "garbled"})
+    with pytest.raises(FriendlyError) as exc:
+        mlx.ensure_mlx(NVIDIA_WINDOWS, sys=machine)
+    assert "lepika update" in exc.value.fix
+    assert machine.requested == [] and machine.called == []
+
+
+def test_a_failed_restart_after_a_failed_swap_keeps_the_swaps_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def broken(**k: Any) -> None:
+        raise PermissionError(5, "Access is denied", "C:\\Users\\someone\\.lepika\\ollama")
+
+    monkeypatch.setattr(ollama, "start_ollama", broken)
+    ollama._restart_after_failed_swap(config.Config(), sys=FakeSystem(platform="win32"))
+    entry = json.loads((logs_dir() / "lepika.log").read_text().splitlines()[-1])
+    assert entry["event"] == "ollama.update.restart_failed"
+    assert entry["error"] == "PermissionError"

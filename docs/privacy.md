@@ -27,13 +27,20 @@ yourself and chose to leave as it is still makes its own calls; see
 | Any Server-mode `lepika up` (or other start of the stack) that finds an image missing: the first one, a profile you just turned on, an image you removed or pinned anew | ghcr.io (OpenWebUI), Docker Hub (Ollama, vLLM, Caddy), unless `.env` pins images from elsewhere | Only the container images not on the machine yet |
 | Any Server-mode `lepika up` (or `lepika update`) whose OpenWebUI container lacks the models behind document uploads and voice input | huggingface.co, anonymously, from inside the container | Those three models ([below](#server-mode)) |
 | Adding a model | Ollama's registry (an Ollama tag), or huggingface.co (an `hf.co/…` or `<org>/<repo>` ref) | The model you picked; for an `hf.co/…` repo without a tag, first its list of builds |
-| The first full-weight import on Linux or Windows | ollama.com | Ollama's MLX engine bundle |
+| The first full-weight import on Linux or Windows | ollama.com; for LePika's own Windows build, github.com (Ollama's releases) | Ollama's MLX engine bundle; for LePika's own build, the one of the release it runs, checked against that release's SHA-256 sums |
 | Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, which may ask about huggingface_hub on any run; uv's own Python download if it has no Python 3.12 yet | huggingface_hub |
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
-| `lepika update` on Windows, with an Ollama LePika did not install (the desktop app, your own install) | winget's sources, through `winget upgrade --id Ollama.Ollama` | A newer Ollama |
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on |
+
+A network check names more hosts than the table, because most downloads are served
+from the host's CDN: Hugging Face's files from cas-bridge.xethub.hf.co (and
+cdn-lfs*.hf.co for older repos), GitHub release assets (Ollama's builds, its MLX
+bundle) from objects.githubusercontent.com or release-assets.githubusercontent.com,
+Homebrew's formula list from formulae.brew.sh and its bottles from ghcr.io and its
+download CDN, Ollama models from registry.ollama.ai and its download CDN, and Docker
+Hub's images from its download CDN.
 
 The curated model list ships with LePika; only `lepika update` refreshes it, from
 raw.githubusercontent.com. Before `lepika update` downloads Ollama again — the
@@ -54,7 +61,7 @@ Every download tells its host your IP address and what you downloaded. Beyond th
   Python and uv versions. Downloads made through huggingface_hub — the `hf` CLI, the
   Server-mode download of OpenWebUI's models, and vLLM — name at least the
   huggingface_hub and Python versions. curl
-  (the Linux install script and MLX bundle), PowerShell (the Windows MLX bundle),
+  (the Linux install script and MLX bundle), PowerShell (the MLX bundle for a Windows Ollama LePika didn't install),
   Ollama, Docker and Homebrew each send theirs.
 
 ## Your Hugging Face token
@@ -83,10 +90,10 @@ else the process gets, so a value in your shell never overrides them.
 | Every process | Removes `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `OPENAI_API_KEY(S)`, `OPENAI_API_BASE_URL(S)` and `LEPIKA_ENGINE_KEY` | A token in your shell is yours, not the tool's; one that needs a token gets it from LePika, and only when it must | — |
 | Ollama | `OLLAMA_NO_CLOUD=1` | No calls to ollama.com for cloud features ([below](#ollama)) | `envconfig/config.go:443` (Ollama v0.40.21) |
 | The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
-| Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1` | No analytics, no index update on every call, no hints | `man brew`, "Environment" |
+| Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
-| docker compose | Removes every `LEPIKA_*` variable of your shell | Compose would let it override the stack's `.env` | — |
+| docker compose | Removes every `LEPIKA_*` and `COMPOSE_*` variable of your shell | Compose would let it override the stack's `.env`, or run the stack under another project name, file or profile list | — |
 | The containers (Server) | The same settings, fixed in `compose.yml` ([below](#server-mode)) | Neither your shell nor `.env` can change them | — |
 
 When these settings change in a new LePika, the next `lepika up` restarts the Ollama
@@ -152,7 +159,8 @@ sums that release publishes. On an amd64 machine without an NVIDIA GPU, the rele
 ROCm runtime comes along, so an AMD GPU can be used. That build checks for no
 updates; `lepika update` downloads a newer release only when there is one. An Ollama
 you installed yourself (the desktop app among them) stays the one LePika uses, and
-`lepika update` upgrades it through winget.
+`lepika update` leaves it alone: the desktop app updates itself, and any other you
+update the way you installed it.
 
 ## OpenWebUI
 
@@ -274,7 +282,8 @@ off. They are listed so nothing surprises you:
 The stack's privacy settings are quoted values in `~/.lepika/stack/compose.yml`, which
 LePika rewrites on every run, so neither your shell nor `.env` can change them. Every
 name `compose.yml` fills in from `.env` starts with `LEPIKA_`, and compose runs
-without your shell's `LEPIKA_*` variables, so only `.env` fills them in.
+without your shell's `LEPIKA_*` and `COMPOSE_*` variables, so only `.env` fills them
+in.
 
 - **OpenWebUI** gets every setting in the tables [above](#openwebui). The one
   exception is `ENABLE_OPENAI_API`: it is on only while vLLM serves your model, and
@@ -291,17 +300,22 @@ without your shell's `LEPIKA_*` variables, so only `.env` fills them in.
 ### vLLM
 
 vLLM (Linux with NVIDIA) runs with `VLLM_NO_USAGE_STATS=1` and `DO_NOT_TRACK=1`, so
-it sends no usage stats (`vllm/usage/usage_lib.py:50` in vLLM v0.34.0), and `HF_HUB_DISABLE_TELEMETRY=1`
+it sends no usage stats (`vllm/envs.py:892-899` in vLLM v0.34.0), and `HF_HUB_DISABLE_TELEMETRY=1`
 for the huggingface_hub it downloads with. It goes online only to download your
 model: on its first start with that model, after a model switch, and on `lepika
 update`. As soon as it answers, LePika recreates it with `HF_HUB_OFFLINE=1`, from the
-copy in its volume, so it stays offline across reboots too; `vllm_cached_model` in
-`~/.lepika/config.toml` records which model that copy is.
+copy in its volume, so it stays offline across reboots too. A first download that is
+interrupted (`lepika up` stopped, or the machine restarted) leaves vLLM online, with
+the token if the repo needed one, until the next `lepika up` finishes it; `vllm_cached_model` in
+`~/.lepika/config.toml` records which model that copy is. If that volume is gone (a
+`docker system prune --volumes`, say), `lepika up` says so instead of starting vLLM,
+and forgets the copy: the next `lepika up` or `lepika update` downloads it again.
 
 It gets your Hugging Face token only for such an online start, and only when an
 anonymous check says the repo needs one (gated, private, or not visible without
 one); otherwise compose hands it an empty token. The offline restart drops the token
-too.
+too. With no token from LePika, vLLM uses one saved inside its cache volume, if
+someone ran `hf auth login` in the container.
 
 ### `lepika expose`
 

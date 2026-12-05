@@ -133,7 +133,11 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
         # Compose reads its own settings from the env file LePika writes, not from here.
         # A shell variable would override that file wherever compose.yml interpolates,
         # and every name it interpolates starts with LEPIKA_: the shell's never arrive.
-        "docker": Profile(force={}, strip=_TOKENS, allow=None, strip_prefixes=("LEPIKA_",)),
+        # Nor do its COMPOSE_ settings: another project name, file or profile list would
+        # run a different stack. The stack's .env names its project itself.
+        "docker": Profile(
+            force={}, strip=_TOKENS, allow=None, strip_prefixes=("LEPIKA_", "COMPOSE_")
+        ),
         # winget only installs; it needs nothing of the shell's tokens.
         "winget": Profile(force={}, strip=_TOKENS, allow=None),
         # OpenWebUI reads dozens of variables, provider keys among them, so it starts
@@ -191,7 +195,8 @@ COMPOSE_LITERALS: Mapping[str, Mapping[str, str]] = MappingProxyType(
         ),
         "ollama": PROFILES["ollama"].force,
         # vLLM reports usage to its maintainers unless one of the first two is set
-        # (vllm/usage/usage_lib.py); the third is for huggingface_hub, which it downloads with.
+        # (vllm/envs.py:892-899 in v0.34.0, which vllm/usage/usage_lib.py reads); the
+        # third is for huggingface_hub, which it downloads with.
         "vllm": MappingProxyType(
             {"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
         ),
@@ -204,7 +209,13 @@ def compose_literals(service: str) -> dict[str, str]:
     return dict(COMPOSE_LITERALS[service])
 
 
-_BY_PROGRAM = {"ollama": "ollama", "brew": "brew", "docker": "docker", "winget": "winget"}
+_BY_PROGRAM = {
+    "ollama": "ollama",
+    "brew": "brew",
+    "docker": "docker",
+    "docker-compose": "docker",
+    "winget": "winget",
+}
 
 
 def component_for(cmd: Sequence[str]) -> str:

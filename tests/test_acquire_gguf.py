@@ -318,6 +318,22 @@ def test_remote_engine_says_tools_were_not_checked(gated: Gated) -> None:
     assert gated.created[0]["managed"] is False
 
 
+def test_an_engine_that_cannot_list_its_models_keeps_ollamas_refusal(
+    gated: Gated, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Asking what is installed is only a shortcut: its failure reads as "not
+    installed", and the refusal that started it is what the user hears of."""
+
+    def unlisted(url: str, **k: Any) -> list[tuple[str, int]]:
+        raise FriendlyError("The engine stopped answering.", "Run `lepika doctor`.")
+
+    monkeypatch.setattr(engine, "list_models", unlisted)
+    monkeypatch.setattr(hf, "restricted", lambda repo, token, **k: False)
+    result = _add(REF, gated.deps())
+    assert isinstance(result.exception, engine.PullRefused)
+    assert "realm host" in result.exception.problem
+
+
 def test_already_installed_is_not_downloaded_again(gated: Gated) -> None:
     gated.installed = [("hf.co/o/r-gguf:Q4_K_M", 10 * GB)]
     result = _add(REF, gated.deps())
@@ -614,24 +630,18 @@ def test_the_token_never_leaks_when_the_listing_fails(
 
 
 @pytest.mark.parametrize(
-    ("hub", "environ", "secrets", "error", "bearer_on"),
+    ("hub", "in_shell", "presses_enter", "error", "bearer_on"),
     [
         # The saved token is rejected; the user presses Enter at the prompt.
-        ({WHOAMI: 401}, {}, ("",), "Hugging Face rejected the token.", (WHOAMI,)),
+        ({WHOAMI: 401}, False, True, "Hugging Face rejected the token.", (WHOAMI,)),
         (
             {WHOAMI: 200, WEIGHTS: 403},
-            {},
-            (),
+            False,
+            False,
             "Your Hugging Face token can't download 'o/r-GGUF' yet — its licence isn't accepted.",
             (WHOAMI, WEIGHTS),
         ),
-        (
-            {WHOAMI: 401},
-            {"HF_TOKEN": CANARY},
-            (),
-            "Hugging Face rejected the token in HF_TOKEN.",
-            (WHOAMI,),
-        ),
+        ({WHOAMI: 401}, True, False, "Hugging Face rejected the token in HF_TOKEN.", (WHOAMI,)),
     ],
     ids=["token-rejected", "licence-not-accepted", "hf-token-rejected"],
 )
@@ -640,11 +650,14 @@ def test_the_token_never_leaks_when_the_preflight_fails(
     isolated_home: Path,
     tmp_path: Path,
     hub: dict[str, int],
-    environ: dict[str, str],
-    secrets: tuple[str, ...],
+    in_shell: bool,
+    presses_enter: bool,
     error: str,
     bearer_on: tuple[str, ...],
 ) -> None:
+    # Built here, not in the parameters: pytest prints a failing test's arguments.
+    environ = {"HF_TOKEN": CANARY} if in_shell else {}
+    secrets = ("",) if presses_enter else ()
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, hub=hub, environ=environ, secrets=secrets
     )

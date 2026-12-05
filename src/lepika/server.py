@@ -30,6 +30,11 @@ _TOOLKIT_URL = (
 # The weights are tens of GB and vLLM compiles a graph before it answers: minutes,
 # sometimes tens of them, on a first start.
 _VLLM_READY_SECONDS = 1800
+# The volume vLLM downloads into: compose names a project's volumes `<project>_<name>`,
+# and compose.yml names the project `lepika` and the volume `hf-cache`.
+_VLLM_VOLUME = "lepika_hf-cache"
+# Container states Docker reports for a process that is not running and won't by itself.
+_STOPPED = frozenset({"exited", "dead", "restarting"})
 
 # Written only when absent: these are yours to pin or fill in.
 PRESERVED_DEFAULTS = {
@@ -115,11 +120,21 @@ def _upstream(url: str) -> str:
     return f"https://{authority}" if parts.scheme == "https" else authority
 
 
-def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]) -> dict[str, str]:
-    """Every key compose.yml interpolates — managed ones from config, the rest preserved."""
+def env_values(
+    cfg: Config,
+    existing: dict[str, str],
+    environ: Mapping[str, str],
+    needs_token: bool = False,
+) -> dict[str, str]:
+    """Every key compose.yml interpolates — managed ones from config, the rest preserved.
+
+    `needs_token`: the repo vLLM is about to download refused an anonymous request
+    (`hf.needs_token`), so vLLM is handed the token for that download.
+    """
     values = {k: existing.get(k, v) for k, v in PRESERVED_DEFAULTS.items()}
-    # A token in the shell is the freshest one the user has; it wins over the file.
-    values["LEPIKA_HF_TOKEN"] = environ.get("HF_TOKEN", values["LEPIKA_HF_TOKEN"])
+    # A token in the shell is the freshest one the user has; it wins over the file. Read
+    # as every token is (`hf.token_for`): stripped, and none at all if it can't be one.
+    values["LEPIKA_HF_TOKEN"] = hf._usable(environ.get("HF_TOKEN", "")) or values["LEPIKA_HF_TOKEN"]
     engine_url = (
         "http://ollama:11434" if cfg.engine_managed else container_engine_url(cfg.engine_url)
     )
@@ -131,15 +146,13 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     # own key. Without an engine key it sets a header nobody reads: the Caddyfile line
     # is always there, and an empty `Bearer ` would be a credential of a sort.
     upstream_auth = (
-        ("Authorization", f"Bearer {cfg.engine_key}")
-        if cfg.engine_key
-        else ("X-Lepika-Unused", "-")
+        ("Authorization", f"Bearer {cfg.engine_key}") if cfg.engine_key else stack_env.UNUSED_AUTH
     )
     # `LEPIKA_HF_TOKEN` is the user's copy, kept above; this is the one compose hands
     # vLLM, and only while it downloads a repo that refused an anonymous request.
     # Offline, vLLM asks the Hub nothing, so it has no use for it.
     downloading = serving.vllm_active(cfg) and cfg.vllm_cached_model != cfg.model
-    vllm_token = values["LEPIKA_HF_TOKEN"] if downloading and cfg.vllm_needs_token else ""
+    vllm_token = values["LEPIKA_HF_TOKEN"] if downloading and needs_token else ""
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
         "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
@@ -194,7 +207,8 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
     Gated repos (Llama, Gemma…) 401 without one. The answer goes straight to .env
     (0600) — never onto the command line, and never into LePika's log.
     """
-    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
+    in_shell = hf._usable(sys.environ.get("HF_TOKEN", ""))
+    if in_shell or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
         return
     token = ui.ask_secret("Hugging Face token (needed for gated repos; Enter to skip)")
     if token is None:
@@ -345,6 +359,49 @@ def _services_using(base: list[str], images: list[str], *, sys: System) -> list[
     return using
 
 
+def _volume_missing(name: str, *, sys: System) -> bool:
+    """Is Docker sure it holds no volume `name`? A listing it cannot give says nothing."""
+    try:
+        listed = sys.run(["docker", "volume", "ls", "-q"], check=False, log=False, timeout=30)
+    except FriendlyError:
+        return False
+    return listed.returncode == 0 and name not in str(listed.stdout or "").split()
+
+
+def _stop_watch(base: list[str], service: str, *, sys: System) -> Callable[[], bool]:
+    """A check of whether `service`'s container has stopped since now: exited, or
+    restarted by its restart policy. False whenever Docker cannot say."""
+    try:
+        listed = sys.run([*base, "ps", "-a", "-q", service], check=False, log=False, timeout=30)
+    except FriendlyError:
+        return lambda: False
+    ids = str(listed.stdout or "").split() if listed.returncode == 0 else []
+    if len(ids) != 1:
+        return lambda: False
+    inspect = ["docker", "inspect", "--format", "{{.State.Status}} {{.RestartCount}}", ids[0]]
+
+    def state() -> tuple[str, int] | None:
+        try:
+            found = sys.run(inspect, check=False, log=False, timeout=30)
+        except FriendlyError:
+            return None
+        parts = str(found.stdout or "").split()
+        if found.returncode != 0 or len(parts) != 2 or not parts[1].isdecimal():
+            return None
+        return parts[0], int(parts[1])
+
+    first = state()
+
+    def stopped() -> bool:
+        now = state()
+        if now is None:
+            return False
+        status, restarts = now
+        return status in _STOPPED or (first is not None and restarts > first[1])
+
+    return stopped
+
+
 def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
     """Download the models OpenWebUI's offline mode reads when its container lacks them;
     True when OpenWebUI was restarted to load them.
@@ -468,13 +525,27 @@ class ServerBackend:
                 "vLLM needs the GPU inside Docker, and Docker can't see it.",
                 f"Install the NVIDIA Container Toolkit: {_TOOLKIT_URL}",
             )
+        if (
+            "vllm" in active
+            and values["LEPIKA_VLLM_OFFLINE"] == "1"
+            and _volume_missing(_VLLM_VOLUME, sys=self.sys)
+        ):
+            # Offline, vLLM would start from a copy that is no longer there, exit, and
+            # be restarted by its policy until the readiness wait ran out. The record
+            # goes, so the next start is the online one that downloads the model again.
+            config.record_vllm_cached("")
+            raise FriendlyError(
+                f"vLLM starts offline, from its downloaded copy of {cfg.model}, and that "
+                "copy is gone (its Docker volume was removed).",
+                "`lepika update`, or `lepika up` again, starts vLLM online to download it again.",
+            )
         if "vllm" in active and values["LEPIKA_VLLM_OFFLINE"] == "0" and values["LEPIKA_HF_TOKEN"]:
             # vLLM is about to download from the Hub, and there is a token it could send:
             # it gets it only if the repo refuses an anonymous request. Asked at every
             # such start, so a repo that went public, or gated, since is answered as it
             # is now.
-            cfg = dataclasses.replace(cfg, vllm_needs_token=hf.needs_token(cfg.model, sys=self.sys))
-            values = env_values(cfg, existing, self.sys.environ)
+            needs_token = hf.needs_token(cfg.model, sys=self.sys)
+            values = env_values(cfg, existing, self.sys.environ, needs_token=needs_token)
         stack_env.write_env(env_path, values)
         base = compose_cmd(stack, active, gpu_overlay=gpu)
         log.get_logger().info("stack.up", mode="server", profiles=active, gpu=info.gpu)
@@ -488,7 +559,12 @@ class ServerBackend:
             # minutes looks like a hang. No services named pulls the active set.
             services = _services_using(base, missing, sys=self.sys)
             if self.sys.call([*base, "pull", *services]) != 0:
-                raise _compose_failed("pull")
+                # The registry is all a missing image can come from: offline, or one it
+                # refused. Compose has already printed which, above this line.
+                raise FriendlyError(
+                    "Docker couldn't download images it needs.",
+                    "Connect to the internet and run `lepika up` again.",
+                )
         if self.sys.call([*base, "up", "-d", "--remove-orphans", "--pull", "never"]) != 0:
             raise _compose_failed("up")
         # Compose does not stop services whose profile just went inactive; we do —
@@ -517,7 +593,7 @@ class ServerBackend:
                 "weights; watch with `lepika logs`."
             )
             offline = values["LEPIKA_VLLM_OFFLINE"] == "1"
-            self._wait_for_vllm(offline=offline)
+            self._wait_for_vllm(base, offline=offline)
             # Answering means the weights are in the volume: from here on it runs offline.
             config.record_vllm_cached(cfg.model)
             if not offline:
@@ -530,7 +606,7 @@ class ServerBackend:
                 self.ui.say("Restarting vLLM offline, from the downloaded copy…")
                 if self.sys.call([*base, "up", "-d", "--pull", "never", "vllm"]) != 0:
                     raise _compose_failed("up")
-                self._wait_for_vllm(offline=True)
+                self._wait_for_vllm(base, offline=True)
         else:
             if cfg.engine_managed:
                 health.wait_for(
@@ -556,15 +632,25 @@ class ServerBackend:
             )
         return health.webui_url(cfg.webui_port)
 
-    def _wait_for_vllm(self, *, offline: bool) -> None:
-        """Wait for vLLM to answer; one started offline that never does says the way back."""
+    def _wait_for_vllm(self, base: list[str], *, offline: bool) -> None:
+        """Wait for vLLM to answer; one started offline that never does, or stops, says
+        the way back.
+
+        Offline, a container that stops is the answer: vLLM exits at once without its
+        weights, and its restart policy would keep that going for the whole wait. Online
+        it may be downloading for half an hour, so only the clock counts.
+        """
+        stopped = _stop_watch(base, "vllm", sys=self.sys) if offline else (lambda: False)
+
+        def ready() -> bool:
+            if health.vllm_up(VLLM_URL, sys=self.sys):
+                return True
+            if stopped():
+                raise FriendlyError("vLLM stopped.", "Run `lepika logs` to see why.")
+            return False
+
         try:
-            health.wait_for(
-                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
-                _VLLM_READY_SECONDS,
-                "vLLM",
-                sys=self.sys,
-            )
+            health.wait_for(ready, _VLLM_READY_SECONDS, "vLLM", sys=self.sys)
         except FriendlyError as exc:
             if not offline:
                 raise

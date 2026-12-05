@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from lepika import hf, privacy, proc, system
+from lepika import config, hf, privacy, proc, server, system
 from lepika.system import REAL
 
 SRC = Path(privacy.__file__).parent
@@ -38,6 +38,8 @@ SRC = Path(privacy.__file__).parent
         (["uv", "tool", "upgrade", "--python", "3.11", "open-webui"], "uv"),
         (["sudo", "systemctl", "stop", "x"], "default"),
         (["brew", "install", "ollama"], "brew"),
+        (["docker-compose", "up", "-d"], "docker"),
+        (["/usr/local/bin/docker-compose", "ps"], "docker"),
         (["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"], "default"),
     ],
 )
@@ -139,6 +141,32 @@ def test_docker_strips_the_shells_lepika_names() -> None:
     whose names all start with `LEPIKA_`: the shell's must not reach it."""
     environ = {"LEPIKA_HF_TOKEN": "c", "LEPIKA_OLLAMA_BASE_URL": "http://x", "PATH": "/bin"}
     assert privacy.base_env("docker", environ) == {"PATH": "/bin"}
+
+
+def test_docker_strips_the_shells_compose_settings() -> None:
+    """A shell's COMPOSE_PROJECT_NAME would run LePika's stack as another project, and
+    COMPOSE_FILE or COMPOSE_PROFILES would change what it starts."""
+    environ = {
+        "COMPOSE_PROJECT_NAME": "other",
+        "COMPOSE_FILE": "x.yml",
+        "COMPOSE_PROFILES": "expose",
+        "COMPOSE_DISABLE_ENV_FILE": "1",
+        "DOCKER_HOST": "unix:///run/docker.sock",
+        "PATH": "/bin",
+    }
+    assert privacy.base_env("docker", environ) == {
+        "DOCKER_HOST": "unix:///run/docker.sock",
+        "PATH": "/bin",
+    }
+
+
+def test_the_stack_still_names_its_own_project() -> None:
+    """With the shell's COMPOSE_ settings gone, the project name is the stack's own:
+    in its .env, which compose reads from the project directory, and in compose.yml."""
+    values = server.env_values(config.Config(mode="server"), existing={}, environ={})
+    assert values["COMPOSE_PROJECT_NAME"] == "lepika"
+    compose = Path(server.__file__).parent / "stack" / "compose.yml"
+    assert "\nname: lepika\n" in compose.read_text(encoding="utf-8")
 
 
 def test_only_docker_strips_by_prefix() -> None:

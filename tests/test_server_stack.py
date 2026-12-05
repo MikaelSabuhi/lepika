@@ -448,7 +448,8 @@ def test_a_failed_first_pull_is_friendly_and_starts_nothing(isolated_home: Path)
     machine = _image_box({_OWUI}, codes={" ".join([*base, "pull"]): 1})
     with pytest.raises(FriendlyError) as exc:
         ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
-    assert exc.value.problem == "`docker compose pull` failed."
+    assert exc.value.problem == "Docker couldn't download images it needs."
+    assert exc.value.fix == "Connect to the internet and run `lepika up` again."
     assert not any("up" in c for c in machine.called)
 
 

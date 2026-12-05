@@ -169,11 +169,11 @@ def _merge_as_root(path: Path, *, sys: System) -> None:
     Nothing happens for a service user whose home isn't there: `install -D` would
     create it, owned by root, and the Ollama that never reads the file there would stay
     "pending" for good. sudo is asked first, on the user's terminal. A `cat` that fails
-    means the file is missing only when `cat` itself says so, in the C locale: reading
-    any other failure (sudo saying no, a file root can't read) as "missing" would write
-    a fresh file over the settings in the real one. The file is read without logging
-    what it holds, and the new text travels to `install` in a 0600 temp file under
-    ~/.lepika, which is gone once `install` has copied it.
+    means the file is missing only when `cat` itself says so of this path, in the C
+    locale: reading any other failure (sudo saying no, a file root can't read) as
+    "missing" would write a fresh file over the settings in the real one. The file is
+    read without logging what it holds, and the new text travels to `install` in a
+    0600 temp file under ~/.lepika, which is gone once `install` has copied it.
     """
     target = _text(path)
     if not path.parent.parent.is_dir():
@@ -186,7 +186,9 @@ def _merge_as_root(path: Path, *, sys: System) -> None:
     read = sys.run(cat, check=False, env=env, log=False, ok=(0, 1))
     if read.returncode == 0:
         text: str | None = str(read.stdout)
-    elif _MISSING in str(read.stderr or ""):
+    elif f"{target}: {_MISSING}" in str(read.stderr or ""):
+        # Said of this very path: sudo or the system may warn that some other file is
+        # missing, and `cat` can still have failed for a reason of its own.
         text = None
     else:
         raise _failed(path)

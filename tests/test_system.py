@@ -417,12 +417,31 @@ def test_head_location_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
     assert [request.get_header("User-agent") for request in sent] == ["Mozilla/5.0"]
 
 
+# A User-Agent header given a value written out in place: a string, an f-string or bytes.
+_UA_LITERAL = re.compile(r"""["']User-Agent["']\s*[:,]\s*[fFbBrRuU]*["']""", re.IGNORECASE)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '{"User-Agent": "LePika/1.0"}',
+        "request.add_header('User-Agent', 'x')",
+        '{"User-Agent": f"LePika/{version}"}',
+        "headers={'user-agent': rf'x'}",
+        '("User-Agent", b"x")',
+    ],
+)
+def test_the_user_agent_scan_sees_every_kind_of_literal(line: str) -> None:
+    assert _UA_LITERAL.search(line)
+
+
 def test_no_source_names_its_own_user_agent() -> None:
     # One constant, in `privacy`: a literal value anywhere else could name LePika again.
-    literal = re.compile(r"""["']User-Agent["']\s*[:,]\s*["']""", re.IGNORECASE)
     root = Path(privacy.__file__).parent
     offenders = [
-        path.name for path in sorted(root.rglob("*.py")) if literal.search(path.read_text("utf-8"))
+        path.name
+        for path in sorted(root.rglob("*.py"))
+        if _UA_LITERAL.search(path.read_text("utf-8"))
     ]
     assert offenders == []
 

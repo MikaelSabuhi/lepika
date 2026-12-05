@@ -47,16 +47,71 @@ def test_env_file_is_private(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(env).st_mode) == 0o600
 
 
+# What compose.yml interpolates that LePika 0.2.0 never wrote, as migrate fills it in:
+# values that turn nothing on.
+_NEW_DEFAULTS = [
+    "LEPIKA_UPSTREAM_AUTH='-'",
+    "LEPIKA_UPSTREAM_AUTH_HEADER='X-Lepika-Unused'",
+    "LEPIKA_VLLM_HF_TOKEN=''",
+    "LEPIKA_VLLM_OFFLINE='0'",
+]
+
+
 def test_migrate_rewrites_old_names_on_disk(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     env.write_text("OLLAMA_IMAGE='ollama/ollama:0.11.4'\nHF_TOKEN='hf_old'\nMY_NOTE='x'\n")
     stack_env.migrate(env)
     lines = env.read_text().splitlines()
-    assert sorted(lines) == [
-        "LEPIKA_HF_TOKEN='hf_old'",
-        "LEPIKA_OLLAMA_IMAGE='ollama/ollama:0.11.4'",
-        "MY_NOTE='x'",
-    ]
+    assert sorted(lines) == sorted(
+        [
+            "LEPIKA_HF_TOKEN='hf_old'",
+            "LEPIKA_OLLAMA_IMAGE='ollama/ollama:0.11.4'",
+            "MY_NOTE='x'",
+            *_NEW_DEFAULTS,
+        ]
+    )
+
+
+def test_migrate_gives_a_0_2_0_env_every_name_compose_reads(tmp_path: Path) -> None:
+    """Compose warns "variable is not set" for every name .env lacks: after migrating,
+    the first `down` or `update` of an upgraded LePika is quiet."""
+    env = tmp_path / ".env"
+    env.write_text(
+        "OPENWEBUI_IMAGE='ghcr.io/open-webui/open-webui:main'\n"
+        "OLLAMA_IMAGE='ollama/ollama:latest'\n"
+        "VLLM_IMAGE='vllm/vllm-openai:latest'\n"
+        "CADDY_IMAGE='caddy:2'\n"
+        "HF_TOKEN=''\n"
+        "LEPIKA_API_KEY='k'\n"
+        "COMPOSE_PROJECT_NAME='lepika'\n"
+        "WEBUI_PORT='3000'\n"
+        "WEBUI_BIND='127.0.0.1'\n"
+        "OLLAMA_BASE_URL='http://ollama:11434'\n"
+        "OLLAMA_API_CONFIGS='{}'\n"
+        "OLLAMA_CONTEXT_LENGTH='16384'\n"
+        "ENABLE_OPENAI_API='false'\n"
+        "OPENAI_API_BASE_URL=''\n"
+        "OPENAI_API_KEY=''\n"
+        "VLLM_MODEL=''\n"
+        "API_PORT='11435'\n"
+        "LEPIKA_UPSTREAM='ollama:11434'\n"
+    )
+    stack_env.migrate(env)
+    names = set(re.findall(r"\$\{([^}]*)\}", _COMPOSE.read_text(encoding="utf-8")))
+    assert names <= set(stack_env.read_env(env))
+    values = stack_env.read_env(env)
+    assert values["LEPIKA_VLLM_OFFLINE"] == "0"
+    assert values["LEPIKA_UPSTREAM_AUTH_HEADER"] == "X-Lepika-Unused"
+
+
+def test_migrate_fills_in_only_what_is_absent(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("LEPIKA_VLLM_OFFLINE='1'\nLEPIKA_UPSTREAM_AUTH='Bearer k'\n")
+    stack_env.migrate(env)
+    values = stack_env.read_env(env)
+    assert values["LEPIKA_VLLM_OFFLINE"] == "1"
+    assert values["LEPIKA_UPSTREAM_AUTH"] == "Bearer k"
+    assert values["LEPIKA_UPSTREAM_AUTH_HEADER"] == "X-Lepika-Unused"
 
 
 def test_migrate_leaves_a_current_file_and_a_missing_one_alone(tmp_path: Path) -> None:
@@ -64,7 +119,9 @@ def test_migrate_leaves_a_current_file_and_a_missing_one_alone(tmp_path: Path) -
     stack_env.migrate(env)
     assert not env.exists()
     # Not rewritten, so not reformatted either: a user's own layout and comments stay.
-    current = "# my pins\nLEPIKA_OLLAMA_IMAGE=ollama/ollama:0.11.4\n"
+    current = "# my pins\nLEPIKA_OLLAMA_IMAGE=ollama/ollama:0.11.4\n" + "".join(
+        f"{line}\n" for line in _NEW_DEFAULTS
+    )
     env.write_text(current)
     stack_env.migrate(env)
     stack_env.migrate(env)
@@ -159,6 +216,25 @@ def test_hf_token_from_the_shell_wins() -> None:
         environ={"HF_TOKEN": "from-shell"},
     )
     assert values["LEPIKA_HF_TOKEN"] == "from-shell"
+
+
+def test_a_shell_token_is_read_the_way_every_other_token_is() -> None:
+    """`export HF_TOKEN=$(cat token.txt)` ends in a newline the Hub refuses; a value
+    that could not be a header at all is not a token, and the saved one stays."""
+    read = [
+        server.env_values(
+            config.Config(mode="server"), existing={"LEPIKA_HF_TOKEN": "old"}, environ=environ
+        )["LEPIKA_HF_TOKEN"]
+        for environ in ({"HF_TOKEN": "from-shell\n"}, {"HF_TOKEN": "two words"}, {"HF_TOKEN": ""})
+    ]
+    assert read == ["from-shell", "old", "old"]
+
+
+def test_token_prompt_asks_when_the_shell_token_is_unusable(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    fake = FakeUI(secrets=[""])
+    server.hf_token_prompt(env, sys=FakeSystem(environ={"HF_TOKEN": " \n"}), ui=fake)
+    assert len(fake.secret_prompts) == 1
 
 
 def test_token_prompt_without_a_terminal_skips(
@@ -474,12 +550,23 @@ def test_caddyfile_strips_client_authorization() -> None:
     for header in ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"):
         assert f"header_up -{header}" in proxied
     # Quoted: Caddy substitutes `{$…}` before it splits tokens, so `Bearer <key>`
-    # would otherwise be two.
-    assert 'header_up {$LEPIKA_UPSTREAM_AUTH_HEADER} "{$LEPIKA_UPSTREAM_AUTH}"' in proxied
+    # would otherwise be two. The defaults are the harmless header `env_values` writes
+    # without a key, for a caddy container created before these variables existed.
+    header, value = stack_env.UNUSED_AUTH
+    line = (
+        f'header_up {{$LEPIKA_UPSTREAM_AUTH_HEADER:{header}}} "{{$LEPIKA_UPSTREAM_AUTH:{value}}}"'
+    )
+    assert line in proxied
     assert not any(line.startswith("header_up -Authorization") for line in block)
     caddy = _service_environments(_COMPOSE.read_text(encoding="utf-8"))["caddy"]
     assert caddy["LEPIKA_UPSTREAM_AUTH_HEADER"] == "${LEPIKA_UPSTREAM_AUTH_HEADER}"
     assert caddy["LEPIKA_UPSTREAM_AUTH"] == "${LEPIKA_UPSTREAM_AUTH}"
+
+
+def test_caddyfile_says_what_the_engine_never_sees() -> None:
+    text = _CADDYFILE.read_text(encoding="utf-8")
+    assert "# The engine never sees LePika's key or the client's forwarded address." in text
+    assert "learns nothing" not in text
 
 
 def test_env_values_upstream_auth_only_with_key() -> None:

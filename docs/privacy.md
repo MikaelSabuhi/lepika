@@ -2,32 +2,37 @@
 
 LePika's rule is simple: nothing leaves your machine unless you asked for it. Chats,
 uploads and prompts go only to your own engine: the one on this computer, or the one
-you `lepika connect` to. What does reach the internet is a download you started — a
-model, an install, an update — and this page lists each one, and every setting
-LePika forces to keep the rest at home. It covers both modes: Express, and the
-Server-mode compose stack.
+you `lepika connect` to. What does reach the internet is a download — a model, an
+install, an update, or something LePika needs and finds missing — and this page lists
+each one, and every setting LePika forces to keep the rest at home. It covers both
+modes: Express, and the Server-mode compose stack.
 
 ## What reaches the internet, and when
 
-Once LePika is set up, `lepika up`, a chat, a document upload and voice input reach
-nothing but your own engine. Everything LePika sends out is on this list. (An Ollama
-you run yourself and chose to leave as it is still makes its own calls; see
+Once LePika is set up and has everything it needs (in Server mode: its container
+images, and the models behind document uploads and voice input inside the OpenWebUI
+container), `lepika up`, a chat, a document upload and voice input reach nothing but
+your own engine. Everything LePika sends out is on this list. (An Ollama you run
+yourself and chose to leave as it is still makes its own calls; see
 [Ollama](#ollama).)
 
 | When | Who is contacted | What for |
 | --- | --- | --- |
-| Installing LePika (`install.sh`, `install.ps1`) | astral.sh, only when uv is missing; PyPI | uv, then LePika itself |
+| Installing LePika (`install.sh`, `install.ps1`) | astral.sh and the host its installer downloads uv from, only when uv is missing; PyPI, through uv; uv's own Python download if it has no suitable Python | uv, then LePika itself |
 | Setup on macOS | Homebrew's servers | `brew install ollama` |
 | Setup on Linux | ollama.com, and the GitHub release its install script downloads from | Ollama's official install script, and whatever it installs |
 | Setup on Windows | github.com (Ollama's releases) | Ollama's standalone build, its checksum list, and on amd64 machines without NVIDIA the ROCm runtime too |
 | Setup in Express mode | PyPI, through uv; uv's own Python download if it has no Python 3.11 yet | OpenWebUI |
 | Setup in Express mode, and `lepika update` | huggingface.co, anonymously | The three models behind document uploads and voice input ([below](#models-for-documents-and-voice)) |
-| Setup in Server mode, or a profile you just turned on | ghcr.io (OpenWebUI), Docker Hub (Ollama, vLLM, Caddy), unless `.env` pins images from elsewhere | Only the container images not on the machine yet |
+| Any Server-mode `lepika up` (or other start of the stack) that finds an image missing: the first one, a profile you just turned on, an image you removed or pinned anew | ghcr.io (OpenWebUI), Docker Hub (Ollama, vLLM, Caddy), unless `.env` pins images from elsewhere | Only the container images not on the machine yet |
+| Any Server-mode `lepika up` (or `lepika update`) whose OpenWebUI container lacks the models behind document uploads and voice input | huggingface.co, anonymously, from inside the container | Those three models ([below](#server-mode)) |
 | Adding a model | Ollama's registry (an Ollama tag), or huggingface.co (an `hf.co/…` or `<org>/<repo>` ref) | The model you picked; for an `hf.co/…` repo without a tag, first its list of builds |
 | The first full-weight import on Linux or Windows | ollama.com | Ollama's MLX engine bundle |
-| Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, when uv has no copy of huggingface_hub cached | huggingface_hub |
+| Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, which may ask about huggingface_hub on any run; uv's own Python download if it has no Python 3.12 yet | huggingface_hub |
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
+| `lepika update` on Windows, with an Ollama LePika did not install (the desktop app, your own install) | winget's sources, through `winget upgrade --id Ollama.Ollama` | A newer Ollama |
+| `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on |
 
 The curated model list ships with LePika; only `lepika update` refreshes it, from
@@ -45,9 +50,10 @@ Every download tells its host your IP address and what you downloaded. Beyond th
 - **LePika's own web requests** (the Hugging Face API, GitHub releases, the model list)
   send the generic User-Agent `Mozilla/5.0` — no product name, version or OS.
 - **The tools LePika runs send their own.** uv's requests to PyPI carry its "linehaul"
-  User-Agent, which names your OS, its version, the CPU and the Python and uv versions.
-  Downloads made through huggingface_hub — the `hf` CLI, the Server-mode download of
-  OpenWebUI's models, and vLLM — name the huggingface_hub and Python versions. curl
+  User-Agent, which names, among other things, your OS, its version, the CPU and the
+  Python and uv versions. Downloads made through huggingface_hub — the `hf` CLI, the
+  Server-mode download of OpenWebUI's models, and vLLM — name at least the
+  huggingface_hub and Python versions. curl
   (the Linux install script and MLX bundle), PowerShell (the Windows MLX bundle),
   Ollama, Docker and Homebrew each send theirs.
 
@@ -59,9 +65,10 @@ refused an anonymous request (a gated or private one), so a public repo never le
 whose account is downloading it; only after such a refusal does LePika also ask
 Hugging Face whether the token itself is valid. That covers every token LePika knows
 of: `HF_TOKEN`, the one saved in `~/.lepika/config.toml`, and the one `hf auth login`
-saved on this machine. In Server mode, vLLM's token is `HF_TOKEN`, or the one
-Server-mode setup asked for and kept in `~/.lepika/stack/.env`, and vLLM gets it only
-while it downloads a repo that needs one ([below](#vllm)). The token never appears in
+saved on this machine. In Server mode, vLLM's token is the one in
+`~/.lepika/stack/.env`: the one LePika asked for, kept there, or a `HF_TOKEN` from your
+shell, which LePika copies in. vLLM gets it only while it downloads a repo that needs
+one ([below](#vllm)). The token never appears in
 a command line, a URL, an error or LePika's log.
 
 ## One table for every process
@@ -74,8 +81,8 @@ else the process gets, so a value in your shell never overrides them.
 | Process | What LePika sets | Why | Upstream |
 | --- | --- | --- | --- |
 | Every process | Removes `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `OPENAI_API_KEY(S)`, `OPENAI_API_BASE_URL(S)` and `LEPIKA_ENGINE_KEY` | A token in your shell is yours, not the tool's; one that needs a token gets it from LePika, and only when it must | — |
-| Ollama | `OLLAMA_NO_CLOUD=1` | No calls to ollama.com for cloud features ([below](#ollama)) | `envconfig/config.go` |
-| The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py` |
+| Ollama | `OLLAMA_NO_CLOUD=1` | No calls to ollama.com for cloud features ([below](#ollama)) | `envconfig/config.go:443` (Ollama v0.40.21) |
+| The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
 | Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1` | No analytics, no index update on every call, no hints | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
@@ -92,7 +99,7 @@ Ollama contacts ollama.com every few hours for its cloud features (cloud model
 suggestions among them). It turns that off when either of two things says so: the
 `OLLAMA_NO_CLOUD` environment variable, or `"disable_ollama_cloud": true` in
 `server.json`, in the `.ollama` folder of the home directory of whoever runs the
-Ollama server (`envconfig/config.go`). Either way, `lepika doctor` shows whether it is
+Ollama server (`NoCloud`, `envconfig/config.go:443` in Ollama v0.40.21). Either way, `lepika doctor` shows whether it is
 off.
 
 **The Ollama LePika starts** runs with `OLLAMA_NO_CLOUD=1`, from the same table as
@@ -284,7 +291,7 @@ without your shell's `LEPIKA_*` variables, so only `.env` fills them in.
 ### vLLM
 
 vLLM (Linux with NVIDIA) runs with `VLLM_NO_USAGE_STATS=1` and `DO_NOT_TRACK=1`, so
-it sends no usage stats (`vllm/usage/usage_lib.py`), and `HF_HUB_DISABLE_TELEMETRY=1`
+it sends no usage stats (`vllm/usage/usage_lib.py:50` in vLLM v0.34.0), and `HF_HUB_DISABLE_TELEMETRY=1`
 for the huggingface_hub it downloads with. It goes online only to download your
 model: on its first start with that model, after a model switch, and on `lepika
 update`. As soon as it answers, LePika recreates it with `HF_HUB_OFFLINE=1`, from the
@@ -301,8 +308,9 @@ too.
 Exposing starts a Caddy proxy in front of the engine. Only a request carrying
 LePika's generated key gets through, and Caddy removes that key and the client's
 `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` headers before
-forwarding it: the engine learns nothing about who asked or from where. A remote
-engine with a key of its own gets only that key.
+forwarding it: the engine never sees LePika's key or the client's address. Other
+headers the client sends, its User-Agent among them, pass through. A remote engine
+with a key of its own gets only that key.
 
 LePika prints its key on one line of its own, "Paste this key when asked: …", from
 `lepika expose` (and `--show`), never inside a command that would land in another

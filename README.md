@@ -116,12 +116,13 @@ Your chats, uploads and prompts go only to your own engine — on this computer,
 one you `lepika connect` to. What reaches the internet is what you asked for: a model
 you download (its host sees your IP and the file), the installs and updates on setup
 and `lepika update` along with the small models behind document uploads and voice
-input, and the curated model list on `lepika update` only. Your Hugging Face token goes only to a repo that refuses an
-anonymous request. In both modes, telemetry and update checks are off, OpenWebUI's
-internet-only features (web search, code execution…) are off at every start, and the
-UI loads nothing from other sites, so an external image in an answer won't show.
-An Ollama you already run (the desktop app, a brew service, a systemd unit) is asked
-about once: LePika offers to turn off its cloud calls to ollama.com.
+input, and the curated model list on `lepika update` only. Your Hugging Face token
+goes only to a repo that refuses an anonymous request. In both modes, telemetry and
+update checks are off, OpenWebUI's internet-only features (web search, code
+execution…) are off at every start, and the UI loads nothing from other sites, so an
+external image in an answer won't show. An Ollama you already run (the desktop app, a
+brew service, a systemd unit) is asked once about turning off its cloud calls; the
+desktop app's own update check can't be turned off — quit the app to stop it.
 [Everything, and how to check it yourself →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/privacy.md)
 
 ## Why not just use Ollama directly?

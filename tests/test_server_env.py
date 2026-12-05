@@ -218,6 +218,25 @@ def test_hf_token_from_the_shell_wins() -> None:
     assert values["LEPIKA_HF_TOKEN"] == "from-shell"
 
 
+def test_a_shell_token_is_read_the_way_every_other_token_is() -> None:
+    """`export HF_TOKEN=$(cat token.txt)` ends in a newline the Hub refuses; a value
+    that could not be a header at all is not a token, and the saved one stays."""
+    read = [
+        server.env_values(
+            config.Config(mode="server"), existing={"LEPIKA_HF_TOKEN": "old"}, environ=environ
+        )["LEPIKA_HF_TOKEN"]
+        for environ in ({"HF_TOKEN": "from-shell\n"}, {"HF_TOKEN": "two words"}, {"HF_TOKEN": ""})
+    ]
+    assert read == ["from-shell", "old", "old"]
+
+
+def test_token_prompt_asks_when_the_shell_token_is_unusable(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    fake = FakeUI(secrets=[""])
+    server.hf_token_prompt(env, sys=FakeSystem(environ={"HF_TOKEN": " \n"}), ui=fake)
+    assert len(fake.secret_prompts) == 1
+
+
 def test_token_prompt_without_a_terminal_skips(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

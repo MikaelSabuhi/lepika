@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import urllib.error
 from email.message import Message
@@ -894,7 +895,7 @@ def test_an_offline_vllm_start_gets_no_token_and_asks_the_hub_nothing(
     isolated_home: Path,
 ) -> None:
     _save_token()
-    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO, vllm_needs_token=True)
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
     config.save(cfg)
     env = _env_at_first_up(_vllm_box(FakeResponse()), cfg)
     assert env["LEPIKA_VLLM_OFFLINE"] == "1"
@@ -927,10 +928,8 @@ def test_env_values_hands_vllm_the_token_only_when_needed() -> None:
         (True, REPO, REPO, ""),  # offline: vLLM contacts nobody
         (True, "qwen3:8b", "", ""),  # an Ollama stack runs no vLLM
     ]:
-        cfg = config.Config(
-            mode="server", model=model, vllm_needs_token=needs, vllm_cached_model=cached
-        )
-        values = server.env_values(cfg, existing=existing, environ={})
+        cfg = config.Config(mode="server", model=model, vllm_cached_model=cached)
+        values = server.env_values(cfg, existing=existing, environ={}, needs_token=needs)
         right = values["LEPIKA_VLLM_HF_TOKEN"] == expected
         assert right, f"needs={needs} model={model} cached={cached!r}"
         kept = values["LEPIKA_HF_TOKEN"] == TOKEN_CANARY
@@ -944,9 +943,20 @@ def test_compose_hands_vllm_only_the_token_it_needs() -> None:
     assert "${LEPIKA_HF_TOKEN}" not in text
 
 
-def test_vllm_needs_token_round_trips_and_defaults_false(isolated_home: Path) -> None:
-    assert config.Config().vllm_needs_token is False
-    config.save(config.Config(mode="server", model=REPO, vllm_needs_token=True))
-    assert config.load().vllm_needs_token is True
-    config.config_path().write_text('mode = "server"\n', encoding="utf-8")
-    assert config.load().vllm_needs_token is False
+def test_whether_vllm_needs_the_token_is_never_saved(isolated_home: Path) -> None:
+    """Asked of the Hub at every start that needs the answer, so nothing keeps it."""
+    assert "vllm_needs_token" not in {f.name for f in dataclasses.fields(config.Config)}
+
+
+def test_a_config_that_saved_whether_vllm_needs_the_token_still_loads(
+    isolated_home: Path,
+) -> None:
+    """Written by a development build of LePika: read as if it were not there, and
+    gone from the file once it is next saved."""
+    config.config_path().write_text(
+        f'mode = "server"\nmodel = "{REPO}"\nvllm_needs_token = true\n', encoding="utf-8"
+    )
+    loaded = config.load()
+    assert loaded == config.Config(mode="server", model=REPO)
+    config.save(loaded)
+    assert "vllm_needs_token" not in config.config_path().read_text(encoding="utf-8")

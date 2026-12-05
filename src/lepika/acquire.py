@@ -489,9 +489,14 @@ def _pull_gguf(
             raise
         return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
     except engine.PullRefused:
-        installed = engine.list_models(
-            cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=sys
-        )
+        try:
+            installed = engine.list_models(
+                cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=sys
+            )
+        except FriendlyError:
+            # Only a shortcut for a model built before: an engine that can't say is one
+            # without it, and Ollama's own refusal stays the error the user sees.
+            installed = []
         if any(engine.same_model(name, ref.raw) for name, _size in installed):
             # Built from a download before (`fetch_gguf`), so Ollama refuses to pull it
             # again: nothing to ask the Hub about a model that is already here.

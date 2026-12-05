@@ -258,13 +258,16 @@ def update(ctx: typer.Context) -> None:
         deps.ui.say(f"[green]✓ {step.component}: {verb}{suffix}[/green]")
 
 
-def _checked_key(key: str) -> str:
-    """Refuse a key the API proxy could not carry, without ever showing it."""
+def _checked_key(key: str, from_env: bool = False) -> str:
+    """Refuse a key the API proxy could not carry, without ever showing it. `from_env`:
+    it came from LEPIKA_ENGINE_KEY, which is then where to look."""
     if not config.engine_key_ok(key):
         raise FriendlyError(
             "That API key has characters LePika can't pass on safely "
             "(spaces, quotes, backslashes, braces or non-printing ones).",
-            "Check that you copied the whole key and nothing else around it.",
+            "Check LEPIKA_ENGINE_KEY: it must hold the whole key and nothing else around it."
+            if from_env
+            else "Check that you copied the whole key and nothing else around it.",
         )
     return key
 
@@ -272,7 +275,8 @@ def _checked_key(key: str) -> str:
 def _engine_key(url: str, given: str, deps: Deps) -> str:
     """The key the engine at `url` answers to: `--key`, then LEPIKA_ENGINE_KEY, then
     asked for with echo off when the engine says it wants one ("" if it wants none)."""
-    key = _checked_key(given or deps.sys.environ.get("LEPIKA_ENGINE_KEY", ""))
+    from_env = not given and bool(deps.sys.environ.get("LEPIKA_ENGINE_KEY"))
+    key = _checked_key(given or deps.sys.environ.get("LEPIKA_ENGINE_KEY", ""), from_env)
     answer = health.api_answer(url, key=key, sys=deps.sys)
     if answer == "refused" and not key:
         typed = deps.ui.ask_secret(f"API key for {url}")
@@ -288,12 +292,17 @@ def _engine_key(url: str, given: str, deps: Deps) -> str:
                 "again and paste the key.",
             )
         key = _checked_key(typed)
+        from_env = False
         answer = health.api_answer(url, key=key, sys=deps.sys)
     if answer == "refused":
+        again = (
+            f"check LEPIKA_ENGINE_KEY and run `lepika connect {url}` again"
+            if from_env
+            else f"`lepika connect {url}` again"
+        )
         raise FriendlyError(
             f"The engine at {url} rejected the API key.",
-            f"Run `lepika expose --show` on that machine for the current key, then "
-            f"`lepika connect {url}` again.",
+            f"Run `lepika expose --show` on that machine for the current key, then {again}.",
         )
     if answer != "up":
         raise FriendlyError(

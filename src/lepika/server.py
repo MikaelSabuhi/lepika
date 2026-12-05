@@ -120,11 +120,21 @@ def _upstream(url: str) -> str:
     return f"https://{authority}" if parts.scheme == "https" else authority
 
 
-def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]) -> dict[str, str]:
-    """Every key compose.yml interpolates — managed ones from config, the rest preserved."""
+def env_values(
+    cfg: Config,
+    existing: dict[str, str],
+    environ: Mapping[str, str],
+    needs_token: bool = False,
+) -> dict[str, str]:
+    """Every key compose.yml interpolates — managed ones from config, the rest preserved.
+
+    `needs_token`: the repo vLLM is about to download refused an anonymous request
+    (`hf.needs_token`), so vLLM is handed the token for that download.
+    """
     values = {k: existing.get(k, v) for k, v in PRESERVED_DEFAULTS.items()}
-    # A token in the shell is the freshest one the user has; it wins over the file.
-    values["LEPIKA_HF_TOKEN"] = environ.get("HF_TOKEN", values["LEPIKA_HF_TOKEN"])
+    # A token in the shell is the freshest one the user has; it wins over the file. Read
+    # as every token is (`hf.token_for`): stripped, and none at all if it can't be one.
+    values["LEPIKA_HF_TOKEN"] = hf._usable(environ.get("HF_TOKEN", "")) or values["LEPIKA_HF_TOKEN"]
     engine_url = (
         "http://ollama:11434" if cfg.engine_managed else container_engine_url(cfg.engine_url)
     )
@@ -142,7 +152,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     # vLLM, and only while it downloads a repo that refused an anonymous request.
     # Offline, vLLM asks the Hub nothing, so it has no use for it.
     downloading = serving.vllm_active(cfg) and cfg.vllm_cached_model != cfg.model
-    vllm_token = values["LEPIKA_HF_TOKEN"] if downloading and cfg.vllm_needs_token else ""
+    vllm_token = values["LEPIKA_HF_TOKEN"] if downloading and needs_token else ""
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
         "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
@@ -197,7 +207,8 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
     Gated repos (Llama, Gemma…) 401 without one. The answer goes straight to .env
     (0600) — never onto the command line, and never into LePika's log.
     """
-    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
+    in_shell = hf._usable(sys.environ.get("HF_TOKEN", ""))
+    if in_shell or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
         return
     token = ui.ask_secret("Hugging Face token (needed for gated repos; Enter to skip)")
     if token is None:
@@ -533,8 +544,8 @@ class ServerBackend:
             # it gets it only if the repo refuses an anonymous request. Asked at every
             # such start, so a repo that went public, or gated, since is answered as it
             # is now.
-            cfg = dataclasses.replace(cfg, vllm_needs_token=hf.needs_token(cfg.model, sys=self.sys))
-            values = env_values(cfg, existing, self.sys.environ)
+            needs_token = hf.needs_token(cfg.model, sys=self.sys)
+            values = env_values(cfg, existing, self.sys.environ, needs_token=needs_token)
         stack_env.write_env(env_path, values)
         base = compose_cmd(stack, active, gpu_overlay=gpu)
         log.get_logger().info("stack.up", mode="server", profiles=active, gpu=info.gpu)

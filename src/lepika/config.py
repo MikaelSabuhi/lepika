@@ -52,11 +52,6 @@ class Config:
     # in the stack's hf-cache volume, so vLLM starts with the Hub switched off while
     # `model` still names it. Written by LePika; "" until vLLM has answered once.
     vllm_cached_model: str = ""
-    # Whether the repo vLLM serves refused an anonymous request, so vLLM is handed the
-    # Hugging Face token (Server mode). Asked of the Hub afresh by each start that has
-    # vLLM going online with a token to give, so a repo that changed since is answered
-    # as it is now; an offline vLLM contacts nobody and gets none.
-    vllm_needs_token: bool = False
     # The server.json of each Ollama whose owner said no to turning its cloud calls
     # off (`ollama_cloud.offer`), so the question is never asked of it again.
     ollama_cloud_declined: tuple[str, ...] = ()
@@ -202,6 +197,9 @@ def save_before(cfg: Config, action: Callable[[], T]) -> T:
 
 
 _SECRET_KEYS = frozenset({"engine_key", "hf_token"})
+# Settings a development build saved and no release reads: dropped on load, so the
+# next save leaves them out.
+_RETIRED = frozenset({"vllm_needs_token"})
 _PORT_KEYS = frozenset({"webui_port", "api_port"})
 
 
@@ -240,6 +238,7 @@ def _validate(raw: dict[str, object], path: Path) -> Config:
     """
     defaults = Config()
     known = [f.name for f in dataclasses.fields(Config)]
+    raw = {k: v for k, v in raw.items() if k not in _RETIRED}
     # schema_version is checked before every other key: a newer LePika's file may
     # hold keys this one has never heard of, and "upgrade" is the fix for those,
     # not "remove it". Everything else is reported in file order.

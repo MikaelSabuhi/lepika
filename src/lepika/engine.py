@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 
 from lepika import log, privacy
 from lepika.errors import FriendlyError
@@ -428,6 +428,39 @@ def version(url: str, key: str = "", *, sys: System) -> str:
             return str(json.loads(r.read().decode("utf-8"))["version"])
     except Exception as exc:
         raise _unreachable(url, True) from exc
+
+
+def cloud_answer(
+    url: str, key: str = "", *, sys: System
+) -> Literal["off", "on", "unknown", "refused"]:
+    """What the engine says of its own cloud calls, from `GET /api/status`.
+
+    Ollama answers `{"cloud": {"disabled": <bool>, "source": ...}}` (server/routes.go
+    `StatusHandler`). Only that boolean decides "off" or "on": a 404 from an Ollama
+    older than the endpoint, a timeout or a body of any other shape is "unknown", and
+    a 401/403 is "refused" — a key-guarded engine, not an old one. A probe: nothing
+    is logged.
+    """
+    try:
+        with sys.open_url(_request(url, "/api/status", key), timeout=_TAGS_TIMEOUT) as r:
+            payload = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return "refused" if exc.code in (401, 403) else "unknown"
+    except Exception:
+        return "unknown"
+    cloud = payload.get("cloud") if isinstance(payload, dict) else None
+    disabled = cloud.get("disabled") if isinstance(cloud, dict) else None
+    if disabled is True:
+        return "off"
+    if disabled is False:
+        return "on"
+    return "unknown"
+
+
+def cloud_status(url: str, key: str = "", *, sys: System) -> Literal["off", "on", "unknown"]:
+    """`cloud_answer`, with a refused probe counted as "unknown": either way, we can't tell."""
+    answer = cloud_answer(url, key, sys=sys)
+    return "unknown" if answer == "refused" else answer
 
 
 def show(url: str, name: str, key: str = "", *, sys: System) -> tuple[list[str], str] | None:

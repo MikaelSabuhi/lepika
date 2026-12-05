@@ -8,7 +8,58 @@ LePika forces to keep the rest at home.
 
 Every process LePika starts takes its environment from one table,
 [`src/lepika/privacy.py`](https://github.com/MikaelSabuhi/lepika/blob/main/src/lepika/privacy.py).
-This page explains that table. It covers Express mode's OpenWebUI for now.
+This page explains that table. It covers Express mode's Ollama and OpenWebUI for now.
+
+## Ollama (Express mode)
+
+Ollama contacts ollama.com every few hours for its cloud features (cloud model
+suggestions among them). It turns that off when either of two things says so: the
+`OLLAMA_NO_CLOUD` environment variable, or `"disable_ollama_cloud": true` in
+`server.json`, in the `.ollama` folder of the home directory of whoever runs the
+Ollama server (`envconfig/config.go`). Either way, `lepika doctor` shows whether it is
+off.
+
+**The Ollama LePika starts** runs with `OLLAMA_NO_CLOUD=1`, from the same table as
+every other process, so its cloud calls are off from its first start.
+
+**On Linux**, before Ollama's install script runs (on setup and on `lepika update`),
+LePika writes the systemd drop-in
+`/etc/systemd/system/ollama.service.d/lepika-privacy.conf`, which gives the script's
+`ollama.service` `OLLAMA_NO_CLOUD=1`: whenever that service starts, its cloud calls
+are already off. An update leaves out the drop-in when you run that service yourself
+(enabled and running before the update); `lepika up` asks you about that Ollama
+instead. To remove the drop-in:
+`sudo rm /etc/systemd/system/ollama.service.d/lepika-privacy.conf && sudo systemctl daemon-reload`.
+
+**An Ollama you already run** (the desktop app, a `brew services` Ollama, the Linux
+`ollama.service`, or your own `ollama serve`) keeps its own environment, so LePika
+uses it as it is and asks once, on `lepika up` from a terminal: "Turn that off?" Enter
+means yes, and LePika adds `"disable_ollama_cloud": true` to that Ollama's
+`server.json`, keeping everything else in the file:
+
+| Ollama | File |
+| --- | --- |
+| The desktop app, a brew service, your own `ollama serve` | `~/.ollama/server.json` |
+| The Linux `ollama.service` (runs as the `ollama` user) | `.ollama/server.json` in the `ollama` user's home, written with `sudo` |
+
+LePika reads the `ollama` user's home from the user database (`getent passwd
+ollama`). The official Linux installer puts it at `/usr/share/ollama`, and that is the
+path LePika uses when the user database can't say. If that home doesn't exist, LePika
+creates nothing there and says what to add by hand instead.
+
+Ollama reads the file when it starts, so the change takes effect when that Ollama
+next restarts; until then `lepika up` says so in one line. If the file can't be
+written (sudo said no, the file can't be read, or it isn't JSON LePika can safely add
+to), `lepika up` says what to add by hand and starts anyway, and asks again next time.
+A "no" is remembered, in `ollama_cloud_declined` in `~/.lepika/config.toml`, and that
+Ollama is not asked again (`lepika doctor` says so); to be asked again, delete its
+path from that list. Without a
+terminal (a script, cron, CI) nothing is asked and nothing is changed. An engine you
+`lepika connect` to is never touched.
+
+**The desktop app** (macOS and Windows) also checks ollama.com for updates every
+hour, and that check can't be turned off. The only way to stop it is to quit the app
+and turn off "Open at login". `lepika doctor` lists the app while it runs.
 
 ## OpenWebUI (Express mode)
 

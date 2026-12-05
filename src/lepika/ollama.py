@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import http.client
 import re
 import urllib.parse
@@ -29,6 +30,19 @@ OLLAMA_INSTALL_SCRIPT = (
 def install_command(version: str = "") -> list[str]:
     """The argv that runs the official installer, optionally pinned to `version`."""
     return ["sh", "-c", OLLAMA_INSTALL_SCRIPT, "sh", version]
+
+
+# A systemd drop-in giving ollama.service OLLAMA_NO_CLOUD=1, written before the install
+# script runs: the script's own `daemon-reload` reads it, so the unit's first start
+# already has the cloud calls off, as does any later start by a user who enables it
+# again. A fixed text with nothing spliced in, so `sh -c` runs no input. `umask 022`:
+# sudo keeps the user's umask where it is stricter than its own, and a unit file is
+# world-readable, as `systemctl cat` expects.
+UNIT_DROPIN_SCRIPT = (
+    "umask 022 && mkdir -p /etc/systemd/system/ollama.service.d && "
+    "printf '%s\\n' '[Service]' 'Environment=OLLAMA_NO_CLOUD=1' "
+    "> /etc/systemd/system/ollama.service.d/lepika-privacy.conf"
+)
 
 
 # winget's APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE ("No applicable update found"):
@@ -81,14 +95,39 @@ _TAGGED_DOWNLOAD = re.compile(
 _PROBE_TIMEOUT = 5.0
 
 
-def _systemctl(*args: str, sys: System) -> list[str]:
-    """`systemctl` changing a system unit: through `sudo` unless LePika already is root.
+def _as_root(*argv: str, sys: System) -> list[str]:
+    """`argv` run as root: through `sudo` unless LePika already is.
 
     A server whose root has a password may have no `sudo` at all — the Ollama install
     script supports that — and root needs none. Only a uid of exactly 0 skips it: a
     platform with no uid at all gets `sudo`, as it always has.
     """
-    return ["systemctl", *args] if sys.euid() == 0 else ["sudo", "systemctl", *args]
+    return list(argv) if sys.euid() == 0 else ["sudo", *argv]
+
+
+def _systemctl(*args: str, sys: System) -> list[str]:
+    """`systemctl` changing a system unit (`_as_root`)."""
+    return _as_root("systemctl", *args, sys=sys)
+
+
+def write_unit_dropin(*, sys: System) -> bool:
+    """Write `UNIT_DROPIN_SCRIPT`'s drop-in for ollama.service; whether it was written.
+
+    Nothing to do without systemd. Never raises: a drop-in that can't be written leaves
+    a unit LePika disables right after the install, so it is logged, not fatal.
+    Streamed, like the script: sudo may prompt, and then the script asks no more.
+    """
+    if sys.which("systemctl") is None:
+        return False
+    try:
+        code = sys.call(_as_root("sh", "-c", UNIT_DROPIN_SCRIPT, sys=sys))
+    except (FriendlyError, OSError) as exc:
+        log.get_logger().warning("ollama.unit_dropin.failed", error=type(exc).__name__)
+        return False
+    if code != 0:
+        log.get_logger().warning("ollama.unit_dropin.failed", code=code)
+        return False
+    return True
 
 
 def install_ollama(info: Machine, *, sys: System) -> None:
@@ -101,6 +140,7 @@ def install_ollama(info: Machine, *, sys: System) -> None:
                 "Install Ollama from https://ollama.com/download/mac then run `lepika` again.",
             )
     elif info.os == "linux":
+        write_unit_dropin(sys=sys)
         # Streamed, not captured: the official script may prompt for sudo, and a
         # password prompt hidden behind captured output looks like a hang.
         code = sys.call(install_command())
@@ -186,23 +226,67 @@ def _privacy_record() -> Path:
     return lepika_home() / "ollama.privacy"
 
 
+def _process_listing(cmd: list[str], *, sys: System, timeout: float | None = None) -> str:
+    """What `ps`/`tasklist` printed, or "" when it can't be read as text.
+
+    log=False: a pure read, and a pid that is simply gone is not a failure. A
+    non-English Windows writes `tasklist`'s piped output in its OEM code page (cp850
+    in German, where "ausgeführt" holds 0x81) while Python decodes with the ANSI one
+    (cp1252), which raises. Text we can't read names no process, so it is no match.
+    """
+    try:
+        return str(sys.run(cmd, check=False, log=False, timeout=timeout).stdout)
+    except ValueError:  # UnicodeDecodeError
+        return ""
+
+
 def _is_ollama_process(pid: int, os_name: str, *, sys: System) -> bool:
     """Does this pid belong to an Ollama, or has the number been recycled?
 
     `ollama.pid` outlives `lepika down`, which leaves the engine running on purpose,
     so it is the one pid file that routinely survives a reboot. By then the OS may
     have handed the number to a stranger while its own Ollama service answers on
-    11434 — the API probe alone would approve signalling that stranger.
+    11434 — the API probe alone would approve signalling that stranger. A listing
+    that can't be decoded proves nothing, so it is False: never signal on a guess.
     """
-    # log=False: a pure read, and a pid that is simply gone is not a failure.
     if os_name == "windows":
-        listed = sys.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], check=False, log=False
+        listed = _process_listing(
+            ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"], sys=sys
         )
-        return "ollama" in str(listed.stdout).lower()
-    listed = sys.run(["ps", "-p", str(pid), "-o", "comm="], check=False, log=False)
+        return "ollama" in listed.lower()
+    listed = _process_listing(["ps", "-p", str(pid), "-o", "comm="], sys=sys)
     # `comm=` is a bare name on Linux and a full path on macOS; both end in the binary.
-    return PurePosixPath(str(listed.stdout).strip()).name.startswith("ollama")
+    return PurePosixPath(listed.strip()).name.startswith("ollama")
+
+
+_DESKTOP_APP_TIMEOUT = 20
+# The app bundle's own executable. Its Contents/Resources/ollama is the server binary,
+# which the `ollama` on PATH links to — so LePika's own engine can run from there too.
+_MAC_APP_EXECUTABLE = "/Ollama.app/Contents/MacOS/"
+_WINDOWS_APP_IMAGE = "ollama app.exe"  # MyAppExeName in Ollama's app/ollama.iss
+
+
+def desktop_app_running(os_name: str, *, sys: System) -> bool:
+    """Is Ollama's desktop app running? It checks ollama.com for updates every hour.
+
+    Linux has no desktop app. A pure read: nothing is logged, and no match (or a
+    listing that can't be decoded) is no app.
+    """
+    if os_name == "macos":
+        listed = _process_listing(["ps", "-axo", "comm="], sys=sys, timeout=_DESKTOP_APP_TIMEOUT)
+        return any(_MAC_APP_EXECUTABLE in line for line in listed.splitlines())
+    if os_name == "windows":
+        listed = _process_listing(
+            ["tasklist", "/FI", f"IMAGENAME eq {_WINDOWS_APP_IMAGE}", "/FO", "CSV", "/NH"],
+            sys=sys,
+            timeout=_DESKTOP_APP_TIMEOUT,
+        )
+        # A match is a CSV row whose first field is the image name. No match is a
+        # single "INFO: …" line, translated on a non-English Windows, so it is never
+        # read for its words: it simply is not a row naming the app.
+        rows = csv.reader(listed.splitlines())
+        return any(row and row[0].strip().lower() == _WINDOWS_APP_IMAGE for row in rows)
+    return False
 
 
 def stop_ollama(
@@ -354,7 +438,7 @@ def ollama_binary_version(*, sys: System) -> str | None:
     return str(found[-1]) if found else None
 
 
-def _unit_state(*, sys: System) -> tuple[bool, bool] | None:
+def unit_state(*, sys: System) -> tuple[bool, bool] | None:
     """(enabled, active) of `ollama.service`, or None when systemd cannot say.
 
     Unknown is not "disabled": restoring from a guess would run `sudo systemctl` on a
@@ -492,12 +576,20 @@ def _update_target(info: Machine, *, sys: System) -> tuple[str | None, bool]:
     return latest_linux_release(info.arch, sys=sys), True
 
 
-def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
+def upgrade_ollama(
+    info: Machine,
+    *,
+    version: str = "",
+    unit: tuple[bool, bool] | None = None,
+    sys: System,
+) -> None:
     """Upgrade the native Ollama in place, each OS through its own package manager.
 
     On Linux the install script re-enables and starts `ollama.service`; the caller
     puts the unit back (`_restore_unit`) whether or not the script succeeded.
     `version` pins the release the script installs there; empty, it takes the latest.
+    `unit` is the unit's (enabled, active) as read before (`unit_state`), None when
+    systemd could not say: it decides whether the unit gets `UNIT_DROPIN_SCRIPT`.
     """
     if info.os == "macos":
         # No Homebrew means the Ollama.app installer, which updates itself.
@@ -512,6 +604,15 @@ def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
         if "ollama" in str(outdated.stdout or "").split():
             sys.run(["brew", "upgrade", "ollama"], check=True)
     elif info.os == "linux":
+        if unit == (True, True):
+            # Enabled and running before: the user's own Ollama, which LePika asks
+            # about once (`ollama_cloud.offer`) instead of changing it unasked.
+            log.get_logger().info("ollama.unit_dropin.skipped", reason="user_service")
+        else:
+            # The unit LePika disabled, or one systemd could not describe: the script
+            # enables and starts it again, so from now on it starts with the cloud
+            # calls off, whichever state `_restore_unit` puts it back in.
+            write_unit_dropin(sys=sys)
         # Streamed, not captured: the script may prompt for sudo. Pinned to the
         # release just compared, so a release published in between is not taken.
         if sys.call(install_command(version)) != 0:
@@ -558,7 +659,7 @@ def update(info: Machine, cfg: Config, *, sys: System) -> list[UpdateStep]:
     # Read before the install script runs: it re-enables and starts the unit. A
     # script that will not run changes nothing, so there is nothing to put back.
     systemd = due and info.os == "linux" and sys.which("systemctl") is not None
-    unit = _unit_state(sys=sys) if systemd else None
+    unit = unit_state(sys=sys) if systemd else None
     step, restored = _update_ollama(
         info, cfg, unit, before, upgrade=due, version=target or "", sys=sys
     )
@@ -606,7 +707,7 @@ def _update_ollama(
 ) -> tuple[UpdateStep, bool]:
     """The Ollama step, and whether `ollama.service` is back as `unit` recorded it.
 
-    `unit` is the unit's (enabled, active) as read before the upgrade (`_unit_state`);
+    `unit` is the unit's (enabled, active) as read before the upgrade (`unit_state`);
     None leaves it as the install script sets it — there is none, or its state could
     not be read. `before` is the binary's version as read then. Without `upgrade` the
     binary is left alone, and only an engine of ours still on an older build moves.
@@ -633,7 +734,7 @@ def _update_ollama(
     restored = True
     if upgrade:
         try:
-            upgrade_ollama(info, version=version, sys=sys)
+            upgrade_ollama(info, version=version, unit=unit, sys=sys)
         except FriendlyError as exc:
             failure = exc
         finally:

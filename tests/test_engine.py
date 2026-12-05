@@ -830,3 +830,87 @@ def test_create_unreachable_engine_is_friendly(tmp_path: Path) -> None:
     assert exc.value.problem == "Could not reach the engine at http://x."
     assert exc.value.fix == engine._unreachable("http://x", False).fix
     assert "lepika up" not in exc.value.fix
+
+
+# What Ollama answers on `GET /api/status`, byte for byte: `StatusHandler` in
+# server/routes.go (v0.40.21 L2712, main L2716) writes `api.StatusResponse`, which is
+# `{"cloud": CloudStatus}`; `CloudStatus` (api/types.go L1088) is `disabled` (bool)
+# and `source`, one of "none", "env", "config" or "both" (internal/cloud/policy.go L10).
+CLOUD_OFF = b'{"cloud":{"disabled":true,"source":"env"}}'
+CLOUD_ON = b'{"cloud":{"disabled":false,"source":"none"}}'
+
+
+def _status_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://x/api/status", code, "status", {}, None)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        (FakeResponse(CLOUD_OFF), "off"),
+        (FakeResponse(CLOUD_ON), "on"),
+        (_status_error(404), "unknown"),  # an Ollama from before `/api/status`
+        (_status_error(500), "unknown"),
+        (urllib.error.URLError("timed out"), "unknown"),
+        (TimeoutError("timed out"), "unknown"),
+        (FakeResponse(fails=TimeoutError("timed out")), "unknown"),
+        (FakeResponse(b"<html>not ollama</html>"), "unknown"),
+        (FakeResponse(b"{}"), "unknown"),
+        (FakeResponse(b'{"cloud":{}}'), "unknown"),
+        (FakeResponse(b'{"cloud":"off"}'), "unknown"),
+        (FakeResponse(b"[]"), "unknown"),
+        # Only a JSON boolean is Ollama's answer; a string or a number is not.
+        (FakeResponse(b'{"cloud":{"disabled":"true"}}'), "unknown"),
+        (FakeResponse(b'{"cloud":{"disabled":1}}'), "unknown"),
+    ],
+)
+def test_cloud_status_reads_what_ollama_reports(answer: Any, status: str) -> None:
+    sys = answering({"/api/status": answer})
+    assert engine.cloud_status("http://x", sys=sys) == status
+    assert [r.full_url for r in sys.requested] == ["http://x/api/status"]
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_refused_status_probe_is_unknown_but_answers_refused(code: int) -> None:
+    """A key-guarded engine refusing the probe is not an Ollama too old to report it."""
+    refused = answering({"/api/status": _status_error(code)})
+    assert engine.cloud_status("http://x", sys=refused) == "unknown"
+    assert engine.cloud_answer("http://x", sys=refused) == "refused"
+
+
+def test_cloud_answer_agrees_with_cloud_status_when_nothing_refused() -> None:
+    assert engine.cloud_answer("http://x", sys=serving("/api/status", CLOUD_OFF)) == "off"
+    assert engine.cloud_answer("http://x", sys=serving("/api/status", CLOUD_ON)) == "on"
+    old = answering({"/api/status": _status_error(404)})
+    assert engine.cloud_answer("http://x", sys=old) == "unknown"
+
+
+def test_cloud_status_is_bounded_by_a_timeout() -> None:
+    sys = serving("/api/status", CLOUD_OFF)
+    engine.cloud_status("http://x", sys=sys)
+    assert sys.request_timeouts == [engine._TAGS_TIMEOUT]
+
+
+def test_cloud_status_sends_a_key_only_as_an_unredirected_header() -> None:
+    canary = "canary-key-4f1d"
+    sys = serving("/api/status", CLOUD_OFF)
+    engine.cloud_status("http://x", key=canary, sys=sys)
+    request = sys.requested[0]
+    sent = request.unredirected_hdrs.get("Authorization") == f"Bearer {canary}"
+    assert sent, "key not sent as an unredirected header"
+    redirectable = any(canary in value for value in request.headers.values())
+    assert not redirectable, "canary leaked into a header a redirect would carry"
+    in_url = canary in request.full_url
+    assert not in_url, "canary leaked into the URL"
+
+
+def test_cloud_status_writes_nothing_to_the_log(capsys: pytest.CaptureFixture[str]) -> None:
+    """A probe doctor asks on every run: it never writes a line, refused or not."""
+    canary = "canary-key-9c2e"
+    engine.cloud_status("http://x", key=canary, sys=answering({"/api/status": _status_error(401)}))
+    logged = paths.logs_dir() / "lepika.log"
+    text = (logged.read_text() if logged.exists() else "") + "".join(capsys.readouterr())
+    leaked = canary in text
+    assert not leaked, "canary leaked"
+    wrote = "status" in text
+    assert not wrote, "the probe wrote a log line"

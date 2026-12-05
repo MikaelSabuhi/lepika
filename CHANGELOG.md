@@ -27,6 +27,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   image already ships them, and then nothing is downloaded.
 - `docs/privacy.md`: what leaves your machine, and each setting that keeps the rest
   at home, with where OpenWebUI reads it.
+- `lepika doctor` reports whether Ollama's cloud calls are off and whether the Ollama
+  desktop app is running.
+- LePika offers once to turn off a reused Ollama's cloud calls (`disable_ollama_cloud`
+  in its server.json).
 
 ### Fixed
 
@@ -135,6 +139,7 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The API proxy `lepika expose` runs never forwards LePika's key or the client's
   address (`X-Forwarded-*`) to the engine; a remote engine with its own key gets only
   that key.
+- On Linux, Ollama's service starts with its cloud calls off from the first start.
 
 ## [0.2.0] - 2026-11-10
 

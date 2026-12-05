@@ -100,7 +100,7 @@ def test_install_ollama_linux_survives_a_failed_optional_step() -> None:
     machine = FakeSystem(which=_systemd("ollama"), codes={"sh -c": 1}, euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
     # And the service the aborted script left enabled still gets disabled.
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 def test_install_ollama_linux_failure_is_friendly() -> None:
@@ -115,7 +115,7 @@ def test_install_ollama_linux_failure_is_friendly() -> None:
 def test_install_ollama_linux_disables_the_systemd_service_the_script_enables() -> None:
     machine = FakeSystem(which=_systemd(), euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 def test_install_ollama_linux_without_systemctl_has_no_service_to_disable() -> None:
@@ -127,14 +127,14 @@ def test_install_ollama_linux_without_systemctl_has_no_service_to_disable() -> N
 def test_install_ollama_as_root_disables_the_unit_without_sudo() -> None:
     machine = FakeSystem(which=_systemd(), euid=0)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [["systemctl", "disable", "--now", "ollama.service"]]
+    assert machine.called[2:] == [["systemctl", "disable", "--now", "ollama.service"]]
 
 
 def test_install_ollama_without_a_uid_disables_the_unit_through_sudo() -> None:
     """Only a uid of exactly 0 is root: a system that reports none is not."""
     machine = FakeSystem(which=_systemd(), euid=None)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 @pytest.mark.parametrize(
@@ -154,7 +154,118 @@ def test_install_ollama_linux_survives_a_failed_service_disable(
     else:
         machine = FakeSystem(which=_systemd(), codes={"sudo": disable}, euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
+
+
+# --- the systemd drop-in that keeps the service's cloud calls off ----------------
+
+_DROPIN = ollama.UNIT_DROPIN_SCRIPT
+
+
+def _script(version: str = "") -> list[str]:
+    return ollama.install_command(version)
+
+
+def test_the_unit_dropin_is_a_fixed_text_that_turns_the_cloud_off() -> None:
+    """Nothing spliced in, so `sh -c` runs no input; world-readable like any unit file."""
+    assert _DROPIN == (
+        "umask 022 && mkdir -p /etc/systemd/system/ollama.service.d && "
+        "printf '%s\\n' '[Service]' 'Environment=OLLAMA_NO_CLOUD=1' "
+        "> /etc/systemd/system/ollama.service.d/lepika-privacy.conf"
+    )
+
+
+def test_linux_install_writes_dropin_before_script() -> None:
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script(), _DISABLE]
+
+
+def test_linux_install_as_root_writes_dropin_without_sudo() -> None:
+    machine = FakeSystem(which=_systemd(), euid=0)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called[0] == ["sh", "-c", _DROPIN]
+
+
+def test_linux_install_without_systemctl_skips_dropin() -> None:
+    machine = FakeSystem()
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called == [_script()]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        1,
+        FriendlyError("Command not found: sudo", "Install sudo or run `lepika doctor`."),
+        PermissionError(13, "Permission denied", "sudo"),
+    ],
+    ids=["exits non-zero", "no sudo", "sudo not executable"],
+)
+def test_dropin_failure_does_not_block_install(failure: int | Exception) -> None:
+    """The unit is disabled right after the script anyway: the drop-in is a second guard."""
+    dropin = " ".join(["sudo", "sh", "-c", _DROPIN])
+    if isinstance(failure, Exception):
+        machine = FakeSystem(which=_systemd(), raises={dropin: failure}, euid=1000)
+    else:
+        machine = FakeSystem(which=_systemd(), codes={dropin: failure}, euid=1000)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called[1:] == [_script(), _DISABLE]
+    events = [json.loads(line) for line in (logs_dir() / "lepika.log").read_text().splitlines()]
+    failed = [e for e in events if e["event"] == "ollama.unit_dropin.failed"]
+    assert [e["level"] for e in failed] == ["warning"]
+
+
+def test_write_unit_dropin_says_whether_it_wrote() -> None:
+    assert ollama.write_unit_dropin(sys=FakeSystem(which=_systemd())) is True
+    assert ollama.write_unit_dropin(sys=FakeSystem()) is False
+    refused = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1})
+    assert ollama.write_unit_dropin(sys=refused) is False
+
+
+def test_linux_upgrade_writes_dropin_before_script() -> None:
+    """The script may enable the unit again: its next start keeps the cloud off too."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script("0.40.21")]
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [(False, False), (True, False), (False, True)],
+    ids=["disabled by LePika", "enabled, stopped", "running, not enabled"],
+)
+def test_upgrade_writes_the_dropin_for_a_unit_the_user_does_not_run(
+    unit: tuple[bool, bool],
+) -> None:
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=unit, sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script("0.40.21")]
+
+
+def test_upgrade_never_changes_a_service_the_user_runs() -> None:
+    """Enabled and running before the upgrade: the user's own Ollama, which LePika asks
+    about once (`ollama_cloud.offer`) rather than changing on its own."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=(True, True), sys=machine)
+    assert machine.called == [_script("0.40.21")]
+    events = [json.loads(line) for line in (logs_dir() / "lepika.log").read_text().splitlines()]
+    skipped = [e for e in events if e["event"] == "ollama.unit_dropin.skipped"]
+    assert [(e["level"], e["reason"]) for e in skipped] == [("info", "user_service")]
+
+
+def test_upgrade_writes_the_dropin_when_systemd_could_not_say() -> None:
+    """An unread state is no evidence of a service the user runs, and the script is
+    about to enable and start the unit: the privacy default applies."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", unit=None, sys=machine)
+    assert machine.called[0] == ["sudo", "sh", "-c", _DROPIN]
+
+
+def test_linux_upgrade_survives_a_failed_dropin() -> None:
+    machine = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1}, euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), sys=machine)
+    assert machine.called[1:] == [_script()]
 
 
 def test_install_ollama_windows_uses_winget() -> None:
@@ -1065,3 +1176,127 @@ def test_latest_release_gives_up_after_two_hops_of_the_same_alias() -> None:
 )
 def test_release_due(installed: str | None, target: str | None, due: bool) -> None:
     assert ollama.release_due(installed, target) is due
+
+
+# The macOS app bundle's own executable (CFBundleExecutable "Ollama", built into
+# Contents/MacOS by scripts/build_darwin.sh), beside the server binary it ships in
+# Contents/Resources — which the `ollama` on PATH links to, so it is LePika's too.
+_MAC_PS = (
+    "/sbin/launchd\n"
+    "/Applications/Ollama.app/Contents/MacOS/Ollama\n"
+    "/Applications/Ollama.app/Contents/Resources/ollama\n"
+    "/usr/bin/login\n"
+)
+# What `ps` lists when only the server binary from the bundle runs: `lepika up`'s own.
+_MAC_PS_SERVER_ONLY = "/sbin/launchd\n/Applications/Ollama.app/Contents/Resources/ollama\n"
+# app/ollama.iss: `#define MyAppExeName "ollama app.exe"`.
+_WIN_APP = '"ollama app.exe","5120","Console","1","61,440 K"\r\n'
+# tasklist's line when nothing matches; translated on a non-English Windows.
+_WIN_NONE = "INFO: No tasks are running which match the specified criteria.\r\n"
+_WIN_TASKLIST = ["tasklist", "/FI", "IMAGENAME eq ollama app.exe", "/FO", "CSV", "/NH"]
+
+
+@pytest.mark.parametrize(
+    ("listed", "running"),
+    [
+        (_MAC_PS, True),
+        (_MAC_PS_SERVER_ONLY, False),
+        ("/sbin/launchd\n/opt/homebrew/bin/ollama\n", False),
+        # A copy run from Downloads is moved to a randomised path before it starts.
+        ("/private/var/folders/x/AppTranslocation/1F/d/Ollama.app/Contents/MacOS/Ollama\n", True),
+        ("", False),
+    ],
+)
+def test_desktop_app_running_on_macos_reads_ps(listed: str, running: bool) -> None:
+    machine = FakeSystem(stdout={"ps": listed})
+    assert ollama.desktop_app_running("macos", sys=machine) is running
+    assert machine.ran == [["ps", "-axo", "comm="]]
+    assert machine.ran_kwargs[0]["log"] is False
+    assert machine.ran_kwargs[0]["check"] is False
+
+
+@pytest.mark.parametrize(
+    ("listed", "running"),
+    [
+        (_WIN_APP, True),
+        ('"Ollama App.exe","5120","Console","1","61,440 K"\r\n', True),
+        (_WIN_NONE, False),
+        ("INFO: Es werden keine Aufgaben mit den angegebenen Kriterien ausgeführt.\r\n", False),
+        ('"ollama.exe","4242","Console","1","94,208 K"\r\n', False),
+        ("", False),
+    ],
+)
+def test_desktop_app_running_on_windows_reads_tasklist(listed: str, running: bool) -> None:
+    machine = FakeSystem(stdout={"tasklist": listed})
+    assert ollama.desktop_app_running("windows", sys=machine) is running
+    assert machine.ran == [_WIN_TASKLIST]
+    assert machine.ran_kwargs[0]["log"] is False
+    assert machine.ran_kwargs[0]["check"] is False
+
+
+def test_desktop_app_running_on_linux_asks_nothing() -> None:
+    """Ollama ships no desktop app for Linux."""
+    machine = FakeSystem()
+    assert ollama.desktop_app_running("linux", sys=machine) is False
+    assert machine.ran == []
+
+
+def _undecodable() -> UnicodeDecodeError:
+    """What `text=True` raises on a German Windows: tasklist writes its OEM code page
+    (cp850, where ü is 0x81) and Python decodes with the ANSI one (cp1252)."""
+    try:
+        "Kriterien ausgeführt.".encode("cp850").decode("cp1252")
+    except UnicodeDecodeError as exc:
+        return exc
+    raise AssertionError("cp1252 decoded 0x81")  # pragma: no cover
+
+
+@pytest.mark.parametrize(("os_name", "program"), [("windows", "tasklist"), ("macos", "ps")])
+def test_a_process_list_that_cannot_be_decoded_is_no_desktop_app(
+    os_name: str, program: str
+) -> None:
+    machine = FakeSystem(raises={program: _undecodable()})
+    assert ollama.desktop_app_running(os_name, sys=machine) is False
+
+
+@pytest.mark.parametrize(("os_name", "program"), [("windows", "tasklist"), ("linux", "ps")])
+def test_a_pid_whose_listing_cannot_be_decoded_is_never_signalled(
+    isolated_home: Path, os_name: str, program: str
+) -> None:
+    """Undecodable means unproven: the pid is not treated as our Ollama (rule 7)."""
+    paths.pid_file("ollama").write_text("4242")
+    machine = answering(True, raises={program: _undecodable()})
+    assert ollama.stop_ollama(os_name, _URL, sys=machine) is False
+    assert machine.signals == []
+    assert not any(cmd[0] == "taskkill" for cmd in machine.ran)
+
+
+@pytest.mark.parametrize("os_name", ["macos", "windows"])
+def test_desktop_app_running_is_bounded_by_a_timeout(os_name: str) -> None:
+    machine = FakeSystem()
+    ollama.desktop_app_running(os_name, sys=machine)
+    assert machine.ran_kwargs[0]["timeout"] == 20
+
+
+@pytest.mark.parametrize(
+    ("codes", "state", "expected"),
+    [
+        ({}, "enabled\n", (True, True)),
+        ({"systemctl is-enabled": 1, "systemctl is-active": 3}, "disabled\n", (False, False)),
+        ({"systemctl is-enabled": 1}, "", None),  # a refused bus prints no state
+    ],
+)
+def test_unit_state_is_public_for_other_modules(
+    codes: dict[str, int], state: str, expected: tuple[bool, bool] | None
+) -> None:
+    fake = FakeSystem(
+        which={"systemctl": "/usr/bin/systemctl"},
+        stdout={"systemctl is-enabled": state},
+        codes=codes,
+    )
+    assert ollama.unit_state(sys=fake) == expected
+    assert not hasattr(ollama, "_unit_state")
+
+
+def test_unit_state_without_systemd_is_unknown() -> None:
+    assert ollama.unit_state(sys=FakeSystem()) is None

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import config, health, server, serving
+from lepika import config, engine, health, ollama, ollama_cloud, server, serving
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -37,6 +37,62 @@ def _finding(probe: Callable[[], bool]) -> bool:
 def _answers(cmd: list[str], *, sys: System) -> bool:
     """Does `cmd` exit 0 — and does it answer at all?"""
     return _finding(lambda: bool(sys.run(cmd, check=False, timeout=20, log=False).returncode == 0))
+
+
+def _cloud_fix(answer: str, cfg: config.Config, *, sys: System) -> str:
+    """The fix for a cloud row that isn't green, naming the server.json this Ollama reads."""
+    if answer == "on":
+        # Asked only for a row that needs it: it may ask systemd about ollama.service.
+        path, _needs_root = ollama_cloud.server_json_path(sys=sys)
+        if str(path) in cfg.ollama_cloud_declined:
+            # `lepika` won't ask again, so running it would change nothing.
+            return (
+                "You said no when LePika asked. To be asked again, remove its path from "
+                f"ollama_cloud_declined in {ollama_cloud.shown(config.config_path())} and "
+                'run `lepika`; or add {"disable_ollama_cloud": true} to '
+                f"{ollama_cloud.shown(path)} and restart Ollama"
+            )
+        return (
+            'Run `lepika` to turn them off, or add {"disable_ollama_cloud": true} to '
+            f"{ollama_cloud.shown(path)} and restart Ollama"
+        )
+    if answer == "refused":
+        # A 401/403: something guarding the port wants a key, which says nothing of age.
+        path, _needs_root = ollama_cloud.server_json_path(sys=sys)
+        return (
+            "Couldn't ask Ollama whether its cloud calls are off. To make sure, add "
+            f'{{"disable_ollama_cloud": true}} to {ollama_cloud.shown(path)} and restart Ollama'
+        )
+    if answer == "unknown":
+        # Typically a 404: the engine predates `/api/status`.
+        return "Your Ollama is too old to report it — `lepika update`"
+    return ""
+
+
+def _ollama_privacy(
+    info: Machine, cfg: config.Config, engine_ok: bool, *, sys: System
+) -> list[CheckResult]:
+    """Does this machine's Ollama keep to itself? Its cloud calls, and the desktop app.
+
+    The cloud row needs an engine to ask; when none answers, "Engine responding" is
+    already the finding. The desktop app checks for updates with or without one.
+    """
+    rows: list[CheckResult] = []
+    if engine_ok:
+        answer = engine.cloud_answer(cfg.engine_url, cfg.engine_key, sys=sys)
+        rows.append(
+            CheckResult("Ollama cloud calls off", answer == "off", _cloud_fix(answer, cfg, sys=sys))
+        )
+    if _finding(lambda: ollama.desktop_app_running(info.os, sys=sys)):
+        rows.append(
+            CheckResult(
+                "Ollama desktop app not running",
+                False,
+                "It checks ollama.com for updates every hour; quit it and turn off "
+                "'Open at login' to stop that — LePika runs its own engine",
+            )
+        )
+    return rows
 
 
 def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
@@ -89,19 +145,28 @@ def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
                 )
             )
     vllm = serving.vllm_active(cfg)
-    checks += [
+    engine_ok = (
+        health.vllm_up(server.VLLM_URL, sys=sys)
+        if vllm
+        else health.api_up(cfg.engine_url, key=cfg.engine_key, sys=sys)
+    )
+    checks.append(
         CheckResult(
             "Engine (vLLM) responding" if vllm else "Engine responding",
-            health.vllm_up(server.VLLM_URL, sys=sys)
-            if vllm
-            else health.api_up(cfg.engine_url, key=cfg.engine_key, sys=sys),
+            engine_ok,
             "Run `lepika up` to start it; logs: `lepika logs`"
             if cfg.engine_managed
             # A rotated key and a dead box look identical from here, so name both.
             else f"{cfg.engine_url} is not answering — check that machine, or the key "
             f"changed: `lepika connect {cfg.engine_url}` asks for it — or "
             "`lepika connect --local`",
-        ),
+        )
+    )
+    if cfg.mode == "express" and cfg.engine_managed:
+        # This machine's Ollama only: a `lepika connect` engine is the user's other
+        # box, and Server mode's engine is a container LePika configures itself.
+        checks += _ollama_privacy(info, cfg, engine_ok, sys=sys)
+    checks += [
         CheckResult(
             "OpenWebUI responding",
             health.webui_up(cfg.webui_port, sys=sys),

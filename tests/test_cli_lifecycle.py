@@ -19,11 +19,15 @@ INFO = detect.Machine(
 )
 
 
+# An Ollama whose cloud calls are already off: `up` has nothing to offer it.
+CLOUD_OFF = FakeResponse(b'{"cloud":{"disabled":true,"source":"env"}}')
+
+
 def engine_running(url: str = config.DEFAULT_ENGINE_URL) -> FakeSystem:
     """Ollama installed, and an engine already answering at `url`."""
     return FakeSystem(
         which={"ollama": "/usr/local/bin/ollama"},
-        urls=routes({f"{url}/api/version": FakeResponse(b"{}")}),
+        urls=routes({f"{url}/api/version": FakeResponse(b"{}"), f"{url}/api/status": CLOUD_OFF}),
     )
 
 
@@ -245,6 +249,7 @@ def test_up_notes_the_context_length_of_the_engine_the_config_names(
         urls=routes(
             {
                 "http://127.0.0.1:11500/api/version": FakeResponse(b"{}"),
+                "http://127.0.0.1:11500/api/status": CLOUD_OFF,
                 "http://127.0.0.1:11434/api/version": OSError("connection refused"),
             }
         ),
@@ -262,5 +267,9 @@ def test_up_notes_the_context_length_of_the_engine_the_config_names(
     result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=engine, machine=found))
     assert result.exit_code == 0, result.output
     assert "Ollama was already running" in result.output
-    assert [r.full_url for r in engine.requested] == ["http://127.0.0.1:11500/api/version"]
+    # The cloud offer, after the start, asks the same engine.
+    assert [r.full_url for r in engine.requested] == [
+        "http://127.0.0.1:11500/api/version",
+        "http://127.0.0.1:11500/api/status",
+    ]
     assert len(order) == 1 and "11500" in order[0]

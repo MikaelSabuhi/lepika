@@ -109,7 +109,7 @@ def routes(
 class FakeSystem:
     """Implements `lepika.system.System` without touching the machine; records every call.
 
-    `stdout`, `codes` and `raises` answer by the leading words of the argv: a
+    `stdout`, `stderr`, `codes` and `raises` answer by the leading words of the argv: a
     matching `run`, `call` or `stream` is recorded, then raises (a timeout, say).
     A `stdout` list answers that command's successive runs in order, its last item
     repeating: the same question asked before and after an upgrade.
@@ -134,6 +134,7 @@ class FakeSystem:
         self,
         *,
         stdout: dict[str, str | list[str]] | None = None,
+        stderr: dict[str, str] | None = None,
         codes: dict[str, int] | None = None,
         which: dict[str, str] | None = None,
         environ: dict[str, str] | None = None,
@@ -163,6 +164,7 @@ class FakeSystem:
         self.route = route_address
         self.hosts = list(host_addresses)
         self.stdout = stdout or {}
+        self.stderr = stderr or {}
         self._outputs_served: dict[str, int] = {}
         self.while_streaming = while_streaming
         self.while_running = while_running
@@ -237,7 +239,8 @@ class FakeSystem:
                 f"Command failed: {' '.join(cmd)}",
                 f"Details were logged to {proc._log_path()}",
             )
-        return subprocess.CompletedProcess(list(cmd), code, stdout=self._output(cmd), stderr="")
+        stderr: str = _leading(self.stderr, cmd, "")
+        return subprocess.CompletedProcess(list(cmd), code, stdout=self._output(cmd), stderr=stderr)
 
     def _output(self, cmd: Sequence[str]) -> str:
         line = " ".join(cmd)
@@ -357,8 +360,9 @@ class FakeUI(ui.UI):
     `answers` answer `ask` and `confirms` answer `confirm`, in order. A caller's own
     `reader`/`confirm_reader` answers instead, so a reader that asserts on what it was
     handed keeps doing so. `no_terminal` makes every question meet EOF, which the real
-    policy in `UI.ask`/`UI.confirm` then handles. Every question is recorded in
-    `asked`/`confirmed` with the keywords its reader received; one nobody scripted
+    policy in `UI.ask`/`UI.confirm` then handles, and makes `interactive` answer False.
+    Every question is recorded in `asked`/`confirmed` with the keywords its reader
+    received; one nobody scripted
     raises `UnansweredQuestion`. `secrets` (or a caller's `secret_reader`) answer
     `ask_secret` the same way, each prompt recorded in `secret_prompts`; with
     `no_terminal` there is no echo-free input, so `ask_secret` answers None.
@@ -394,6 +398,9 @@ class FakeUI(ui.UI):
             confirm_reader=self._read_confirm,
             secret_reader=self._read_secret,
         )
+
+    def interactive(self) -> bool:
+        return not self.no_terminal
 
     def _read_secret(self, prompt: str) -> str | None:
         self.secret_prompts.append(prompt)

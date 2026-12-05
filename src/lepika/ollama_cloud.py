@@ -125,11 +125,6 @@ def merge_disable(path: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
-def _as_root(*argv: str, sys: System) -> list[str]:
-    """`argv` run as root: through `sudo` unless LePika already is (`ollama._systemctl`)."""
-    return list(argv) if sys.euid() == 0 else ["sudo", *argv]
-
-
 def _merge_as_root(path: Path, *, sys: System) -> None:
     """`merge_disable` for a file only root may write, every step an argv.
 
@@ -142,7 +137,7 @@ def _merge_as_root(path: Path, *, sys: System) -> None:
     target = _text(path)
     if sys.euid() != 0 and sys.call(["sudo", "-v"]) != 0:
         raise _failed(path)
-    read = sys.run(_as_root("cat", target, sys=sys), check=False, log=False, ok=(0, 1))
+    read = sys.run(ollama._as_root("cat", target, sys=sys), check=False, log=False, ok=(0, 1))
     content = _merged(str(read.stdout) if read.returncode == 0 else None, path)
     if content is None:
         return
@@ -150,7 +145,7 @@ def _merge_as_root(path: Path, *, sys: System) -> None:
     try:
         fsio.write_private(tmp, content)
         argv = ["install", "-o", "ollama", "-g", "ollama", "-m", "0644", "-D", str(tmp), target]
-        code = sys.call(_as_root(*argv, sys=sys))
+        code = sys.call(ollama._as_root(*argv, sys=sys))
     finally:
         tmp.unlink(missing_ok=True)
     if code != 0:
@@ -160,7 +155,7 @@ def _merge_as_root(path: Path, *, sys: System) -> None:
 def _restart_line(info: Machine, needs_root: bool, desktop_app: bool, *, sys: System) -> str:
     """How whoever runs this Ollama restarts it."""
     if needs_root:
-        return f"`{' '.join(_as_root('systemctl', 'restart', 'ollama', sys=sys))}`"
+        return f"`{' '.join(ollama._as_root('systemctl', 'restart', 'ollama', sys=sys))}`"
     if desktop_app:
         where = "menu bar" if info.os == "macos" else "tray"
         return f"quit Ollama from the {where} and open it again"

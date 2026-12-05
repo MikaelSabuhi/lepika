@@ -139,6 +139,7 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The API proxy `lepika expose` runs never forwards LePika's key or the client's
   address (`X-Forwarded-*`) to the engine; a remote engine with its own key gets only
   that key.
+- On Linux, Ollama's service starts with its cloud calls off from the first start.
 
 ## [0.2.0] - 2026-11-10
 

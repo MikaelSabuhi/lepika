@@ -100,7 +100,7 @@ def test_install_ollama_linux_survives_a_failed_optional_step() -> None:
     machine = FakeSystem(which=_systemd("ollama"), codes={"sh -c": 1}, euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
     # And the service the aborted script left enabled still gets disabled.
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 def test_install_ollama_linux_failure_is_friendly() -> None:
@@ -115,7 +115,7 @@ def test_install_ollama_linux_failure_is_friendly() -> None:
 def test_install_ollama_linux_disables_the_systemd_service_the_script_enables() -> None:
     machine = FakeSystem(which=_systemd(), euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 def test_install_ollama_linux_without_systemctl_has_no_service_to_disable() -> None:
@@ -127,14 +127,14 @@ def test_install_ollama_linux_without_systemctl_has_no_service_to_disable() -> N
 def test_install_ollama_as_root_disables_the_unit_without_sudo() -> None:
     machine = FakeSystem(which=_systemd(), euid=0)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [["systemctl", "disable", "--now", "ollama.service"]]
+    assert machine.called[2:] == [["systemctl", "disable", "--now", "ollama.service"]]
 
 
 def test_install_ollama_without_a_uid_disables_the_unit_through_sudo() -> None:
     """Only a uid of exactly 0 is root: a system that reports none is not."""
     machine = FakeSystem(which=_systemd(), euid=None)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
 
 
 @pytest.mark.parametrize(
@@ -154,7 +154,86 @@ def test_install_ollama_linux_survives_a_failed_service_disable(
     else:
         machine = FakeSystem(which=_systemd(), codes={"sudo": disable}, euid=1000)
     ollama.install_ollama(info_for("linux"), sys=machine)
-    assert machine.called[1:] == [_DISABLE]
+    assert machine.called[2:] == [_DISABLE]
+
+
+# --- the systemd drop-in that keeps the service's cloud calls off ----------------
+
+_DROPIN = ollama.UNIT_DROPIN_SCRIPT
+
+
+def _script(version: str = "") -> list[str]:
+    return ollama.install_command(version)
+
+
+def test_the_unit_dropin_is_a_fixed_text_that_turns_the_cloud_off() -> None:
+    """Nothing spliced in, so `sh -c` runs no input; world-readable like any unit file."""
+    assert _DROPIN == (
+        "umask 022 && mkdir -p /etc/systemd/system/ollama.service.d && "
+        "printf '%s\\n' '[Service]' 'Environment=OLLAMA_NO_CLOUD=1' "
+        "> /etc/systemd/system/ollama.service.d/lepika-privacy.conf"
+    )
+
+
+def test_linux_install_writes_dropin_before_script() -> None:
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script(), _DISABLE]
+
+
+def test_linux_install_as_root_writes_dropin_without_sudo() -> None:
+    machine = FakeSystem(which=_systemd(), euid=0)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called[0] == ["sh", "-c", _DROPIN]
+
+
+def test_linux_install_without_systemctl_skips_dropin() -> None:
+    machine = FakeSystem()
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called == [_script()]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        1,
+        FriendlyError("Command not found: sudo", "Install sudo or run `lepika doctor`."),
+        PermissionError(13, "Permission denied", "sudo"),
+    ],
+    ids=["exits non-zero", "no sudo", "sudo not executable"],
+)
+def test_dropin_failure_does_not_block_install(failure: int | Exception) -> None:
+    """The unit is disabled right after the script anyway: the drop-in is a second guard."""
+    dropin = " ".join(["sudo", "sh", "-c", _DROPIN])
+    if isinstance(failure, Exception):
+        machine = FakeSystem(which=_systemd(), raises={dropin: failure}, euid=1000)
+    else:
+        machine = FakeSystem(which=_systemd(), codes={dropin: failure}, euid=1000)
+    ollama.install_ollama(info_for("linux"), sys=machine)
+    assert machine.called[1:] == [_script(), _DISABLE]
+    events = [json.loads(line) for line in (logs_dir() / "lepika.log").read_text().splitlines()]
+    failed = [e for e in events if e["event"] == "ollama.unit_dropin.failed"]
+    assert [e["level"] for e in failed] == ["warning"]
+
+
+def test_write_unit_dropin_says_whether_it_wrote() -> None:
+    assert ollama.write_unit_dropin(sys=FakeSystem(which=_systemd())) is True
+    assert ollama.write_unit_dropin(sys=FakeSystem()) is False
+    refused = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1})
+    assert ollama.write_unit_dropin(sys=refused) is False
+
+
+def test_linux_upgrade_writes_dropin_before_script() -> None:
+    """The script may enable the unit again: its next start keeps the cloud off too."""
+    machine = FakeSystem(which=_systemd(), euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), version="0.40.21", sys=machine)
+    assert machine.called == [["sudo", "sh", "-c", _DROPIN], _script("0.40.21")]
+
+
+def test_linux_upgrade_survives_a_failed_dropin() -> None:
+    machine = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1}, euid=1000)
+    ollama.upgrade_ollama(info_for("linux"), sys=machine)
+    assert machine.called[1:] == [_script()]
 
 
 def test_install_ollama_windows_uses_winget() -> None:

@@ -32,6 +32,19 @@ def install_command(version: str = "") -> list[str]:
     return ["sh", "-c", OLLAMA_INSTALL_SCRIPT, "sh", version]
 
 
+# A systemd drop-in giving ollama.service OLLAMA_NO_CLOUD=1, written before the install
+# script runs: the script's own `daemon-reload` reads it, so the unit's first start
+# already has the cloud calls off, as does any later start by a user who enables it
+# again. A fixed text with nothing spliced in, so `sh -c` runs no input. `umask 022`:
+# sudo keeps the user's umask where it is stricter than its own, and a unit file is
+# world-readable, as `systemctl cat` expects.
+UNIT_DROPIN_SCRIPT = (
+    "umask 022 && mkdir -p /etc/systemd/system/ollama.service.d && "
+    "printf '%s\\n' '[Service]' 'Environment=OLLAMA_NO_CLOUD=1' "
+    "> /etc/systemd/system/ollama.service.d/lepika-privacy.conf"
+)
+
+
 # winget's APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE ("No applicable update found"):
 # `winget upgrade` exits with it when Ollama is already the latest version. Python
 # reports it unsigned on Windows; the signed 32-bit form is accepted as well.
@@ -82,14 +95,39 @@ _TAGGED_DOWNLOAD = re.compile(
 _PROBE_TIMEOUT = 5.0
 
 
-def _systemctl(*args: str, sys: System) -> list[str]:
-    """`systemctl` changing a system unit: through `sudo` unless LePika already is root.
+def _as_root(*argv: str, sys: System) -> list[str]:
+    """`argv` run as root: through `sudo` unless LePika already is.
 
     A server whose root has a password may have no `sudo` at all — the Ollama install
     script supports that — and root needs none. Only a uid of exactly 0 skips it: a
     platform with no uid at all gets `sudo`, as it always has.
     """
-    return ["systemctl", *args] if sys.euid() == 0 else ["sudo", "systemctl", *args]
+    return list(argv) if sys.euid() == 0 else ["sudo", *argv]
+
+
+def _systemctl(*args: str, sys: System) -> list[str]:
+    """`systemctl` changing a system unit (`_as_root`)."""
+    return _as_root("systemctl", *args, sys=sys)
+
+
+def write_unit_dropin(*, sys: System) -> bool:
+    """Write `UNIT_DROPIN_SCRIPT`'s drop-in for ollama.service; whether it was written.
+
+    Nothing to do without systemd. Never raises: a drop-in that can't be written leaves
+    a unit LePika disables right after the install, so it is logged, not fatal.
+    Streamed, like the script: sudo may prompt, and then the script asks no more.
+    """
+    if sys.which("systemctl") is None:
+        return False
+    try:
+        code = sys.call(_as_root("sh", "-c", UNIT_DROPIN_SCRIPT, sys=sys))
+    except (FriendlyError, OSError) as exc:
+        log.get_logger().warning("ollama.unit_dropin.failed", error=type(exc).__name__)
+        return False
+    if code != 0:
+        log.get_logger().warning("ollama.unit_dropin.failed", code=code)
+        return False
+    return True
 
 
 def install_ollama(info: Machine, *, sys: System) -> None:
@@ -102,6 +140,7 @@ def install_ollama(info: Machine, *, sys: System) -> None:
                 "Install Ollama from https://ollama.com/download/mac then run `lepika` again.",
             )
     elif info.os == "linux":
+        write_unit_dropin(sys=sys)
         # Streamed, not captured: the official script may prompt for sudo, and a
         # password prompt hidden behind captured output looks like a hang.
         code = sys.call(install_command())
@@ -557,6 +596,9 @@ def upgrade_ollama(info: Machine, *, version: str = "", sys: System) -> None:
         if "ollama" in str(outdated.stdout or "").split():
             sys.run(["brew", "upgrade", "ollama"], check=True)
     elif info.os == "linux":
+        # The script enables and starts the unit again: from now on it starts with the
+        # cloud calls off, whichever state `_restore_unit` puts it back in.
+        write_unit_dropin(sys=sys)
         # Streamed, not captured: the script may prompt for sudo. Pinned to the
         # release just compared, so a release published in between is not taken.
         if sys.call(install_command(version)) != 0:

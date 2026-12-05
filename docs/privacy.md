@@ -22,6 +22,12 @@ off.
 **The Ollama LePika starts** runs with `OLLAMA_NO_CLOUD=1`, from the same table as
 every other process, so its cloud calls are off from its first start.
 
+**On Linux**, before Ollama's install script runs (on setup and on `lepika update`),
+LePika writes the systemd drop-in
+`/etc/systemd/system/ollama.service.d/lepika-privacy.conf`, which gives the script's
+`ollama.service` `OLLAMA_NO_CLOUD=1`: whenever that service starts, its cloud calls
+are already off.
+
 **An Ollama you already run** (the desktop app, a `brew services` Ollama, the Linux
 `ollama.service`, or your own `ollama serve`) keeps its own environment, so LePika
 uses it as it is and asks once, on `lepika up` from a terminal: "Turn that off?" Enter

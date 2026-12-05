@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
-from lepika import health, log, ollama, openwebui
+from lepika import health, log, offline_models, ollama, openwebui
 from lepika.config import Config
 from lepika.detect import Machine
-from lepika.paths import logs_dir
+from lepika.errors import FriendlyError
+from lepika.paths import logs_dir, openwebui_data_dir
 from lepika.system import System
 from lepika.ui import UI
 from lepika.updates import UpdateStep, changed
+
+
+@dataclass(frozen=True)
+class _Fetched:
+    arrived: bool  # a model that was missing is on disk now
+    failed: UpdateStep | None  # what to tell the user when a download failed
 
 
 class ExpressBackend:
@@ -42,6 +50,13 @@ class ExpressBackend:
             after_engine()
         if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
             self.ui.say("Restarted OpenWebUI to apply privacy settings.")
+        # Never downloaded here: a start must work with the network off, and chat
+        # does without these models.
+        if offline_models.missing(openwebui_data_dir()):
+            self.ui.say(
+                "[yellow]Document uploads and voice input need models that aren't "
+                "downloaded yet — run `lepika update` while online.[/yellow]"
+            )
         return health.webui_url(cfg.webui_port)
 
     def _ensure_ollama(self, info: Machine, cfg: Config) -> None:
@@ -72,15 +87,38 @@ class ExpressBackend:
             check=True,
         )
         after = openwebui.openwebui_version(sys=self.sys)
+        models = self._fetch_offline_models()
         if before is not None and before == after:
-            # Unchanged: a running UI is not interrupted for nothing.
+            # Unchanged: a running UI is not interrupted for nothing. OpenWebUI loads
+            # its embedding model once, at startup, so one that started without the
+            # models just downloaded restarts to use them.
+            if models.arrived and health.webui_up(cfg.webui_port, sys=self.sys):
+                openwebui.restart_openwebui(cfg, info.os, sys=self.sys)
             steps.append(UpdateStep("OpenWebUI", "current", after))
-            return steps
-        # A restart, not a stop-then-probe: the upgraded build only takes effect once
-        # the old server is really gone. An unknown version restarts too.
-        openwebui.restart_openwebui(cfg, info.os, sys=self.sys)
-        steps.append(UpdateStep("OpenWebUI", "upgraded", changed(before, after)))
+        else:
+            # A restart, not a stop-then-probe: the upgraded build only takes effect once
+            # the old server is really gone. An unknown version restarts too.
+            openwebui.restart_openwebui(cfg, info.os, sys=self.sys)
+            steps.append(UpdateStep("OpenWebUI", "upgraded", changed(before, after)))
+        if models.failed is not None:
+            steps.append(models.failed)
         return steps
+
+    def _fetch_offline_models(self) -> _Fetched:
+        """Refresh the models OpenWebUI's offline mode reads; `hf` skips complete files.
+
+        A failure is reported, not raised: chat works without these models, and the
+        engine and UI upgrades before it have already happened.
+        """
+        data_dir = openwebui_data_dir()
+        needed = offline_models.missing(data_dir)
+        failed = None
+        try:
+            offline_models.fetch(data_dir, sys=self.sys)
+        except FriendlyError as exc:
+            failed = UpdateStep("Document and voice models", "note", f"{exc.problem} {exc.fix}")
+        still = offline_models.missing(data_dir)
+        return _Fetched(arrived=any(m not in still for m in needed), failed=failed)
 
     def logs(self, lines: int) -> list[tuple[str, str]]:
         """`lepika logs` in Express mode: the tail of every file under ~/.lepika/logs."""

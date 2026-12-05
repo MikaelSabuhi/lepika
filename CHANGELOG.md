@@ -15,6 +15,14 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   into Ollama under the same name — on any engine, remote ones included.
 - The quantization picker lists GGUF builds whose file names carry no standard
   quantization (e.g. `…-Mix-31G.gguf`) under their file name, instead of hiding them.
+- In Express mode, the models OpenWebUI needs for document uploads and voice input
+  (an embedding model, a small auxiliary model and Whisper `base`) are downloaded
+  anonymously from Hugging Face on first setup and refreshed by `lepika update`, so
+  both keep working with OpenWebUI offline. An embedding model an earlier OpenWebUI
+  already downloaded is copied over instead. When they are missing, `lepika up` still
+  starts and says to run `lepika update` while online.
+- `docs/privacy.md`: what leaves your machine, and each setting that keeps the rest
+  at home, with where OpenWebUI reads it.
 
 ### Fixed
 
@@ -80,6 +88,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the context-length note on `lepika up` follows `engine_url`.
 - LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
   change.
+- In Express mode, OpenWebUI features that only work by reaching the internet are
+  forced off at every start: community sharing, external profile pictures, code
+  interpreter and code execution, web search, image generation, direct connections
+  and OAuth sign-up. Images from other sites no longer load in chats: the UI loads
+  only from itself.
+- `lepika up` no longer runs `uv tool install` when OpenWebUI is already installed,
+  and starts it without asking the package index anything.
 
 ### Security
 
@@ -93,6 +108,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Homebrew analytics are off for LePika's brew calls.
 - Tokens exported in your shell no longer reach processes that don't need them.
 - ollama.log and openwebui.log are readable only by you.
+- In Express mode, OpenWebUI's telemetry, update check and OpenAI connection are off,
+  and so are the usage reports of the libraries it runs on.
+- Variables set in your shell (provider keys, engine lists, webhooks, proxies) no
+  longer reach OpenWebUI in Express mode; it starts from only what it needs to run.
 
 ## [0.2.0] - 2026-11-10
 

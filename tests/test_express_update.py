@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import Answer, FakeResponse, FakeSystem, FakeUI, routes
+from fakes import Answer, FakeResponse, FakeSystem, FakeUI, offline_models_present, routes
 
-from lepika import config, detect, health, ollama, openwebui, paths
+from lepika import config, detect, health, offline_models, ollama, openwebui, paths
 from lepika.errors import FriendlyError
 from lepika.express import ExpressBackend
 from lepika.updates import UpdateStep
@@ -442,6 +442,7 @@ def test_update_fails_loudly_when_openwebui_cannot_upgrade(restarts: list[str]) 
 
 
 def test_update_does_not_restart_an_unchanged_openwebui(restarts: list[str]) -> None:
+    offline_models_present(paths.openwebui_data_dir())
     machine = _linux_run(0, 0)
     machine.stdout["uv tool list"] = "open-webui v0.6.5\n- open-webui\n"
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
@@ -455,6 +456,71 @@ def test_update_restarts_an_upgraded_openwebui(restarts: list[str]) -> None:
     steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
     assert restarts == ["ui"]
     assert UpdateStep("OpenWebUI", "upgraded", "0.6.5 → 0.6.6") in steps
+
+
+def _model_downloads(machine: FakeSystem) -> list[list[str]]:
+    return [cmd for cmd, _ in machine.streamed if "huggingface_hub" in cmd]
+
+
+_WEBUI_HEALTH = "http://127.0.0.1:3000/health"
+
+
+def _current_webui(*, answering: bool) -> FakeSystem:
+    """OpenWebUI already current, and up or not; each model download lands in full."""
+    machine = _linux_run(0, 0)
+    machine.stdout["uv tool list"] = "open-webui v0.6.5\n- open-webui\n"
+    data_dir = paths.openwebui_data_dir()
+    machine.while_streaming = lambda cmd, cwd: offline_models_present(data_dir)
+    webui: Answer = FakeResponse() if answering else OSError("connection refused")
+    machine.urls = routes({_VERSION_URL: _serving("0.34.0"), _WEBUI_HEALTH: webui})
+    return machine
+
+
+def test_update_fetches_missing_models(restarts: list[str]) -> None:
+    """A running UI that started without them loads them only on a restart: OpenWebUI
+    reads its embedding model once, at startup."""
+    data_dir = paths.openwebui_data_dir()
+    machine = _current_webui(answering=True)
+    steps = ExpressBackend(sys=machine, ui=FakeUI()).update(_info("linux"), config.Config())
+    downloads = _model_downloads(machine)
+    assert [cmd[cmd.index("download") + 1] for cmd in downloads] == [
+        m.repo for m in offline_models.OFFLINE_MODELS
+    ]
+    caches = [Path(cmd[cmd.index("--cache-dir") + 1]) for cmd in downloads]
+    assert all(cache.is_relative_to(data_dir) for cache in caches)
+    assert offline_models.missing(data_dir) == []
+    assert restarts == ["ui"]
+    assert UpdateStep("OpenWebUI", "current", "0.6.5") in steps
+
+
+def test_update_starts_no_stopped_ui_for_new_models(restarts: list[str]) -> None:
+    """The next `lepika up` loads them; `update` starts nothing that was not running."""
+    machine = _current_webui(answering=False)
+    ExpressBackend(sys=machine, ui=FakeUI()).update(_info("linux"), config.Config())
+    assert len(_model_downloads(machine)) == len(offline_models.OFFLINE_MODELS)
+    assert restarts == []
+
+
+def test_update_refreshes_models_that_are_present(restarts: list[str]) -> None:
+    """`hf` skips what is complete and brings a newer revision down; an unchanged UI
+    with its models already loaded is left running."""
+    offline_models_present(paths.openwebui_data_dir())
+    machine = _current_webui(answering=True)
+    ExpressBackend(sys=machine, ui=FakeUI()).update(_info("linux"), config.Config())
+    assert len(_model_downloads(machine)) == len(offline_models.OFFLINE_MODELS)
+    assert restarts == []
+
+
+def test_update_reports_a_failed_model_download_and_carries_on(restarts: list[str]) -> None:
+    """Chat works without these models: a failed download is said, not fatal."""
+    machine = _linux_run(0, 0, stream=(1, "connection reset"))
+    machine.stdout["uv tool list"] = ["open-webui v0.6.5\n", "open-webui v0.6.6\n"]
+    steps = _update(_info("linux"), machine, engine=_serving("0.34.0"))
+    assert UpdateStep("OpenWebUI", "upgraded", "0.6.5 → 0.6.6") in steps
+    assert restarts == ["ui"]
+    note = steps[-1]
+    assert (note.component, note.outcome) == ("Document and voice models", "note")
+    assert "lepika update" in note.detail
 
 
 def test_update_skips_the_engine_entirely_when_it_is_remote(restarts: list[str]) -> None:

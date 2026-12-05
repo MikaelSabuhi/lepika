@@ -100,11 +100,81 @@ def test_start_openwebui_passes_the_engine_key_to_openwebui(isolated_home: Path)
     assert json.loads(env["OLLAMA_API_CONFIGS"]) == {"0": {"key": "k"}}
 
 
-def test_start_openwebui_omits_the_key_config_when_there_is_no_key(isolated_home: Path) -> None:
+def test_start_openwebui_sends_no_key_config_when_there_is_no_key(isolated_home: Path) -> None:
     sys = FakeSystem()
     openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=sys)
     _, env, _ = sys.spawned[0]
-    assert "OLLAMA_API_CONFIGS" not in env
+    assert json.loads(env["OLLAMA_API_CONFIGS"]) == {}
+
+
+def test_webui_env_ignores_hostile_shell(isolated_home: Path) -> None:
+    """OpenWebUI reads dozens of variables; a shell's provider keys, engine list,
+    webhook, licence and proxy must never steer it off this machine."""
+    sys = FakeSystem(
+        environ={
+            "OPENAI_API_KEY": "canary",
+            "OLLAMA_BASE_URLS": "http://evil",
+            "WEBHOOK_URL": "http://evil",
+            "HF_TOKEN": "canary",
+            "LICENSE_KEY": "x",
+            "CUSTOM_NAME": "x",
+            "HTTPS_PROXY": "http://p",
+            "PATH": "/bin",
+            "LC_ALL": "C",
+        }
+    )
+    cfg = Config()
+    openwebui.start_openwebui(cfg.webui_port, cfg.engine_url, sys=sys)
+    _, env, _ = sys.spawned[0]
+    assert env["OLLAMA_BASE_URLS"] == cfg.engine_url
+    assert env["OLLAMA_BASE_URL"] == cfg.engine_url
+    assert env["PATH"] == "/bin"
+    assert env["LC_ALL"] == "C"
+    shell_only = (
+        "OPENAI_API_KEY",
+        "WEBHOOK_URL",
+        "HF_TOKEN",
+        "LICENSE_KEY",
+        "CUSTOM_NAME",
+        "HTTPS_PROXY",
+    )
+    leaked = any(k in env for k in shell_only)
+    assert not leaked
+
+
+def test_webui_env_forces_privacy_table(isolated_home: Path) -> None:
+    sys = FakeSystem(environ={"ENABLE_OPENAI_API": "true", "OFFLINE_MODE": "false"})
+    openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=sys)
+    _, env, _ = sys.spawned[0]
+    forced = privacy.PROFILES["openwebui"].force
+    assert {k: env.get(k) for k in forced} == dict(forced)
+    assert env["CONTENT_SECURITY_POLICY"] == privacy.CSP
+
+
+def test_webui_env_cache_dirs_under_data_dir(isolated_home: Path) -> None:
+    """Models and caches land in LePika's data dir, laid out as the Docker image lays
+    them under /app/backend/data/cache, never in the user's ~/.cache."""
+    sys = FakeSystem()
+    openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=sys)
+    _, env, _ = sys.spawned[0]
+    cache = paths.openwebui_data_dir() / "cache"
+    expected = {
+        "SENTENCE_TRANSFORMERS_HOME": cache / "embedding" / "models",
+        "HF_HOME": cache / "huggingface",
+        "WHISPER_MODEL_DIR": cache / "whisper" / "models",
+        "TIKTOKEN_CACHE_DIR": cache / "tiktoken",
+    }
+    assert openwebui.cache_dirs(paths.openwebui_data_dir()) == expected
+    assert {k: env[k] for k in expected} == {k: str(v) for k, v in expected.items()}
+
+
+def test_webui_serve_runs_with_uv_offline(isolated_home: Path) -> None:
+    """`uv tool run` would otherwise resolve open-webui against the index on every start."""
+    sys = FakeSystem()
+    openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=sys)
+    argv, env, _ = sys.spawned[0]
+    assert "serve" in argv
+    assert env["UV_OFFLINE"] == "1"
 
 
 def test_start_openwebui_pins_the_interpreter(isolated_home: Path) -> None:
@@ -715,9 +785,25 @@ def test_ensure_openwebui_installs_then_starts_then_waits(isolated_home: Path) -
         raise OSError("connection refused")
 
     openwebui.ensure_openwebui(Config(), os_name="linux", sys=Recorded(events, urls=up))
-    assert _kinds(events) == ["probe", "install", "start", "probe"]
-    assert "uv tool install --python 3.11 open-webui" in events[1]
-    assert "--port 3000" in events[2]
+    assert _kinds(events) == ["probe", "run", "install", "start", "probe"]
+    assert events[1] == "run:uv tool list"
+    assert "uv tool install --python 3.11 open-webui" in events[2]
+    assert "--port 3000" in events[3]
+
+
+def test_ensure_openwebui_does_not_install_when_installed(isolated_home: Path) -> None:
+    """A plain start must not ask the package index anything: installing is for a
+    machine without OpenWebUI, upgrading is `lepika update`'s job."""
+    listed = {"uv tool list": "open-webui v0.13.3\n- open-webui\n"}
+    installed = answering(False, True, stdout=listed)
+    openwebui.ensure_openwebui(Config(), os_name="linux", sys=installed)
+    assert [cmd[:3] for cmd in installed.ran] == [["uv", "tool", "list"]]
+    assert len(installed.spawned) == 1
+
+    missing = answering(False, True)
+    openwebui.ensure_openwebui(Config(), os_name="linux", sys=missing)
+    assert ["uv", "tool", "install", "--python", "3.11", "open-webui"] in missing.ran
+    assert len(missing.spawned) == 1
 
 
 def test_webui_url_uses_localhost() -> None:

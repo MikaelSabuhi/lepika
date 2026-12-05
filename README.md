@@ -86,7 +86,7 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika status` | Mode, engine, UI, and default model at a glance |
 | `lepika doctor` | Diagnose the setup; every ✗ has a one-line fix |
 | `lepika logs` | Tail LePika's logs (`--lines`, default 50) |
-| `lepika update` | Upgrade the engine and OpenWebUI — chats kept |
+| `lepika update` | Upgrade the engine and OpenWebUI, and fetch the models its document uploads and voice input use — chats kept |
 | `lepika model add [ref]` | Download a model and make it the default (no ref → browse; an `hf.co/…` GGUF repo without `:TAG` → pick the quantization that fits) |
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |
@@ -107,6 +107,18 @@ started so the new value applies; bigger windows cost GPU memory. A mistyped
 setting in that file is reported by name, never silently ignored.
 If Ollama was already running when `lepika up` started — the tray app on Windows,
 say — it keeps its own setting, and `lepika up` tells you where to change it.
+
+## What leaves your machine
+
+Your chats, uploads and prompts go only to your own engine — on this computer, or the
+one you `lepika connect` to. What reaches the internet is what you asked for: a model you download (Ollama's registry or Hugging Face sees your
+IP and the file), and, on first setup and `lepika update`, the installs and updates
+themselves plus the small models OpenWebUI needs for document uploads and voice input,
+fetched anonymously from Hugging Face. In Express mode, telemetry and update checks
+are off, OpenWebUI's internet-only features (web search, code execution, community
+sharing…) are off at every start, and the UI loads nothing from other sites, so an
+external image in an answer won't show.
+[Everything, setting by setting →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/privacy.md)
 
 ## Why not just use Ollama directly?
 
@@ -141,6 +153,7 @@ way. Curious what it's doing on your behalf? It's a few files of plain Python in
 - [Model guide](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md) — every model-ref shape, full-weight imports, gated repos
 - [Server mode](https://github.com/MikaelSabuhi/lepika/blob/main/docs/server-mode.md) — the compose stack, using a GPU box remotely, security
 - [Architecture](https://github.com/MikaelSabuhi/lepika/blob/main/docs/architecture.md) — design rules and how it's built
+- [Privacy](https://github.com/MikaelSabuhi/lepika/blob/main/docs/privacy.md) — what leaves your machine, and every setting that keeps the rest at home
 - [Changelog](https://github.com/MikaelSabuhi/lepika/blob/main/CHANGELOG.md) — what changed in each release
 
 ## Contributing

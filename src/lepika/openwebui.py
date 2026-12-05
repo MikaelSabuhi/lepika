@@ -8,7 +8,7 @@ import secrets
 from itertools import pairwise
 from pathlib import Path
 
-from lepika import fsio, health, log, pids, ports, privacy
+from lepika import fsio, health, log, offline_models, pids, ports, privacy
 from lepika.config import Config, config_path
 from lepika.errors import CommandNotFound, FriendlyError
 from lepika.paths import lepika_home, logs_dir, openwebui_data_dir
@@ -51,23 +51,43 @@ def _webui_secret(data_dir: Path) -> str:
     return secret
 
 
+def cache_dirs(data_dir: Path) -> dict[str, Path]:
+    """Where OpenWebUI keeps the models and caches it would otherwise put in the
+    user's ~/.cache: under its data dir, laid out as the Docker image lays them under
+    /app/backend/data/cache, so both modes find their models in the same place."""
+    cache = data_dir / "cache"
+    return {
+        "SENTENCE_TRANSFORMERS_HOME": cache / "embedding" / "models",
+        "HF_HOME": cache / "huggingface",
+        "WHISPER_MODEL_DIR": cache / "whisper" / "models",
+        "TIKTOKEN_CACHE_DIR": cache / "tiktoken",
+    }
+
+
 def start_openwebui(port: int, engine_url: str, engine_key: str = "", *, sys: System) -> int:
-    env = privacy.base_env("openwebui", sys.environ)
-    env["OLLAMA_BASE_URL"] = engine_url
-    # LePika owns the wiring: OpenWebUI otherwise persists whatever its admin panel
-    # saved on first run and ignores the env from then on, so `lepika connect` would
-    # move the engine everywhere except in the UI.
-    env["ENABLE_PERSISTENT_CONFIG"] = "false"
-    if engine_key:
-        # OpenWebUI keys its engines by index; ours is the only one.
-        env["OLLAMA_API_CONFIGS"] = json.dumps({"0": {"key": engine_key}})
     # Chats, users, and uploads default to a directory inside the uv tool venv:
     # shared by every LEPIKA_HOME, outside ~/.lepika, and rewritten by the
     # `uv tool upgrade` behind `lepika update`.
     data_dir = openwebui_data_dir()
+    env = privacy.base_env("openwebui", sys.environ)
+    env |= {name: str(path) for name, path in cache_dirs(data_dir).items()}
+    env["OLLAMA_BASE_URL"] = engine_url
+    # The list form wins over the single URL upstream, so it names our one engine too.
+    env["OLLAMA_BASE_URLS"] = engine_url
+    # LePika owns the wiring: OpenWebUI otherwise persists whatever its admin panel
+    # saved on first run and ignores the env from then on, so `lepika connect` would
+    # move the engine everywhere except in the UI.
+    env["ENABLE_PERSISTENT_CONFIG"] = "false"
+    # OpenWebUI keys its engines by index; ours is the only one. With no key, an empty
+    # config is sent explicitly so nothing upstream fills one in.
+    configs = {"0": {"key": engine_key}} if engine_key else {}
+    env["OLLAMA_API_CONFIGS"] = json.dumps(configs)
     env["DATA_DIR"] = str(data_dir)
     # Never logged, never in argv.
     env["WEBUI_SECRET_KEY"] = _webui_secret(data_dir)
+    # `uv tool run` otherwise asks the package index about open-webui on every start;
+    # `ensure_openwebui` has installed it by now, and upgrading is `lepika update`'s job.
+    env["UV_OFFLINE"] = "1"
     try:
         pid = sys.spawn(
             [
@@ -249,10 +269,32 @@ def ensure_openwebui(cfg: Config, *, os_name: str, sys: System) -> bool:
             f"Port {cfg.webui_port} is in use by another application.",
             f"Change webui_port in {config_path()} and run `lepika up` again.",
         )
-    install_openwebui(sys=sys)
+    # Installed already, a start asks the package index nothing: even a no-op
+    # `uv tool install` may resolve online, and upgrading is `lepika update`'s job.
+    installing = openwebui_version(sys=sys) is None
+    if installing:
+        install_openwebui(sys=sys)
+    data_dir = openwebui_data_dir()
+    # Local and cheap: the embedding model an earlier OpenWebUI downloaded into the
+    # default cache is copied over, not downloaded again.
+    offline_models.seed_from_default_cache(data_dir, sys.environ)
+    if installing:
+        _fetch_offline_models(data_dir, sys=sys)
     start_openwebui(cfg.webui_port, cfg.engine_url, engine_key=cfg.engine_key, sys=sys)
     health.wait_for(lambda: health.webui_up(cfg.webui_port, sys=sys), 180, "OpenWebUI", sys=sys)
     return False
+
+
+def _fetch_offline_models(data_dir: Path, *, sys: System) -> None:
+    """The first install is online anyway: fetch the models offline mode needs now.
+
+    Chat works without them, so a failed download does not stop the start; the warning
+    `lepika up` prints names `lepika update` as the way to get them.
+    """
+    try:
+        offline_models.fetch(data_dir, sys=sys)
+    except FriendlyError:
+        log.get_logger().warning("webui.offline_models", result="failed")
 
 
 def wait_until_down(port: int, attempts: int = 30, *, sys: System) -> None:

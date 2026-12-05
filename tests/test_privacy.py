@@ -90,6 +90,52 @@ def test_an_allowlist_profile_starts_from_only_what_it_names() -> None:
     assert env["OFFLINE_MODE"] == "true"
 
 
+def test_openwebui_forces_exactly_the_documented_settings() -> None:
+    """Pinned by name: a misspelt key is one OpenWebUI never reads, so the setting it
+    meant to lock stays at upstream's default without any other test noticing."""
+    assert set(privacy.PROFILES["openwebui"].force) == {
+        "OFFLINE_MODE",
+        "DO_NOT_TRACK",
+        "SCARF_NO_ANALYTICS",
+        "ANONYMIZED_TELEMETRY",
+        "HF_HUB_DISABLE_TELEMETRY",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN",
+        "ENABLE_VERSION_UPDATE_CHECK",
+        "RAG_EMBEDDING_MODEL_AUTO_UPDATE",
+        "RAG_RERANKING_MODEL_AUTO_UPDATE",
+        "WHISPER_MODEL_AUTO_UPDATE",
+        "ENABLE_OTEL",
+        "ENABLE_OTEL_TRACES",
+        "ENABLE_OTEL_METRICS",
+        "ENABLE_OTEL_LOGS",
+        "ENABLE_OPENAI_API",
+        "ENABLE_COMMUNITY_SHARING",
+        "ENABLE_PROFILE_IMAGE_URL_FORWARDING",
+        "ENABLE_CODE_INTERPRETER",
+        "ENABLE_CODE_EXECUTION",
+        "ENABLE_WEB_SEARCH",
+        "ENABLE_IMAGE_GENERATION",
+        "ENABLE_DIRECT_CONNECTIONS",
+        "ENABLE_OAUTH_SIGNUP",
+        "RAG_TEXT_SPLITTER",
+        "AUDIO_STT_ENGINE",
+        "WHISPER_MODEL",
+        "RAG_EMBEDDING_MODEL",
+        "CONTENT_SECURITY_POLICY",
+    }
+
+
+def test_csp_has_no_external_host() -> None:
+    """The UI may load from itself only: an image, font or script from another site
+    is a request that tells that site who is chatting and when."""
+    local = {"'self'", "'none'", "'unsafe-inline'", "'unsafe-eval'", "'wasm-unsafe-eval'"}
+    local |= {"data:", "blob:"}
+    directives = [d.split() for d in privacy.CSP.split(";") if d.strip()]
+    assert {d[0] for d in directives} >= {"default-src", "connect-src", "img-src"}
+    sources = {token for d in directives for token in d[1:]}
+    assert sources <= local, sources - local
+
+
 def test_enforce_reapplies_force_over_explicit_env() -> None:
     env = privacy.enforce(["ollama", "serve"], {"OLLAMA_NO_CLOUD": "0"}, {})
     assert env["OLLAMA_NO_CLOUD"] == "1"

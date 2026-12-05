@@ -33,11 +33,17 @@ means yes, and LePika adds `"disable_ollama_cloud": true` to that Ollama's
 | The desktop app, a brew service, your own `ollama serve` | `~/.ollama/server.json` |
 | The Linux `ollama.service` (runs as the `ollama` user) | `/usr/share/ollama/.ollama/server.json`, written with `sudo` |
 
+The `/usr/share/ollama` path assumes the service Ollama's official Linux installer
+sets up, which runs as the `ollama` user with that home directory.
+
 Ollama reads the file when it starts, so the change takes effect when that Ollama
-next restarts; until then `lepika up` says so in one line. A "no" is remembered, in
-`ollama_cloud_declined` in `~/.lepika/config.toml`, and that Ollama is not asked
-again. Without a terminal (a script, cron, CI) nothing is asked and nothing is
-changed. An engine you `lepika connect` to is never touched.
+next restarts; until then `lepika up` says so in one line. If the file can't be
+written (sudo said no, or the file isn't JSON LePika can safely add to), `lepika up`
+says what to add by hand and starts anyway, and asks again next time. A "no" is
+remembered, in `ollama_cloud_declined` in `~/.lepika/config.toml`, and that Ollama
+is not asked again; to be asked again, delete its path from that list. Without a
+terminal (a script, cron, CI) nothing is asked and nothing is changed. An engine you
+`lepika connect` to is never touched.
 
 **The desktop app** (macOS and Windows) also checks ollama.com for updates every
 hour, and that check can't be turned off. The only way to stop it is to quit the app

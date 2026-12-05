@@ -427,57 +427,136 @@ def test_as_root_nothing_goes_through_sudo(capsys: pytest.CaptureFixture[str]) -
     assert "(`systemctl restart ollama`)" in _done_line(capsys)
 
 
-@pytest.mark.parametrize(("failing", "code"), [("sudo install", 1), ("sudo -v", 1)])
-def test_a_failed_sudo_says_what_to_add_by_hand(failing: str, code: int) -> None:
-    fake = spy(**systemd_active(), codes={failing: code})
-    with pytest.raises(FriendlyError) as exc:
-        ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
-    assert exc.value.problem == "Couldn't turn off Ollama's cloud calls."
-    assert exc.value.fix == (
-        f'Add {{"disable_ollama_cloud": true}} to {SERVICE_JSON} and restart Ollama.'
-    )
+# --- a yes that can't be carried out never stops `lepika up` ----------------------
+
+# Inside a server.json LePika can't use: it must never reach the log.
+CONTENT_CANARY = "canary-server-json-41c7"
+FAILED = "Couldn't turn off Ollama's cloud calls."
+
+
+def _fix(path: str) -> str:
+    return f'Add {{"disable_ollama_cloud": true}} to {path} and restart Ollama.'
+
+
+def _sudo_refused() -> tuple[FakeSystem, str]:
+    return spy(**systemd_active(), codes={"sudo -v": 1}), SERVICE_JSON
+
+
+def _install_failed() -> tuple[FakeSystem, str]:
+    return spy(**systemd_active(), codes={"sudo install": 1}), SERVICE_JSON
+
+
+def _service_file_not_json() -> tuple[FakeSystem, str]:
+    fake = spy(**systemd_active())
+    fake.stdout["sudo cat"] = "{oops " + CONTENT_CANARY
+    return fake, SERVICE_JSON
+
+
+def _service_file_not_an_object() -> tuple[FakeSystem, str]:
+    fake = spy(**systemd_active())
+    fake.stdout["sudo cat"] = f'["{CONTENT_CANARY}"]'
+    return fake, SERVICE_JSON
+
+
+def _user_file_not_text() -> tuple[FakeSystem, str]:
+    user_json().parent.mkdir(parents=True)
+    user_json().write_bytes(b"\xff\xfe\x00{" + CONTENT_CANARY.encode())
+    return machine(), str(user_json())
+
+
+def _user_file_not_json() -> tuple[FakeSystem, str]:
+    user_json().parent.mkdir(parents=True)
+    user_json().write_text("{oops " + CONTENT_CANARY)
+    return machine(), str(user_json())
+
+
+def _user_file_unwritable() -> tuple[FakeSystem, str]:
+    user_json().parent.mkdir(parents=True)
+    # A folder where the file should be: reading it raises an OSError on every OS.
+    user_json().mkdir()
+    return machine(), str(user_json())
+
+
+FAILURES = {
+    "sudo refused": _sudo_refused,
+    "install failed": _install_failed,
+    "service file not JSON": _service_file_not_json,
+    "service file not an object": _service_file_not_an_object,
+    "user file not text": _user_file_not_text,
+    "user file not JSON": _user_file_not_json,
+    "user file unwritable": _user_file_unwritable,
+}
+
+
+def _start_up(fake: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Express's start over `fake`, the user answering yes; what it reached."""
+    from lepika import ollama, openwebui
+    from lepika.express import ExpressBackend
+
+    reached: list[str] = []
+    monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: False)
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: bool(reached.append("ui")))
+    url = ExpressBackend(sys=fake, ui=FakeUI(confirms=[True])).start(info(), saved_config())
+    reached.append(url)
+    return reached
+
+
+def _log_text() -> str:
+    from lepika import log, paths
+
+    log_file = paths.logs_dir() / log.LOG_FILE
+    return log_file.read_text(encoding="utf-8") if log_file.exists() else ""
+
+
+@pytest.mark.parametrize("failure", list(FAILURES))
+def test_a_yes_that_cannot_be_carried_out_never_stops_up(
+    failure: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The reused Ollama answers chats either way: stopping the start protects nothing."""
+    fake, path = FAILURES[failure]()
+    reached = _start_up(fake, monkeypatch)
+    assert reached == ["ui", "http://localhost:3000"]
+    out = " ".join(capsys.readouterr().out.split())
+    assert out.count(f"{FAILED} {_fix(path)}") == 1
+    assert "Done —" not in out
     assert not pending().exists()
+    assert config.load().ollama_cloud_declined == ()
     assert list(Path(os.environ["LEPIKA_HOME"]).glob("*.tmp")) == []
+    events = [json.loads(line) for line in _log_text().splitlines() if line.strip()]
+    assert [e["level"] for e in events if e["event"] == "ollama.cloud.failed"] == ["warning"]
+    leaked = CONTENT_CANARY in _log_text()
+    assert not leaked, "server.json content reached the log"
+
+
+def test_after_a_failed_yes_the_question_comes_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake, _path = _install_failed()
+    _start_up(fake, monkeypatch)
+    ui = FakeUI(confirms=[False])
+    ollama_cloud.offer(info(), config.load(), sys=spy(**systemd_active()), ui=ui)
+    assert [q for q, _ in ui.confirmed] == [QUESTION]
 
 
 def test_after_a_refused_sudo_nothing_is_read_or_written() -> None:
     fake = spy(**systemd_active(), codes={"sudo -v": 1})
-    with pytest.raises(FriendlyError):
-        ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
     assert not any(c[:2] == ["sudo", "cat"] for c in fake.ran)
     assert fake.installed == []
 
 
-def test_an_unreadable_service_file_is_never_overwritten() -> None:
-    fake = spy(**systemd_active())
-    fake.stdout["sudo cat"] = "{oops"
-    with pytest.raises(FriendlyError):
-        ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+@pytest.mark.parametrize("failure", ["service file not JSON", "service file not an object"])
+def test_an_unreadable_service_file_is_never_overwritten(failure: str) -> None:
+    fake, _path = FAILURES[failure]()
+    assert isinstance(fake, InstallSpy)
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
     assert fake.installed == []
 
 
-def test_a_server_json_that_is_not_text_is_a_friendly_error() -> None:
-    user_json().parent.mkdir(parents=True)
-    user_json().write_bytes(b"\xff\xfe\x00{")
-    with pytest.raises(FriendlyError) as exc:
-        ollama_cloud.offer(info(), saved_config(), sys=machine(), ui=FakeUI(confirms=[True]))
-    assert exc.value.problem == "Couldn't turn off Ollama's cloud calls."
-    assert user_json().read_bytes() == b"\xff\xfe\x00{"
-
-
-def test_a_failed_write_to_the_users_file_says_what_to_add_by_hand(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def refuse(path: Path) -> None:
-        raise PermissionError(13, "Permission denied")
-
-    monkeypatch.setattr(ollama_cloud, "merge_disable", refuse)
-    with pytest.raises(FriendlyError) as exc:
-        ollama_cloud.offer(info(), saved_config(), sys=machine(), ui=FakeUI(confirms=[True]))
-    assert exc.value.fix == (
-        f'Add {{"disable_ollama_cloud": true}} to {user_json()} and restart Ollama.'
-    )
-    assert not pending().exists()
+@pytest.mark.parametrize("failure", ["user file not text", "user file not JSON"])
+def test_an_unreadable_user_file_is_left_untouched(failure: str) -> None:
+    fake, _path = FAILURES[failure]()
+    before = user_json().read_bytes()
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+    assert user_json().read_bytes() == before
 
 
 # --- where `lepika up` makes the offer --------------------------------------------

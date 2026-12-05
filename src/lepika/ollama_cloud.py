@@ -18,6 +18,8 @@ import stat
 import urllib.parse
 from pathlib import Path
 
+from rich.markup import escape
+
 from lepika import config, engine, fsio, log, ollama
 from lepika.config import Config
 from lepika.detect import Machine
@@ -187,6 +189,7 @@ def offer(info: Machine, cfg: Config, *, sys: System, ui: UI) -> Config:
 
     Never for an engine `lepika connect` named, nor LePika's own: that one already
     runs with OLLAMA_NO_CLOUD=1. Nothing is asked or written without a terminal.
+    Never raises for a yes it can't carry out: that is one warning, and the start goes on.
     """
     if not (cfg.engine_managed and _is_local(cfg.engine_url)):
         return cfg
@@ -229,7 +232,16 @@ def offer(info: Machine, cfg: Config, *, sys: System, ui: UI) -> Config:
             merge_disable(path)
     # ValueError: a file, or `cat`'s output, that isn't UTF-8 text.
     except (OSError, ValueError, FriendlyError) as exc:
-        raise _failed(path) from exc
+        # A warning, not a stop: the reused Ollama answers chats either way, so ending
+        # the start protects nothing. No pending record and no decline, so the question
+        # comes back next time. The error's type only: its text can quote the file.
+        failed = _failed(path)
+        log.get_logger().warning(
+            "ollama.cloud.failed", needs_root=needs_root, error=type(exc).__name__
+        )
+        # soft_wrap: a long path is never folded in two, so it can be copied whole.
+        ui.say(f"[yellow]{escape(failed.problem)} {escape(failed.fix)}[/yellow]", soft_wrap=True)
+        return cfg
     record.write_text(str(path), encoding="utf-8")
     log.get_logger().info("ollama.cloud.disabled", needs_root=needs_root)
     restart = _restart_line(info, needs_root, desktop_app, sys=sys)

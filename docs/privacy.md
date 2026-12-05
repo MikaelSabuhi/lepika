@@ -6,6 +6,20 @@ you `lepika connect` to. What does reach the internet is a download you started 
 model, an install, an update — and this page lists each one, and every setting
 LePika forces to keep the rest at home.
 
+The curated model list ships with LePika; only `lepika update` refreshes it, from
+raw.githubusercontent.com.
+
+LePika's own web requests send the generic User-Agent `Mozilla/5.0` — no product
+name, version or OS.
+
+Requests to Hugging Face — listing a repo's files or quantizations, downloading its
+weights — go without your Hugging Face token. The token is sent only to a repo that
+refused an anonymous request (a gated or private one), so a public repo never learns
+whose account is downloading it. That covers every token LePika knows of: `HF_TOKEN`,
+the one saved in `~/.lepika/config.toml`, and the one `hf auth login` saved on this
+machine. In Server mode, vLLM gets the token only while it downloads a repo that
+needs one.
+
 Every process LePika starts takes its environment from one table,
 [`src/lepika/privacy.py`](https://github.com/MikaelSabuhi/lepika/blob/main/src/lepika/privacy.py).
 This page explains that table. It covers Express mode's Ollama and OpenWebUI for now.

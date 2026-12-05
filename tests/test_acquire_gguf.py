@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -335,7 +336,13 @@ def test_a_mixed_gguf_and_safetensors_repo_takes_the_token_path(
         total_bytes=20 * GB,
         download_bytes=10 * GB,
     )
-    monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: mixed)
+
+    def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
+        if not token:
+            raise hf.gated_repo(repo)
+        return mixed
+
+    monkeypatch.setattr(hf, "preflight", preflight)
     result = _add(REF, gated.deps())
     assert result.exit_code == 0, result.output
     assert [c["name"] for c in gated.created] == [REF]
@@ -434,6 +441,18 @@ def _exception_text(exc: BaseException | None) -> str:
     return "\n".join(parts)
 
 
+class _GatedHub(FakeSystem):
+    """`hf download --dry-run` fails without a token, as it does on a gated repo:
+    every file it HEADs answers 401 to an anonymous request."""
+
+    def run(self, cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        result = super().run(cmd, **kwargs)
+        env = kwargs.get("env") or {}
+        if "--dry-run" in cmd and not env.get("HF_TOKEN"):
+            return subprocess.CompletedProcess(result.args, 1, stdout="", stderr="401")
+        return result
+
+
 def _run_with_canary(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -444,21 +463,24 @@ def _run_with_canary(
     hub: dict[str, int] | None = None,
     environ: dict[str, str] | None = None,
     secrets: tuple[str, ...] = (),
+    saved: str = CANARY,
 ) -> tuple[Any, FakeSystem, FakeUI]:
     """`model add` through the real Hub, `hf` and engine code, over a FakeSystem.
 
-    A `hub` fails the token's `hf` listing, so the Hub's answers say why.
+    `hf` lists the repo only to a token, as it does a gated one. A `hub` fails the
+    token's `hf` listing too, so the Hub's answers say why. `saved`: the token in
+    config.toml.
     """
     store = tmp_path / "ollama-store"
     store.mkdir()
-    config.save(config.Config(hf_token=CANARY))
+    config.save(config.Config(hf_token=saved))
 
     def refuse(url: str, ref: ModelRef, **k: Any) -> None:
         raise engine.PullRefused(f"Failed to pull model '{ref.raw}': realm host", "Check it.")
 
     monkeypatch.setattr(engine, "pull_model", refuse)
     monkeypatch.setattr(engine, "show", lambda url, name, **k: None)
-    sys = FakeSystem(
+    sys = _GatedHub(
         environ={"OLLAMA_MODELS": str(store), **(environ or {})},
         urls=_hub_and_engine(create, listing_error, hub),
         stdout={"uv tool run --python 3.12 --from huggingface_hub hf download": HF_LISTING},
@@ -471,6 +493,28 @@ def _run_with_canary(
     return _add(REF, deps), sys, fake_ui
 
 
+def _scrub(text: str) -> str:
+    """`text` with the token masked: what a failing check may print."""
+    return text.replace(CANARY, "***")
+
+
+def _assert_succeeded(result: Any) -> None:
+    ok = result.exit_code == 0
+    assert ok, _scrub(result.output)
+
+
+def _assert_failed_with(result: Any, kind: type[BaseException], problem: str = "") -> None:
+    """The command failed with `kind` (and, given one, a problem containing `problem`).
+
+    Checked as booleans: the exception's text is printed only with the token masked.
+    """
+    exc = result.exception
+    failed = result.exit_code != 0 and isinstance(exc, kind)
+    assert failed, _scrub(f"{type(exc).__name__}: {exc}")
+    said = problem in exc.problem if isinstance(exc, FriendlyError) else not problem
+    assert said, _scrub(str(exc))
+
+
 def _assert_no_leak(
     result: Any,
     sys: FakeSystem,
@@ -479,41 +523,61 @@ def _assert_no_leak(
     downloaded: bool = True,
     bearer_on: tuple[str, ...] = (f"{MODEL_API}?blobs=true",),
 ) -> None:
-    assert CANARY not in result.output
-    assert CANARY not in _exception_text(result.exception)
-    assert CANARY not in "\n".join(fake_ui.progress_labels)
-    for argv in [*sys.ran, *sys.called, *(cmd for cmd, _kw in sys.streamed)]:
-        assert CANARY not in " ".join(argv)
+    # Every check is computed before its `assert`: pytest's assertion rewriting prints
+    # the operands of a failing assert, so an operand holding the token would print it.
+    shown = CANARY in result.output or CANARY in _exception_text(result.exception)
+    assert not shown, "the token was printed"
+    labelled = CANARY in "\n".join(fake_ui.progress_labels)
+    assert not labelled, "the token reached a progress label"
+    argvs = [*sys.ran, *sys.called, *(cmd for cmd, _kw in sys.streamed)]
+    in_argv = any(CANARY in " ".join(argv) for argv in argvs)
+    assert not in_argv, "the token reached a command line"
     for request in sys.requested:
-        assert CANARY not in request.full_url
-        assert CANARY not in json.dumps(dict(request.headers))  # redirect-copied headers
-        if isinstance(request.data, bytes):
-            assert CANARY not in request.data.decode("utf-8", "replace")
+        body = request.data.decode("utf-8", "replace") if isinstance(request.data, bytes) else ""
+        # `headers` are the ones urllib copies onto a redirect, to any host.
+        in_request = (
+            CANARY in request.full_url
+            or CANARY in json.dumps(dict(request.headers))
+            or CANARY in body
+        )
+        assert not in_request, "the token reached a URL, a redirected header or a body"
         if urllib.parse.urlsplit(request.full_url).hostname != "huggingface.co":
             # The engine, local or remote, never sees the token in any header.
-            assert CANARY not in json.dumps(request.unredirected_hdrs)
+            to_engine = CANARY in json.dumps(request.unredirected_hdrs)
+            assert not to_engine, "the engine was sent the token"
     log_file = paths.logs_dir() / log.LOG_FILE
     log_text = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
     # A run that downloaded did log: an empty file would prove nothing there.
     assert bool(log_text) or not downloaded
-    assert CANARY not in log_text
+    logged = CANARY in log_text
+    assert not logged, "the token reached lepika.log"
     # And it was used: in the child's environment, and the Hub's unredirected header.
     downloads = [kw for cmd, kw in sys.streamed if "download" in cmd]
-    assert all(kw["env"]["HF_TOKEN"] == CANARY for kw in downloads)
-    assert bool(downloads) is downloaded
+    with_token = all(kw["env"].get("HF_TOKEN") == CANARY for kw in downloads)
+    assert with_token, "a download ran without the token"
+    # Counted before the assert: the operands would print each child's environment.
+    ran_download = bool(downloads)
+    assert ran_download is downloaded
     listings = [kw for cmd, kw in zip(sys.ran, sys.ran_kwargs, strict=True) if "hf" in cmd]
-    assert listings
-    assert all(kw["env"]["HF_TOKEN"] == CANARY for kw in listings)
+    listed_twice = len(listings) >= 2
+    assert listed_twice, "the repo was not listed anonymously, then with the token"
+    # The repo was listed anonymously first; the token went only to the retry.
+    first = listings[0]["env"]
+    anonymous = "HF_TOKEN" not in first and first.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1"
+    assert anonymous, "the first listing was not anonymous"
+    retried = all(kw["env"].get("HF_TOKEN") == CANARY for kw in listings[1:])
+    assert retried, "a listing after the refusal ran without the token"
     for url in bearer_on:
         sent = next(r for r in sys.requested if r.full_url == url)
-        assert sent.unredirected_hdrs["Authorization"] == f"Bearer {CANARY}"
+        carried = sent.unredirected_hdrs.get("Authorization") == f"Bearer {CANARY}"
+        assert carried, f"{url} was not sent the token"
 
 
 def test_the_token_never_leaks_on_a_successful_install(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
 ) -> None:
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path)
-    assert result.exit_code == 0, result.output
+    _assert_succeeded(result)
     assert config.load().model == REF
     assert not (isolated_home / "hf" / "o").exists()  # nothing staged is left behind
     _assert_no_leak(result, sys, fake_ui)
@@ -523,9 +587,7 @@ def test_the_token_never_leaks_when_the_download_fails(
     monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
 ) -> None:
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path, stream=(1, f"401 {CANARY}"))
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == "Download of 'o/r-GGUF' failed."
+    _assert_failed_with(result, FriendlyError, "Download of 'o/r-GGUF' failed.")
     _assert_no_leak(result, sys, fake_ui)
 
 
@@ -535,9 +597,7 @@ def test_the_token_never_leaks_when_the_create_fails(
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, create=lambda: FakeResponse(b'{"error":"invalid file magic"}\n')
     )
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert "invalid file magic" in result.exception.problem
+    _assert_failed_with(result, FriendlyError, "invalid file magic")
     _assert_no_leak(result, sys, fake_ui)
 
 
@@ -547,9 +607,9 @@ def test_the_token_never_leaks_when_the_listing_fails(
 ) -> None:
     """A Hub that refuses the token's listing is unreachable, and says nothing more."""
     result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path, listing_error=status)
-    assert result.exit_code != 0
-    assert isinstance(result.exception, hf.HubUnreachable)
-    assert isinstance(result.exception.__cause__, gguf.Unavailable)
+    _assert_failed_with(result, hf.HubUnreachable)
+    from_listing = isinstance(result.exception.__cause__, gguf.Unavailable)
+    assert from_listing, "the failure did not come from the build listing"
     _assert_no_leak(result, sys, fake_ui, downloaded=False)
 
 
@@ -588,8 +648,127 @@ def test_the_token_never_leaks_when_the_preflight_fails(
     result, sys, fake_ui = _run_with_canary(
         monkeypatch, tmp_path, hub=hub, environ=environ, secrets=secrets
     )
-    assert result.exit_code != 0
-    assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == error
-    assert CANARY not in result.exception.fix
+    _assert_failed_with(result, FriendlyError, error)
+    exact = result.exception.problem == error
+    assert exact, _scrub(result.exception.problem)
+    in_fix = CANARY in result.exception.fix
+    assert not in_fix, "the token reached the fix line"
     _assert_no_leak(result, sys, fake_ui, downloaded=False, bearer_on=bearer_on)
+
+
+def test_gated_repo_uses_token_after_anonymous_refusal(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
+) -> None:
+    result, sys, fake_ui = _run_with_canary(monkeypatch, tmp_path)
+    _assert_succeeded(result)
+    dry_runs = [
+        kw["env"].get("HF_TOKEN") == CANARY
+        for cmd, kw in zip(sys.ran, sys.ran_kwargs, strict=True)
+        if "--dry-run" in cmd
+    ]
+    assert dry_runs == [False, True]
+    # Every question asked of the model API before the refusal went without a token.
+    metadata = [bool(r.unredirected_hdrs.get("Authorization")) for r in sys.requested]
+    first_bearer = metadata.index(True)
+    asked_before = [r.full_url for r in sys.requested[:first_bearer]]
+    assert asked_before and set(asked_before) <= {MODEL_API, f"{ENGINE}/api/tags"}
+    _assert_no_leak(result, sys, fake_ui)
+
+
+def test_the_hf_login_token_opens_a_gated_repo_after_an_anonymous_refusal(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, tmp_path: Path
+) -> None:
+    """Someone who only ran `hf auth login` keeps their gated repos, and nothing else."""
+    hf_home = tmp_path / "hf-home"
+    hf_home.mkdir()
+    (hf_home / "token").write_text(f"{CANARY}\n", encoding="utf-8")
+    result, sys, fake_ui = _run_with_canary(
+        monkeypatch, tmp_path, saved="", environ={"HF_HOME": str(hf_home)}
+    )
+    _assert_succeeded(result)
+    assert fake_ui.secret_prompts == []
+    _assert_no_leak(result, sys, fake_ui)
+    # The login file stays the user's: nothing copies it into LePika's own config.
+    copied = CANARY in config.config_path().read_text(encoding="utf-8")
+    assert not copied, "the login token was copied into config.toml"
+
+
+PUBLIC = "o/public"
+PUBLIC_LISTING = json.dumps(
+    [{"file": "config.json", "size": "1.0K"}, {"file": "model.safetensors", "size": "4.0G"}]
+)
+
+
+def test_public_preflight_and_download_are_anonymous(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    from lepika import acquire, mlx, models
+
+    monkeypatch.setattr(engine, "list_models", lambda url, **k: [])
+    monkeypatch.setattr(mlx, "ensure_mlx", lambda info, **k: None)
+    imported: list[str] = []
+    monkeypatch.setattr(engine, "import_model", lambda url, name, src, **k: imported.append(name))
+    sys = FakeSystem(
+        environ={"HF_TOKEN": CANARY},
+        stdout={"uv tool run --python 3.12 --from huggingface_hub hf download": PUBLIC_LISTING},
+    )
+    cfg = config.Config(hf_token=CANARY)
+    fake_ui = FakeUI(confirm_reader=lambda q, **k: True)
+    _now, served = acquire.import_repo(
+        INFO, cfg, models.parse_model_ref(PUBLIC), sys=sys, ui=fake_ui
+    )
+    assert served == PUBLIC
+    assert imported == [PUBLIC]
+    envs = [kw["env"] for cmd, kw in zip(sys.ran, sys.ran_kwargs, strict=True) if "hf" in cmd]
+    envs += [kw["env"] for cmd, kw in sys.streamed if "hf" in cmd]
+    three = len(envs) == 3  # the listing, config.json, the download
+    assert three, "expected three hf children"
+    anonymous = all(
+        "HF_TOKEN" not in env and env.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") == "1" for env in envs
+    )
+    assert anonymous, "a public repo's listing or download carried the token"
+    # A listing that worked asks the Hub nothing more.
+    assert sys.requested == []
+
+
+def test_installed_model_makes_no_hub_request(
+    gated: Gated, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Ollama refusing an `hf.co/…` pull it already holds is no reason to ask the Hub."""
+    gated.installed = [("hf.co/o/r-gguf:Q4_K_M", 10 * GB)]
+    probed: list[str] = []
+
+    def probe(name: str) -> Callable[..., Any]:
+        def record(*a: Any, **k: Any) -> Any:
+            probed.append(name)
+            raise AssertionError(f"{name} asked the Hub")
+
+        return record
+
+    monkeypatch.setattr(hf, "restricted", probe("restricted"))
+    monkeypatch.setattr(hf, "preflight", probe("preflight"))
+    monkeypatch.setattr(gguf, "list_builds", probe("list_builds"))
+    deps = gated.deps()
+    result = _add(REF, deps)
+    assert result.exit_code == 0, result.output
+    assert "already installed" in _plain(result.output)
+    assert probed == []
+    hub = [r.full_url for r in deps.sys.requested if "huggingface.co" in r.full_url]
+    assert hub == []
+    assert gated.downloaded == []
+    assert config.load().model == REF
+
+
+def test_an_anonymously_readable_restricted_repo_downloads_without_a_token(
+    gated: Gated, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The anonymous listing worked, so the download goes without a token too, and
+    says nothing about one."""
+    monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: LISTING)
+    monkeypatch.setattr(gguf, "list_builds", lambda repo, token="", **k: gated.builds)
+    result = _add(REF, gated.deps())
+    assert result.exit_code == 0, result.output
+    assert [d["token"] for d in gated.downloaded] == [""]
+    out = _plain(result.output)
+    assert "Downloading r-Q4_K_M.gguf (10.0 GB)…" in out
+    assert "token" not in out

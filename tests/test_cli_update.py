@@ -11,11 +11,17 @@ import pytest
 from fakes import Backends, FakeBackend, FakeSystem
 from typer.testing import CliRunner
 
-from lepika import cli, detect, health, ollama, openwebui, paths
+from lepika import cli, detect, health, models, ollama, openwebui, paths
 from lepika.updates import UpdateStep
 
 runner = CliRunner()
 LINUX = detect.Machine("linux", "x86_64", "nvidia", 32.0)
+
+# Every `lepika update` ends by fetching the curated list; tests about the engine and the
+# UI are served the list LePika ships, so that step says "up to date" and nothing else.
+SHIPPED_LIST = {
+    models.CURATED_MODELS_URL: fakes.FakeResponse(models._bundled_models_text().encode())
+}
 
 
 def test_update_upgrades_engine_and_webui(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -41,7 +47,7 @@ def test_update_upgrades_engine_and_webui(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
 
     # Every command `update` runs is handed to the recorder.
-    machine = FakeSystem(while_running=fake_run)
+    machine = FakeSystem(while_running=fake_run, urls=fakes.routes(SHIPPED_LIST))
     result = runner.invoke(cli.app, ["update"], obj=fakes.deps(sys=machine, machine=info))
     assert result.exit_code == 0
     # The install script must stream (it may prompt for sudo), so it goes through
@@ -77,7 +83,8 @@ def test_update_restarts_openwebui_rather_than_probing_the_dying_one(
         openwebui, "stop_openwebui", lambda *a, **k: pytest.fail("update must go through restart")
     )
 
-    result = runner.invoke(cli.app, ["update"], obj=fakes.deps(machine=info))
+    machine = FakeSystem(urls=fakes.routes(SHIPPED_LIST))
+    result = runner.invoke(cli.app, ["update"], obj=fakes.deps(sys=machine, machine=info))
     assert result.exit_code == 0
     assert restarts == [(3000, "linux")]
 
@@ -111,6 +118,7 @@ def test_windows_update_downloads_only_when_newer(
         locations={f"{_RELEASES}/latest/download/{_WIN_ZIP}": f"{tag}/{_WIN_ZIP}"},
         urls=fakes.routes(
             {
+                **SHIPPED_LIST,
                 f"{tag}/sha256sum.txt": fakes.FakeResponse(listing),
                 f"{tag}/{_WIN_ZIP}": fakes.FakeResponse(
                     data, headers={"Content-Length": str(len(data))}
@@ -145,6 +153,7 @@ def test_update_prints_what_happened() -> None:
         UpdateStep("Ollama service", "note", "could not put ollama.service back as it was"),
     ]
     deps = fakes.deps(
+        sys=FakeSystem(urls=fakes.routes(SHIPPED_LIST)),
         machine=LINUX,
         backends=Backends(express=FakeBackend(on_update=lambda info, cfg, **k: steps)),
     )
@@ -155,7 +164,66 @@ def test_update_prints_what_happened() -> None:
     assert "! Ollama: running 0.33.2, installed 0.34.0 — restart Ollama" in result.output
     assert "✓ Container images: up to date\n" in result.output
     assert "! Ollama service: could not put ollama.service back as it was" in result.output
+    assert "✓ Model list: up to date\n" in result.output
     assert "Everything is up to date" not in result.output
+
+
+_LIST = 'schema = 1\n[[models]]\nname = "Fresh"\nref = "fresh:1b"\nmin_ram_gb = 4\n'
+
+
+def test_update_refreshes_model_list() -> None:
+    """`lepika update` is the one command that fetches the curated list, after the
+    backend's own steps."""
+    served = fakes.routes({models.CURATED_MODELS_URL: fakes.FakeResponse(_LIST.encode())})
+    engine = [UpdateStep("Ollama", "current", "0.34.0")]
+    deps = fakes.deps(
+        sys=FakeSystem(urls=served),
+        machine=LINUX,
+        backends=Backends(express=FakeBackend(on_update=lambda info, cfg, **k: engine)),
+    )
+    result = runner.invoke(cli.app, ["update"], obj=deps)
+    assert result.exit_code == 0, result.output
+    assert result.output.index("✓ Ollama: up to date") < result.output.index(
+        "✓ Model list: upgraded"
+    )
+    assert [m.ref for m in models.load_curated(sys=FakeSystem())] == ["fresh:1b"]
+    again = runner.invoke(cli.app, ["update"], obj=deps)
+    assert "✓ Model list: up to date" in again.output
+
+
+def test_update_survives_an_unreachable_model_list() -> None:
+    offline = fakes.routes({models.CURATED_MODELS_URL: OSError("no network")})
+    deps = fakes.deps(
+        sys=FakeSystem(urls=offline),
+        machine=LINUX,
+        backends=Backends(express=FakeBackend(on_update=lambda info, cfg, **k: [])),
+    )
+    result = runner.invoke(cli.app, ["update"], obj=deps)
+    assert result.exit_code == 0, result.output
+    assert "! Model list: " in result.output
+    assert "Traceback" not in result.output
+
+
+def test_update_survives_a_model_list_that_cant_be_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The engine and the UI are already upgraded by then: their lines must still show."""
+
+    def read_only(path: Any, text: str) -> None:
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(models, "write_private", read_only)
+    served = fakes.routes({models.CURATED_MODELS_URL: fakes.FakeResponse(_LIST.encode())})
+    engine = [UpdateStep("Ollama", "upgraded", "0.33.2 → 0.34.0")]
+    deps = fakes.deps(
+        sys=FakeSystem(urls=served),
+        machine=LINUX,
+        backends=Backends(express=FakeBackend(on_update=lambda info, cfg, **k: engine)),
+    )
+    result = runner.invoke(cli.app, ["update"], obj=deps)
+    assert result.exit_code == 0, result.output
+    assert "✓ Ollama: upgraded (0.33.2 → 0.34.0)" in result.output
+    assert "! Model list: couldn't save it" in result.output
 
 
 def test_down_gates_the_signal_on_the_configured_port(monkeypatch: pytest.MonkeyPatch) -> None:

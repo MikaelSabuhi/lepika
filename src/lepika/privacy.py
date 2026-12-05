@@ -15,6 +15,10 @@ from types import MappingProxyType
 # Bump when a change must restart the children LePika owns: their fingerprint moves.
 PRIVACY_VERSION = 1
 
+# Every web request LePika makes itself: urllib's default names Python and its version,
+# and a product name would tell each host who is asking. Every host accepts this one.
+USER_AGENT = "Mozilla/5.0"
+
 
 @dataclass(frozen=True)
 class Profile:

@@ -5,18 +5,22 @@ from __future__ import annotations
 import dataclasses
 import importlib.resources
 import tomllib
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
+from lepika import log, paths
 from lepika.errors import FriendlyError
+from lepika.fsio import write_private
 from lepika.system import System
+from lepika.updates import UpdateStep
 
 ModelKind = Literal["ollama", "hf_gguf", "hf_repo"]
 
-# The `schema` a models.toml must declare for this LePika to read it. A remote list
-# with any other value was written for a different client and is ignored.
+# The `schema` a models.toml must declare for this LePika to read it. A published list
+# with any other value was written for a different client and is not taken.
 MODELS_SCHEMA = 1
 
 CURATED_MODELS_URL = "https://raw.githubusercontent.com/MikaelSabuhi/lepika/main/models.toml"
@@ -40,7 +44,7 @@ _CURATED_FIELDS = {f.name for f in dataclasses.fields(CuratedModel)}
 
 
 def _usable_entry(entry: dict[str, Any]) -> bool:
-    """Is a remote entry complete, with types that won't blow up downstream?
+    """Is an entry complete, with types that won't blow up downstream?
 
     A quoted number (`min_ram_gb = "8"`) is a plausible typo that constructs fine
     and then raises deep inside `fitting`, far from the fallback here — so the
@@ -53,6 +57,7 @@ def _usable_entry(entry: dict[str, Any]) -> bool:
         # bool is an int subclass; `min_ram_gb = true` is not a memory size.
         and isinstance(ram, int | float)
         and not isinstance(ram, bool)
+        and isinstance(entry.get("notes", ""), str)
     )
 
 
@@ -91,19 +96,16 @@ def _bundled_models_text() -> str:
     return (repo_root / "models.toml").read_text(encoding="utf-8")
 
 
-def _parse_curated(text: str, *, lenient: bool) -> list[CuratedModel]:
-    """Parse a models.toml.
+def _parse_curated(text: str) -> list[CuratedModel]:
+    """Parse a models.toml, raising on anything this LePika can't offer as it is.
 
-    `lenient` is for remote content, which is written by a NEWER LePika than the one
-    reading it: unknown keys are dropped and unusable entries are skipped so that
-    additive schema changes on main never break an older client. The bundled copy
-    ships with the code, so it is parsed strictly and a defect there raises.
+    Unknown keys are dropped, so a list a newer LePika published with additive fields
+    still reads. Anything else wrong (another `schema`, a missing field, a quoted
+    number, no models at all) rejects the whole file: a half-read list must never
+    stand in for a whole one.
     """
     data = tomllib.loads(text)
     if data.get("schema") != MODELS_SCHEMA:
-        if lenient:
-            # Returning nothing makes `load_curated` fall back to the bundled list.
-            return []
         raise ValueError(f"models.toml must declare `schema = {MODELS_SCHEMA}`")
     entries = data.get("models", [])
     if not isinstance(entries, list):
@@ -111,28 +113,87 @@ def _parse_curated(text: str, *, lenient: bool) -> list[CuratedModel]:
     curated: list[CuratedModel] = []
     for entry in entries:
         if not isinstance(entry, dict):
-            if lenient:
-                continue
             raise TypeError("each `models` entry must be a table")
         known = {k: v for k, v in entry.items() if k in _CURATED_FIELDS}
-        if lenient and not _usable_entry(known):
-            continue
+        if not _usable_entry(known):
+            raise TypeError("each `models` entry needs a text name and ref and a number min_ram_gb")
         curated.append(CuratedModel(**known))
+    if not curated:
+        raise ValueError("models.toml lists no models")
     return curated
 
 
-def load_curated(fetch_remote: bool = True, *, sys: System) -> list[CuratedModel]:
-    if fetch_remote:
-        request = urllib.request.Request(CURATED_MODELS_URL)
+def _cached_models_path() -> Path:
+    """The list `lepika update` last fetched. Not created by reading it: a dry run
+    must not leave a home behind."""
+    return paths.home_path() / "models.toml"
+
+
+def load_curated(*, sys: System) -> list[CuratedModel]:
+    """The curated list, from what is on this machine: the copy `lepika update`
+    fetched when it reads, else the one that shipped. Never the network — the wizard
+    runs this, and only `lepika update` contacts anyone for the list."""
+    cached = _cached_models_path()
+    if cached.is_file():
         try:
-            text = sys.open_url(request, timeout=3).read().decode("utf-8")
-            remote = _parse_curated(text, lenient=True)
-        except Exception:
-            # Unreachable, or served something unusable: the bundled list still works.
-            remote = []
-        if remote:
-            return remote
-    return _parse_curated(_bundled_models_text(), lenient=False)
+            return _parse_curated(cached.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            # Damaged on disk, or left by another LePika: the shipped list still works.
+            # The error's type only — its text could quote the file.
+            log.get_logger().warning("models.cache_ignored", reason=type(exc).__name__)
+    return _parse_curated(_bundled_models_text())
+
+
+def refresh_curated(*, sys: System) -> UpdateStep:
+    """Fetch the published list for `lepika update`, and keep it when it reads.
+
+    Never raises: the list is a convenience, and an update of the engine and the UI
+    must not fail over it. A failure leaves the list LePika already has in place.
+    """
+    host = urllib.parse.urlsplit(CURATED_MODELS_URL).hostname
+    try:
+        request = urllib.request.Request(CURATED_MODELS_URL)
+        body = sys.open_url(request, timeout=5).read()
+    except Exception:
+        return UpdateStep(
+            "Model list",
+            "note",
+            f"couldn't fetch it from {host} — keeping the list you have; try again later",
+        )
+    try:
+        text = body.decode("utf-8")
+        fetched = _parse_curated(text)
+    except (ValueError, TypeError):
+        return UpdateStep(
+            "Model list",
+            "note",
+            "the published list isn't one this LePika reads — keeping the list you have; "
+            "upgrading LePika fixes this",
+        )
+    if fetched == _kept_list():
+        return UpdateStep("Model list", "current")
+    try:
+        paths.lepika_home()  # created only now that there is something to keep
+        write_private(_cached_models_path(), text)
+    except OSError as exc:
+        # The engine and the UI were upgraded before this: failing `update` here would
+        # hide what they did. The error's type only — its text names the path.
+        log.get_logger().warning("models.cache_unsaved", reason=type(exc).__name__)
+        return UpdateStep("Model list", "note", "couldn't save it — keeping the list you have")
+    return UpdateStep("Model list", "upgraded", f"{len(fetched)} models")
+
+
+def _kept_list() -> list[CuratedModel] | None:
+    """What a refresh compares against: the saved copy, else the shipped one. None when
+    the saved copy is damaged, so the fetched list replaces it even if it matches the
+    shipped one — left in place, it would be logged on every wizard run."""
+    cached = _cached_models_path()
+    if not cached.is_file():
+        return _parse_curated(_bundled_models_text())
+    try:
+        return _parse_curated(cached.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def fitting(candidates: list[CuratedModel], ram_gb: float) -> list[CuratedModel]:

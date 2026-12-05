@@ -44,8 +44,12 @@ def _confirm(question: str, *, ui: UI) -> bool:
 def preflight_with_token(
     repo: str, cfg: config.Config, *, sys: System, ui: UI
 ) -> tuple[hf.Preflight, str, config.Config]:
-    """List the repo; when a token would help, ask for one once and try again.
+    """List the repo anonymously; with a token only once the Hub has refused that.
 
+    Returns the token the repo actually needed — "" when the anonymous listing worked —
+    and every later step for the repo uses that one, so a public repo never learns
+    whose account is downloading it. A gated or private refusal tries the token LePika
+    already has; when there is none, or the Hub rejects it, it asks for one once.
     Only two answers ask: gated with no token, and a saved token the Hub rejected.
     A rejected HF_TOKEN is the user's to fix in the shell — a typed token would lose
     to it on the next run — and every other failure is one a token cannot change.
@@ -54,23 +58,42 @@ def preflight_with_token(
     moment it is given (0600, like every config write), so a download that fails
     later never makes the user type it again.
     """
-    token = hf.token_for(cfg, sys=sys)
+    try:
+        return hf.preflight(repo, "", sys=sys), "", cfg
+    except (hf.GatedRepo, hf.RepoMissing) as refused:
+        token = hf.token_for(cfg, sys=sys)
+        if not token:
+            if isinstance(refused, hf.RepoMissing):
+                raise  # missing, or private: without a token there is nothing to try
+            return _ask_token(repo, cfg, refused, sys=sys, ui=ui)
     try:
         return hf.preflight(repo, token, sys=sys), token, cfg
     except (hf.GatedRepo, hf.TokenRejected) as exc:
-        if isinstance(exc, hf.TokenRejected) and sys.environ.get("HF_TOKEN", "").strip():
-            raise hf.token_rejected(from_env=True) from exc
-        typed = hf.ask_token(ui=ui)
-        if typed is None:
-            # Nowhere to type it privately: the way in is HF_TOKEN, said so.
-            if isinstance(exc, hf.GatedRepo):
-                raise hf.gated_repo(repo, terminal=False) from exc
-            raise hf.token_rejected(from_env=False, terminal=False) from exc
-        if not typed:
-            raise
-        cfg = dataclasses.replace(cfg, hf_token=typed)
-        config.save(cfg)
-        return hf.preflight(repo, typed, sys=sys), typed, cfg
+        return _ask_token(repo, cfg, exc, sys=sys, ui=ui)
+
+
+def _ask_token(
+    repo: str,
+    cfg: config.Config,
+    exc: hf.GatedRepo | hf.TokenRejected,
+    *,
+    sys: System,
+    ui: UI,
+) -> tuple[hf.Preflight, str, config.Config]:
+    """Ask once for the token `exc` says is missing or rejected, save it, list again."""
+    if isinstance(exc, hf.TokenRejected) and sys.environ.get("HF_TOKEN", "").strip():
+        raise hf.token_rejected(from_env=True) from exc
+    typed = hf.ask_token(ui=ui)
+    if typed is None:
+        # Nowhere to type it privately: the way in is HF_TOKEN, said so.
+        if isinstance(exc, hf.GatedRepo):
+            raise hf.gated_repo(repo, terminal=False) from exc
+        raise hf.token_rejected(from_env=False, terminal=False) from exc
+    if not typed:
+        raise exc
+    cfg = dataclasses.replace(cfg, hf_token=typed)
+    config.save(cfg)
+    return hf.preflight(repo, typed, sys=sys), typed, cfg
 
 
 def _ram_advisory(label: str, quantized: int, info: Machine, *, ui: UI) -> None:
@@ -256,11 +279,12 @@ def _pick_build(repo: str, tag: str, builds: list[gguf.Build]) -> gguf.Build:
 def fetch_gguf(
     info: Machine, cfg: config.Config, ref: ModelRef, token: str, *, sys: System, ui: UI
 ) -> str:
-    """Install a GGUF build Ollama cannot pull: download it with the token, then build it.
+    """Install a GGUF build Ollama cannot pull: download it, then build it.
 
     The Hub keeps a gated or private repo closed to Ollama, so `hf download` fetches
     the one build and `engine.create_from_gguf` uploads it to the engine — local or
-    remote — under the name as typed. Returns that name.
+    remote — under the name as typed. Returns that name. `token` is the one the
+    listing needed: "" when the repo answered without one, which then sends none.
     """
     repo, tag = gguf.split_tag(ref.raw)
     try:
@@ -275,12 +299,6 @@ def fetch_gguf(
             "from a gated or private repo yet.",
             "Pick an unsplit build of it.",
         )
-    installed = engine.list_models(
-        cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=sys
-    )
-    if any(engine.same_model(name, ref.raw) for name, _size in installed):
-        ui.say(f"{escape(ref.raw)} is already installed.")
-        return ref.raw
     size = build.size_bytes
     # The download always lands under ~/.lepika. Ollama's copy lands on this machine
     # only when it is the engine LePika runs natively; a container or a remote
@@ -289,10 +307,8 @@ def fetch_gguf(
     _check_disk(int(size * (2.2 if store else 1.1)), repo, store=store, sys=sys)
     _ram_advisory(repo, size, info, ui=ui)
     dest = hf.download_dir(repo)
-    ui.say(
-        f"Downloading {escape(build.files[0])} ({engine.human_size(size)}) "
-        "with your Hugging Face token…"
-    )
+    with_token = " with your Hugging Face token" if token else ""
+    ui.say(f"Downloading {escape(build.files[0])} ({engine.human_size(size)}){with_token}…")
     hf.download(repo, dest, token, files=build.files, sys=sys)
     engine.create_from_gguf(
         cfg.engine_url,
@@ -473,6 +489,14 @@ def _pull_gguf(
             raise
         return _import_instead(info, cfg, ref, repo, quant, sys=sys, ui=ui)
     except engine.PullRefused:
+        installed = engine.list_models(
+            cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=sys
+        )
+        if any(engine.same_model(name, ref.raw) for name, _size in installed):
+            # Built from a download before (`fetch_gguf`), so Ollama refuses to pull it
+            # again: nothing to ask the Hub about a model that is already here.
+            ui.say(f"{escape(ref.raw)} is already installed.")
+            return cfg, ref.raw
         if not hf.restricted(repo, hf.token_for(cfg, sys=sys), sys=sys):
             raise
         pre, token, cfg = preflight_with_token(repo, cfg, sys=sys, ui=ui)

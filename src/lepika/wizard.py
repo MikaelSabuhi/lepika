@@ -108,7 +108,8 @@ def choose_quant(
     except FriendlyError:
         return ref  # Ollama's own rejection says what is wrong with it
     try:
-        builds = gguf.list_builds(repo, token=hf.token_for(cfg, sys=sys), sys=sys)
+        # Anonymous first: the saved token goes only to a repo that refused without it.
+        builds = gguf.list_builds_anonymous_first(repo, hf.token_for(cfg, sys=sys), sys=sys)
     except gguf.Unavailable:
         ui.say(
             f"[dim]Couldn't list the quantizations of {escape(repo)} — letting Ollama pick.[/dim]"

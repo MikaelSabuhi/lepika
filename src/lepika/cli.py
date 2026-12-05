@@ -243,7 +243,11 @@ def update(ctx: typer.Context) -> None:
     deps = _deps(ctx)
     deps.ui.say("Upgrading…")
     cfg = config.load()
-    steps: list[UpdateStep] = deps.backends(cfg).update(deps.machine(), cfg)
+    # Both modes' wizards read the curated list from disk; this is where it is fetched.
+    steps: list[UpdateStep] = [
+        *deps.backends(cfg).update(deps.machine(), cfg),
+        models.refresh_curated(sys=deps.sys),
+    ]
     for step in steps:
         detail = escape(step.detail)
         if step.outcome in ("stale", "note"):

@@ -56,6 +56,16 @@ def test_choose_model_by_number_picks_fitting_curated() -> None:
     assert ref.kind == "ollama"
 
 
+def test_choose_model_reads_the_list_without_a_request() -> None:
+    """The wizard offers the list LePika has; fetching it is `lepika update`'s job."""
+    machine = FakeSystem()  # no URL is answered: a request raises `UnansweredURL`
+    ref = wizard.choose_model(
+        INFO, config.Config(), ui=FakeUI(reader=lambda *a, **k: "1"), sys=machine
+    )
+    assert ref.raw
+    assert machine.requested == []
+
+
 def _offline(request: Any, timeout: float = 0) -> Any:
     raise OSError("no network")
 
@@ -427,17 +437,39 @@ def test_choose_quant_reprompts_once_then_takes_the_recommendation(
     assert "Pick 1 to 3." in capsys.readouterr().out
 
 
-def test_choose_quant_sends_the_saved_token(monkeypatch: pytest.MonkeyPatch) -> None:
-    seen: dict[str, str] = {}
+def test_choose_quant_lists_a_public_repo_without_the_saved_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
 
     def fake(repo: str, token: str = "", *, sys: Any) -> list[gguf.Build]:
-        seen["token"] = token
+        seen.append(token)
         return BUILDS
 
     monkeypatch.setattr(gguf, "list_builds", fake)
     cfg = config.Config(hf_token="hf_saved")
     wizard.choose_quant(GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem())
-    assert seen["token"] == "hf_saved"
+    assert seen == [""]
+
+
+def test_choose_quant_sends_the_saved_token_only_after_a_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake(repo: str, token: str = "", *, sys: Any) -> list[gguf.Build]:
+        seen.append(token)
+        if not token:
+            raise gguf.Unavailable("HTTP Error 404", status=404)
+        return BUILDS
+
+    monkeypatch.setattr(gguf, "list_builds", fake)
+    cfg = config.Config(hf_token="hf_saved")
+    ref = wizard.choose_quant(
+        GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem()
+    )
+    assert seen == ["", "hf_saved"]
+    assert ref.raw == "hf.co/unsloth/Qwen3.8-27B-GGUF:UD-IQ4_XS"
 
 
 def test_choose_quant_leaves_an_explicit_tag_alone_without_asking_anyone(

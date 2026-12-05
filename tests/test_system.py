@@ -24,10 +24,10 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
-from conftest import REAL_OPENER_OPEN, RealNetworkCall
+from conftest import REAL_OPENER_OPEN, REAL_URLOPEN, RealNetworkCall
 from fakes import FakeResponse, FakeSystem, UnansweredURL, routes
 
-from lepika import proc, system
+from lepika import privacy, proc, system
 from lepika.errors import CommandNotFound, FriendlyError
 from lepika.system import REAL, RealSystem, System
 
@@ -356,7 +356,7 @@ def test_head_location_returns_the_redirect_without_following_it(
     with _local_server(302, "http://127.0.0.1:9/elsewhere") as (url, seen):
         assert RealSystem().head_location(url, timeout=5.0) == "http://127.0.0.1:9/elsewhere"
     # One HEAD, never a GET: Python 3.11/3.12 turn a followed HEAD into a GET.
-    assert seen == [("HEAD", "lepika")]
+    assert seen == [("HEAD", "Mozilla/5.0")]
 
 
 def test_head_location_is_none_for_a_plain_answer(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -364,7 +364,67 @@ def test_head_location_is_none_for_a_plain_answer(monkeypatch: pytest.MonkeyPatc
     for status in (200, 429):
         with _local_server(status) as (url, seen):
             assert RealSystem().head_location(url, timeout=5.0) is None
-        assert seen == [("HEAD", "lepika")]
+        assert seen == [("HEAD", "Mozilla/5.0")]
+
+
+def test_open_url_sends_generic_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[urllib.request.Request] = []
+
+    def fake_urlopen(request: urllib.request.Request, timeout: float) -> FakeResponse:
+        sent.append(request)
+        return FakeResponse(b"")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    REAL.open_url(urllib.request.Request("https://example.invalid/x"), timeout=1.0)
+    assert privacy.USER_AGENT == "Mozilla/5.0"
+    assert [request.get_header("User-agent") for request in sent] == ["Mozilla/5.0"]
+
+
+def test_open_url_keeps_a_user_agent_the_caller_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[urllib.request.Request] = []
+
+    def fake_urlopen(request: urllib.request.Request, timeout: float) -> FakeResponse:
+        sent.append(request)
+        return FakeResponse(b"")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    request = urllib.request.Request("https://example.invalid/x", headers={"User-Agent": "own"})
+    REAL.open_url(request, timeout=1.0)
+    assert [r.get_header("User-agent") for r in sent] == ["own"]
+
+
+def test_open_url_user_agent_on_the_wire_survives_a_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _allow_loopback(monkeypatch)
+    monkeypatch.setattr(urllib.request, "urlopen", REAL_URLOPEN)
+    with _local_server(200) as (target, landed), _local_server(302, target) as (url, first):
+        REAL.open_url(urllib.request.Request(url), timeout=5.0).close()
+    # Neither hop names Python's urllib, its version, or LePika.
+    assert first == [("GET", "Mozilla/5.0")]
+    assert landed == [("GET", "Mozilla/5.0")]
+
+
+def test_head_location_user_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[urllib.request.Request] = []
+
+    def fake_open(opener: Any, request: urllib.request.Request, timeout: float) -> FakeResponse:
+        sent.append(request)
+        return FakeResponse(b"")
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", fake_open)
+    assert REAL.head_location("https://example.invalid/x", timeout=1.0) is None
+    assert [request.get_header("User-agent") for request in sent] == ["Mozilla/5.0"]
+
+
+def test_no_source_names_its_own_user_agent() -> None:
+    # One constant, in `privacy`: a literal value anywhere else could name LePika again.
+    literal = re.compile(r"""["']User-Agent["']\s*[:,]\s*["']""", re.IGNORECASE)
+    root = Path(privacy.__file__).parent
+    offenders = [
+        path.name for path in sorted(root.rglob("*.py")) if literal.search(path.read_text("utf-8"))
+    ]
+    assert offenders == []
 
 
 def test_fake_head_location_answers_records_and_refuses_the_unknown() -> None:

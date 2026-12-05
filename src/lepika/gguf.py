@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -29,7 +30,20 @@ TIMEOUT = 5
 
 
 class Unavailable(Exception):
-    """The Hub did not answer, or answered something that is not a file list."""
+    """The Hub did not answer, or answered something that is not a file list.
+
+    `status` is the HTTP status of a refusal; None when there was no answer, or one
+    that was not a listing.
+    """
+
+    def __init__(self, reason: str, *, status: int | None = None) -> None:
+        super().__init__(reason)
+        self.status = status
+
+
+# What the Hub answers a request it would serve to the right token: 401/403 to a
+# gated or private repo, and 404 to a private one it will not admit exists.
+_REFUSED = frozenset({401, 403, 404})
 
 
 @dataclass(frozen=True)
@@ -134,9 +148,26 @@ def list_builds(
     try:
         with sys.open_url(request, timeout=TIMEOUT) as response:
             payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        raise Unavailable(str(exc), status=exc.code) from exc
     except Exception as exc:
         raise Unavailable(str(exc)) from exc
     return parse_builds(payload)
+
+
+def list_builds_anonymous_first(repo: str, token: str, *, sys: System) -> list[Build]:
+    """`list_builds`, asked without the token; with it only once the Hub refused.
+
+    A token tells the Hub whose account is looking at the repo, so a public one never
+    gets it. Only a refusal a token can answer earns a second request: no answer, a
+    rate limit or a server error would come back the same either way.
+    """
+    try:
+        return list_builds(repo, sys=sys)
+    except Unavailable as exc:
+        if not token or exc.status not in _REFUSED:
+            raise
+    return list_builds(repo, token, sys=sys)
 
 
 Tier = Literal["gpu", "mixed", "cpu", "none"]

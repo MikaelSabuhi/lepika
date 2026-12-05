@@ -617,6 +617,7 @@ def test_restricted_safetensors_repo_says_full_weights_where_imports_cannot_run(
     """Not Ollama's 'realm host' refusal: the same answer a public safetensors repo gets."""
     monkeypatch.setattr(detect, "detect", lambda **k: CPU)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: None)
+    monkeypatch.setattr(engine, "list_models", lambda url, **k: [])
     _refused(monkeypatch)
     _restricted(monkeypatch, True)
     monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: SAFETENSORS)
@@ -632,7 +633,13 @@ def test_gguf_only_bare_repo_refusal_takes_the_same_path(
     fake_import: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(system, "REAL", FakeSystem(environ={"HF_TOKEN": "hf_x"}))
-    monkeypatch.setattr(hf, "preflight", lambda repo, token="", **k: GGUF_ONLY)
+
+    def preflight(repo: str, token: str = "", **k: Any) -> hf.Preflight:
+        if not token:
+            raise hf.gated_repo(repo)
+        return GGUF_ONLY
+
+    monkeypatch.setattr(hf, "preflight", preflight)
     pulled = _refused(monkeypatch)
     asked = _restricted(monkeypatch, True)
     created = _token_install(monkeypatch)

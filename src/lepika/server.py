@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from lepika import config, health, log, offline_models, serving, stack_env
+from lepika import config, health, hf, log, offline_models, serving, stack_env
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -135,6 +135,11 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
         if cfg.engine_key
         else ("X-Lepika-Unused", "-")
     )
+    # `LEPIKA_HF_TOKEN` is the user's copy, kept above; this is the one compose hands
+    # vLLM, and only while it downloads a repo that refused an anonymous request.
+    # Offline, vLLM asks the Hub nothing, so it has no use for it.
+    downloading = serving.vllm_active(cfg) and cfg.vllm_cached_model != cfg.model
+    vllm_token = values["LEPIKA_HF_TOKEN"] if downloading and cfg.vllm_needs_token else ""
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
         "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
@@ -152,6 +157,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
         "LEPIKA_OPENAI_API_KEY": "",
         "LEPIKA_VLLM_MODEL": "",
         "LEPIKA_VLLM_OFFLINE": "0",
+        "LEPIKA_VLLM_HF_TOKEN": vllm_token,
         "LEPIKA_API_PORT": str(cfg.api_port),
         "LEPIKA_UPSTREAM": upstream,
         "LEPIKA_UPSTREAM_AUTH_HEADER": upstream_auth[0],
@@ -164,7 +170,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
             "LEPIKA_VLLM_MODEL": cfg.model,
             # Offline only once this model's weights are known to be in the volume: a
             # model vLLM has not served yet is the user asking for its download.
-            "LEPIKA_VLLM_OFFLINE": "1" if cfg.vllm_cached_model == cfg.model else "0",
+            "LEPIKA_VLLM_OFFLINE": "0" if downloading else "1",
             "LEPIKA_ENABLE_OPENAI_API": "true",
             "LEPIKA_OPENAI_API_BASE_URL": "http://vllm:8000/v1",
             "LEPIKA_OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
@@ -434,7 +440,8 @@ class ServerBackend:
                 '`pkill -f "ollama serve"`.',
             )
         env_path = stack / stack_env.ENV_FILE
-        values = env_values(cfg, stack_env.read_env(env_path), self.sys.environ)
+        existing = stack_env.read_env(env_path)
+        values = env_values(cfg, existing, self.sys.environ)
         active = profiles(cfg)
         gpu = nvidia_in_docker(info, sys=self.sys)
         # Every refusal comes before anything is written or started.
@@ -461,6 +468,13 @@ class ServerBackend:
                 "vLLM needs the GPU inside Docker, and Docker can't see it.",
                 f"Install the NVIDIA Container Toolkit: {_TOOLKIT_URL}",
             )
+        if "vllm" in active and values["LEPIKA_VLLM_OFFLINE"] == "0" and values["LEPIKA_HF_TOKEN"]:
+            # vLLM is about to download from the Hub, and there is a token it could send:
+            # it gets it only if the repo refuses an anonymous request. Asked at every
+            # such start, so a repo that went public, or gated, since is answered as it
+            # is now.
+            cfg = dataclasses.replace(cfg, vllm_needs_token=hf.needs_token(cfg.model, sys=self.sys))
+            values = env_values(cfg, existing, self.sys.environ)
         stack_env.write_env(env_path, values)
         base = compose_cmd(stack, active, gpu_overlay=gpu)
         log.get_logger().info("stack.up", mode="server", profiles=active, gpu=info.gpu)
@@ -510,7 +524,9 @@ class ServerBackend:
                 # Recreated now, not at the next `lepika up`: `restart: unless-stopped`
                 # brings a container back as it was created, so one created online
                 # would ask the Hub again after every reboot.
-                stack_env.write_env(env_path, {"LEPIKA_VLLM_OFFLINE": "1"})
+                # Offline from here on, so the token goes too. B105: empty is no token.
+                recreated = {"LEPIKA_VLLM_OFFLINE": "1", "LEPIKA_VLLM_HF_TOKEN": ""}  # nosec B105
+                stack_env.write_env(env_path, recreated)
                 self.ui.say("Restarting vLLM offline, from the downloaded copy…")
                 if self.sys.call([*base, "up", "-d", "--pull", "never", "vllm"]) != 0:
                     raise _compose_failed("up")

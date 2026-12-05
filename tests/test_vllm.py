@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import urllib.error
+from email.message import Message
 from pathlib import Path
 from typing import Any
 
@@ -707,3 +709,164 @@ def test_a_first_vllm_start_inside_expose_keeps_the_recorded_flag(
 def test_recording_the_cached_model_never_writes_a_default_config(isolated_home: Path) -> None:
     config.record_vllm_cached(REPO)
     assert not config.config_path().exists()
+
+
+# A token-shaped value no test would hold by accident: found anywhere, it leaked.
+TOKEN_CANARY = "hf_CANARY0000000000000000000000"
+MODEL_API = f"https://huggingface.co/api/models/{REPO}"
+
+
+def _hub_answer(payload: dict[str, Any]) -> FakeResponse:
+    return FakeResponse(json.dumps(payload).encode())
+
+
+def _refused(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(MODEL_API, code, "refused", Message(), None)
+
+
+def _vllm_hub(model_api: Any) -> FakeSystem:
+    """`_vllm_box`, with the Hub's model API answering `model_api` for REPO."""
+    return FakeSystem(
+        stdout={"docker info": '{"nvidia": {}}'},
+        which=DOCKER,
+        urls=routes(
+            {
+                **PORT_FREE,
+                "http://127.0.0.1:8000/health": FakeResponse(),
+                "http://127.0.0.1:3000/health": FakeResponse(),
+                MODEL_API: model_api,
+            }
+        ),
+    )
+
+
+def _env_at_first_up(machine: FakeSystem, cfg: config.Config) -> dict[str, str]:
+    """One Server-mode start of `cfg`; the .env its first `compose up` read."""
+    read: list[dict[str, str]] = []
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        if not read:
+            read.append(stack_env.read_env(paths.stack_dir() / ".env"))
+        return call(cmd, env=env)
+
+    machine.call = recorded  # type: ignore[method-assign]
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    return read[0]
+
+
+def _save_token() -> None:
+    stack_env.write_env(paths.stack_dir() / ".env", {"LEPIKA_HF_TOKEN": TOKEN_CANARY})
+
+
+@pytest.mark.parametrize(
+    ("hub", "needed"),
+    [
+        (_hub_answer({"gated": False, "private": False}), False),
+        (_hub_answer({"gated": "manual", "private": False}), True),
+        (_hub_answer({"gated": False, "private": True}), True),
+        (_refused(401), True),
+        (_refused(403), True),
+        (_refused(404), True),  # the Hub's answer for a private repo it won't reveal
+        (_refused(429), False),
+        (OSError("offline"), False),
+    ],
+    ids=["public", "gated", "private", "401", "403", "404", "429", "offline"],
+)
+def test_vllm_gets_token_only_when_needed(isolated_home: Path, hub: Any, needed: bool) -> None:
+    _save_token()
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    machine = _vllm_hub(hub)
+    env = _env_at_first_up(machine, cfg)
+    given = env["LEPIKA_VLLM_HF_TOKEN"] == TOKEN_CANARY
+    assert given is needed
+    blank = env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank is not needed
+    # The user's own copy of the token stays where they put it.
+    kept = env["LEPIKA_HF_TOKEN"] == TOKEN_CANARY
+    assert kept, "the saved token was removed from .env"
+    # The Hub was asked once, anonymously.
+    probes = [r for r in machine.requested if r.full_url == MODEL_API]
+    assert len(probes) == 1
+    sent = any(
+        r.unredirected_hdrs.get("Authorization") or r.headers.get("Authorization") for r in probes
+    )
+    assert not sent, "the probe carried the token"
+    # The container recreated offline is given no token: it contacts nobody.
+    after = stack_env.read_env(paths.stack_dir() / ".env")
+    assert after["LEPIKA_VLLM_OFFLINE"] == "1"
+    withdrawn = after["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert withdrawn, "vLLM recreated offline still holds the token"
+
+
+def test_vllm_without_a_token_asks_the_hub_nothing(isolated_home: Path) -> None:
+    """No token to give: nothing to decide, so no question is asked of the Hub."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())  # answers no Hub URL: one asked would fail the test
+    env = _env_at_first_up(machine, cfg)
+    blank = env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "vLLM was given a token nobody saved"
+
+
+def test_an_offline_vllm_start_gets_no_token_and_asks_the_hub_nothing(
+    isolated_home: Path,
+) -> None:
+    _save_token()
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO, vllm_needs_token=True)
+    config.save(cfg)
+    env = _env_at_first_up(_vllm_box(FakeResponse()), cfg)
+    assert env["LEPIKA_VLLM_OFFLINE"] == "1"
+    blank = env["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "an offline vLLM was given the token"
+
+
+def test_the_token_vllm_gets_follows_the_model(isolated_home: Path) -> None:
+    """The .env is rewritten at every start, so a repo that no longer needs the token
+    takes it away from vLLM."""
+    _save_token()
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    first = _env_at_first_up(_vllm_hub(_hub_answer({"gated": "auto"})), cfg)
+    given = first["LEPIKA_VLLM_HF_TOKEN"] == TOKEN_CANARY
+    assert given, "the gated repo's vLLM was not given the token"
+    # `lepika update` starts it online again, and the repo has gone public since.
+    machine = _vllm_hub(_hub_answer({"gated": False}))
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.load())
+    assert any(r.full_url == MODEL_API for r in machine.requested)
+    blank = stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_HF_TOKEN"] == ""
+    assert blank, "vLLM kept the token for a repo that no longer needs it"
+
+
+def test_env_values_hands_vllm_the_token_only_when_needed() -> None:
+    existing = {"LEPIKA_HF_TOKEN": TOKEN_CANARY}
+    for needs, model, cached, expected in [
+        (True, REPO, "", TOKEN_CANARY),
+        (False, REPO, "", ""),
+        (True, REPO, REPO, ""),  # offline: vLLM contacts nobody
+        (True, "qwen3:8b", "", ""),  # an Ollama stack runs no vLLM
+    ]:
+        cfg = config.Config(
+            mode="server", model=model, vllm_needs_token=needs, vllm_cached_model=cached
+        )
+        values = server.env_values(cfg, existing=existing, environ={})
+        right = values["LEPIKA_VLLM_HF_TOKEN"] == expected
+        assert right, f"needs={needs} model={model} cached={cached!r}"
+        kept = values["LEPIKA_HF_TOKEN"] == TOKEN_CANARY
+        assert kept, "the saved token was not preserved"
+
+
+def test_compose_hands_vllm_only_the_token_it_needs() -> None:
+    text = (Path(server.__file__).parent / "stack" / "compose.yml").read_text(encoding="utf-8")
+    vllm_block = text.split("\n  vllm:")[1].split("\n  caddy:")[0]
+    assert "      HF_TOKEN: ${LEPIKA_VLLM_HF_TOKEN}\n" in vllm_block
+    assert "${LEPIKA_HF_TOKEN}" not in text
+
+
+def test_vllm_needs_token_round_trips_and_defaults_false(isolated_home: Path) -> None:
+    assert config.Config().vllm_needs_token is False
+    config.save(config.Config(mode="server", model=REPO, vllm_needs_token=True))
+    assert config.load().vllm_needs_token is True
+    config.config_path().write_text('mode = "server"\n', encoding="utf-8")
+    assert config.load().vllm_needs_token is False

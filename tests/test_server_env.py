@@ -216,7 +216,7 @@ def test_lan_ip_falls_back_to_a_placeholder() -> None:
 
 
 def test_write_env_round_trips_values_containing_quotes(tmp_path: Path) -> None:
-    """`lepika connect --key "it's"` reaches .env: an unescaped `'` ends the value early."""
+    """A key an older LePika saved can hold a `'`: unescaped, it ends the value early."""
     env = tmp_path / ".env"
     values = {"SINGLE": "it's", "DOUBLE": 'say "hi"', "BOTH": 'it\'s "x"', "BACKSLASH": "a\\b"}
     stack_env.write_env(env, values)
@@ -442,3 +442,63 @@ def test_token_prompt_does_not_ask_again_for_a_token_under_the_old_name(tmp_path
     fake = FakeUI()
     server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=fake)
     assert fake.secret_prompts == []
+
+
+_CADDYFILE = Path(server.__file__).parent / "stack" / "Caddyfile"
+
+
+def _authed_block() -> list[str]:
+    """The lines of the `handle @authed { … }` block, comments and blanks dropped."""
+    lines = [line.strip() for line in _CADDYFILE.read_text(encoding="utf-8").splitlines()]
+    start = lines.index("handle @authed {")
+    block: list[str] = []
+    depth = 0
+    for line in lines[start:]:
+        depth += line.count("{") - line.count("}")
+        if line and not line.startswith("#"):
+            block.append(line)
+        if depth == 0:
+            break
+    return block
+
+
+def test_caddyfile_strips_client_authorization() -> None:
+    """LePika's key is for Caddy alone: the engine behind it never sees it, nor the
+    client's address. The client's header is removed before the proxy runs, because
+    inside `header_up` a set always comes before a delete — a `-Authorization` there
+    would also remove the engine's key that the next line sets."""
+    block = _authed_block()
+    proxy = block.index("reverse_proxy {$LEPIKA_UPSTREAM} {")
+    assert block.index("request_header -Authorization") < proxy
+    proxied = block[proxy:]
+    for header in ("X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"):
+        assert f"header_up -{header}" in proxied
+    # Quoted: Caddy substitutes `{$…}` before it splits tokens, so `Bearer <key>`
+    # would otherwise be two.
+    assert 'header_up {$LEPIKA_UPSTREAM_AUTH_HEADER} "{$LEPIKA_UPSTREAM_AUTH}"' in proxied
+    assert not any(line.startswith("header_up -Authorization") for line in block)
+    caddy = _service_environments(_COMPOSE.read_text(encoding="utf-8"))["caddy"]
+    assert caddy["LEPIKA_UPSTREAM_AUTH_HEADER"] == "${LEPIKA_UPSTREAM_AUTH_HEADER}"
+    assert caddy["LEPIKA_UPSTREAM_AUTH"] == "${LEPIKA_UPSTREAM_AUTH}"
+
+
+def test_env_values_upstream_auth_only_with_key() -> None:
+    keyed = config.Config(
+        mode="server",
+        engine_managed=False,
+        engine_url="http://gpu-box:11435",
+        engine_key="k-123",
+    )
+    values = server.env_values(keyed, existing={}, environ={})
+    assert values["LEPIKA_UPSTREAM_AUTH_HEADER"] == "Authorization"
+    assert values["LEPIKA_UPSTREAM_AUTH"] == "Bearer k-123"
+
+    # No key: a harmless header Caddy can still parse, and never a bare `Bearer `.
+    for cfg in (
+        config.Config(mode="server"),
+        config.Config(mode="server", engine_managed=False, engine_url="http://gpu-box:11435"),
+    ):
+        values = server.env_values(cfg, existing={}, environ={})
+        assert values["LEPIKA_UPSTREAM_AUTH_HEADER"] == "X-Lepika-Unused"
+        assert values["LEPIKA_UPSTREAM_AUTH"] == "-"
+        assert not any(value.strip() == "Bearer" for value in values.values())

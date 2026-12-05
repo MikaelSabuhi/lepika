@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 
-from lepika import config, detect, log, paths, privacy, server, stack_env
+from lepika import config, detect, log, offline_models, paths, privacy, server, stack_env
 from lepika.errors import FriendlyError
 from lepika.server import ServerBackend
 from lepika.updates import UpdateStep
@@ -272,6 +272,32 @@ def test_start_stack_refuses_to_expose_without_an_api_key(isolated_home: Path) -
     assert machine.called == []
 
 
+_UNSAFE_CANARY = "CANARYengineKEY0123456789"
+
+
+def test_start_stack_refuses_to_expose_a_saved_key_caddy_cannot_carry(
+    isolated_home: Path,
+) -> None:
+    """A key saved before connect checked it can hold a quote or a brace, which would
+    break the Caddyfile line it is substituted into, or be read there as a placeholder."""
+    stack_env.write_env(paths.stack_dir() / stack_env.ENV_FILE, {"LEPIKA_API_KEY": "ours"})
+    cfg = config.Config(
+        mode="server",
+        exposed=True,
+        engine_managed=False,
+        engine_url="http://gpu-box:11435",
+        engine_key=f'{_UNSAFE_CANARY}"}}',
+    )
+    machine = _box({"docker info": "{}"})
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    text = f"{exc.value.problem} {exc.value.fix}"
+    leaked = _UNSAFE_CANARY in text
+    assert not leaked, "canary leaked"
+    assert "lepika connect http://gpu-box:11435" in exc.value.fix
+    assert machine.called == []
+
+
 def test_start_stack_compose_failure_is_friendly(isolated_home: Path) -> None:
     machine = _box({"docker info": "{}"}, codes={"docker compose": 1})
     with pytest.raises(FriendlyError) as exc:
@@ -405,7 +431,7 @@ def test_up_pulls_only_missing_images_first(isolated_home: Path) -> None:
         [*base, "pull", "ollama"],
         [*base, "up", "-d", "--remove-orphans", "--pull", "never"],
     ]
-    assert said.count("Downloading container images (first start)…") == 1
+    assert said.count("Downloading container images…") == 1
 
 
 def test_up_pulls_the_active_set_when_compose_cannot_name_the_services(
@@ -785,9 +811,7 @@ def test_a_remote_engine_runs_the_hook_after_it_answered(isolated_home: Path) ->
     assert _probed(machine) == [remote, _UI]
 
 
-_SEED_SAID = (
-    "Downloading the models OpenWebUI needs for document uploads and voice input (first start)…"
-)
+_SEED_SAID = "Downloading the models OpenWebUI needs for document uploads and voice input…"
 _SEED_CANARY = "hf_CANARYserverSEEDtoken0123456789"
 
 
@@ -886,6 +910,32 @@ def test_a_failed_restart_after_the_seed_says_how_to_finish(isolated_home: Path)
     warning = [line for line in said if "Couldn't restart OpenWebUI" in line]
     assert len(warning) == 1 and "`lepika down`, then `lepika up`" in warning[0]
     assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
+
+
+def test_a_restart_that_times_out_after_the_seed_warns_and_still_starts(
+    isolated_home: Path,
+) -> None:
+    """A hung `restart` is the same outcome as a failed one: the models are there, and
+    the next stop and start loads them."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    machine = _seed_box(check=3)
+    machine.raises[" ".join([*base, "restart"])] = FriendlyError(
+        "Command timed out after 120s", "Try again"
+    )
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    warning = [line for line in said if "Couldn't restart OpenWebUI" in line]
+    assert len(warning) == 1 and "`lepika down`, then `lepika up`" in warning[0]
+    assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
+
+
+def test_the_seed_check_counts_missing_as_an_answer(isolated_home: Path) -> None:
+    """A model reported missing is the answer the check exists for, not a failure."""
+    machine = _seed_box(check=3)
+    _seed_start(machine)
+    check = _container(machine, "exec", "-T", "openwebui")[0]
+    kw = machine.ran_kwargs[machine.ran.index(check)]
+    assert tuple(kw["ok"]) == (0, offline_models.CONTAINER_MISSING)
 
 
 def test_a_seed_check_that_cannot_run_downloads_nothing(isolated_home: Path) -> None:

@@ -39,6 +39,8 @@ _TOKENS = frozenset(
         "OPENAI_API_KEYS",
         "OPENAI_API_BASE_URL",
         "OPENAI_API_BASE_URLS",
+        # Read by `lepika connect` alone, for scripts: no child has a use for it.
+        "LEPIKA_ENGINE_KEY",
     }
 )
 

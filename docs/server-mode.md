@@ -66,24 +66,29 @@ problem? [SECURITY.md](../SECURITY.md) says how to report it privately.
 The chat UI runs where you are; the models run where the GPU is.
 
 ```sh
-lepika expose                                     # on the box: prints the key and the exact connect line
-lepika connect http://gpu-box:11435 --key <key>   # on your laptop: paste that line
-lepika up                                         # UI here, models there
-lepika connect --local                            # back to this machine
+lepika expose                         # on the box: prints the connect line, and the key on its own line
+lepika connect http://gpu-box:11435   # on your laptop: paste the key when asked
+lepika up                             # UI here, models there
+lepika connect --local                # back to this machine
 ```
 
-`lepika expose` (Server mode) puts a small Caddy proxy in front of the engine on port
-`11435`: only requests carrying the generated key get through. It shares the engine
-this machine runs — or an unkeyed remote one — and refuses an engine that needs its
-own key, since the proxy would forward LePika's key to it and be told no every time
-(`lepika connect --key` refuses on an exposed machine for the same reason). It prints
-the address this box would dial out on, plus every other address it answers on when
-there is more than one — the one your laptop can reach is not always the first.
+`lepika connect` asks for the key, with typing hidden, only when the engine says it
+needs one — so the key never lands in your shell history. In a script, set
+`LEPIKA_ENGINE_KEY` instead. A key with spaces, quotes, backslashes or braces is
+refused.
 
-`--show` reprints the line, `--rotate` issues a new key (machines that already
-connected have to run `lepika connect` again with it), `--off` goes back to localhost
-only. If the box runs a full-weight repo on vLLM, `lepika expose` prints an
-OpenAI-compatible URL to add in OpenWebUI instead of a `connect` line.
+`lepika expose` (Server mode) puts a small Caddy proxy in front of the engine on port
+`11435`: only requests carrying the generated key get through. The proxy removes that
+key before passing a request on, along with the caller's address (`X-Forwarded-*`):
+the engine sees neither. It shares the engine this machine runs, or a remote one it is
+connected to — with that engine's own key, if it has one. It prints the address this
+box would dial out on, plus every other address it answers on when there is more than
+one — the one your laptop can reach is not always the first.
+
+`--show` reprints the connect line and the key, `--rotate` issues a new key (machines
+that already connected have to run `lepika connect` again and paste it), `--off` goes
+back to localhost only. If the box runs a full-weight repo on vLLM, `lepika expose`
+prints an OpenAI-compatible URL to add in OpenWebUI instead of a `connect` line.
 
 LePika never installs or starts anything on an engine it didn't set up — it only
 checks that it answers, and says so plainly when it doesn't. If the chat UI is already

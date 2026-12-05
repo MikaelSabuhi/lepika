@@ -105,6 +105,12 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `update`.
 - `lepika up` in Server mode no longer contacts image registries once the images are
   present; vLLM starts offline once its model is cached.
+- `lepika connect <url>` asks for the engine's key, with typing hidden, when the engine
+  needs one, so the key stays out of your shell history; scripts can set
+  `LEPIKA_ENGINE_KEY` (`--key` still works). A key with spaces, quotes, backslashes or
+  braces is refused. `lepika expose` prints the connect line without the key, and the
+  key on its own line.
+- `lepika expose` now works with a remote engine that has its own key.
 
 ### Security
 
@@ -126,6 +132,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   your shell can no longer override them: OpenWebUI gets the same settings as in
   Express mode, the Ollama container's cloud calls are off, and vLLM sends no usage
   stats.
+- The API proxy `lepika expose` runs never forwards LePika's key or the client's
+  address (`X-Forwarded-*`) to the engine; a remote engine with its own key gets only
+  that key.
 
 ## [0.2.0] - 2026-11-10
 

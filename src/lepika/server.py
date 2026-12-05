@@ -127,6 +127,14 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     # `engine` profile is inactive, so `ollama:11434` would be a 502 on every request.
     upstream = "ollama:11434" if cfg.engine_managed else _upstream(engine_url)
     api_configs = json.dumps({"0": {"key": cfg.engine_key}}) if cfg.engine_key else "{}"
+    # What Caddy sends the engine in place of the caller's header, which holds LePika's
+    # own key. Without an engine key it sets a header nobody reads: the Caddyfile line
+    # is always there, and an empty `Bearer ` would be a credential of a sort.
+    upstream_auth = (
+        ("Authorization", f"Bearer {cfg.engine_key}")
+        if cfg.engine_key
+        else ("X-Lepika-Unused", "-")
+    )
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
         "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
@@ -146,6 +154,8 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
         "LEPIKA_VLLM_OFFLINE": "0",
         "LEPIKA_API_PORT": str(cfg.api_port),
         "LEPIKA_UPSTREAM": upstream,
+        "LEPIKA_UPSTREAM_AUTH_HEADER": upstream_auth[0],
+        "LEPIKA_UPSTREAM_AUTH": upstream_auth[1],
     }
     if serving.vllm_active(cfg):
         # The engine URL is left pointing at the stopped ollama service on purpose:
@@ -340,7 +350,10 @@ def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
     logger = log.get_logger()
     check = [*base, "exec", "-T", "openwebui", "python", "-c", offline_models.container_check()]
     try:
-        checked = sys.run(check, check=False, log=False, timeout=60)
+        # A model reported missing is the answer asked for, not a failure to log.
+        checked = sys.run(
+            check, check=False, log=False, timeout=60, ok=(0, offline_models.CONTAINER_MISSING)
+        )
     except FriendlyError:
         checked = None
     if checked is None or checked.returncode not in (0, offline_models.CONTAINER_MISSING):
@@ -349,9 +362,7 @@ def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
         return False
     if checked.returncode == 0:
         return False
-    ui.say(
-        "Downloading the models OpenWebUI needs for document uploads and voice input (first start)…"
-    )
+    ui.say("Downloading the models OpenWebUI needs for document uploads and voice input…")
     # Public repos, fetched anonymously: online for this one command only, with no token
     # of the user's set, sent, or picked up from anything the container holds.
     fetch = [
@@ -376,7 +387,11 @@ def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
     logger.info("stack.offline_models", result="success")
     # OpenWebUI loads its embedding model once, at startup. The next start finds the
     # models present and restarts nothing, so a failure here says how to finish the job.
-    if sys.run([*base, "restart", "openwebui"], check=False, timeout=120).returncode != 0:
+    try:
+        restarted = sys.run([*base, "restart", "openwebui"], check=False, timeout=120)
+    except FriendlyError:
+        restarted = None  # a restart that hung is one that failed
+    if restarted is None or restarted.returncode != 0:
         logger.warning("stack.offline_models", result="restart failed")
         ui.say(
             "[yellow]Couldn't restart OpenWebUI to load the downloaded models — run "
@@ -422,13 +437,22 @@ class ServerBackend:
         values = env_values(cfg, stack_env.read_env(env_path), self.sys.environ)
         active = profiles(cfg)
         gpu = nvidia_in_docker(info, sys=self.sys)
-        # Both refusals come before anything is written or started.
+        # Every refusal comes before anything is written or started.
         # Caddy matches `Authorization: Bearer {$LEPIKA_API_KEY}`; an empty key makes a
         # bare `Bearer ` header match, which is an open proxy on the network.
         if "expose" in active and not values["LEPIKA_API_KEY"]:
             raise FriendlyError(
                 "Network exposure is on, but there is no API key to protect it.",
                 "Run `lepika expose` to generate one, or `lepika expose --off`.",
+            )
+        # `lepika connect` refuses such a key now, but one saved before it checked would
+        # break the Caddyfile line it is substituted into. The key itself is never shown.
+        if "expose" in active and not config.engine_key_ok(cfg.engine_key):
+            raise FriendlyError(
+                f"The saved key for {cfg.engine_url} has characters the API proxy "
+                "can't pass on (spaces, quotes, backslashes or braces).",
+                f"Run `lepika connect {cfg.engine_url}` again and paste the key when asked, "
+                "or `lepika expose --off`.",
             )
         # vLLM has no CPU fallback worth offering: without the GPU the container starts
         # and then dies, which is a far worse way to learn the toolkit is missing.
@@ -445,7 +469,7 @@ class ServerBackend:
         # `lepika update`'s job, which the user runs on purpose.
         missing = _missing_images(base, sys=self.sys)
         if missing:
-            self.ui.say("Downloading container images (first start)…")
+            self.ui.say("Downloading container images…")
             # Streamed, not captured: gigabytes of images and a silent terminal for
             # minutes looks like a hang. No services named pulls the active set.
             services = _services_using(base, missing, sys=self.sys)

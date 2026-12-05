@@ -54,6 +54,18 @@ class Config:
     vllm_cached_model: str = ""
 
 
+# Characters an engine key may not hold, beyond spaces and anything outside printable
+# ASCII. The key is substituted into a quoted Caddyfile token before Caddy splits
+# tokens: a quote or backslash there ends or escapes the token, and a brace is read
+# as a placeholder when the request is sent.
+_KEY_UNSAFE = frozenset("\"'`\\{}")
+
+
+def engine_key_ok(key: str) -> bool:
+    """Can this engine key go into a header line and the API proxy's config unchanged?"""
+    return all("!" <= ch <= "~" and ch not in _KEY_UNSAFE for ch in key)
+
+
 def config_path() -> Path:
     return lepika_home() / "config.toml"
 

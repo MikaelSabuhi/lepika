@@ -254,11 +254,61 @@ def update(ctx: typer.Context) -> None:
         deps.ui.say(f"[green]✓ {step.component}: {verb}{suffix}[/green]")
 
 
+def _checked_key(key: str) -> str:
+    """Refuse a key the API proxy could not carry, without ever showing it."""
+    if not config.engine_key_ok(key):
+        raise FriendlyError(
+            "That API key has characters LePika can't pass on safely "
+            "(spaces, quotes, backslashes, braces or non-printing ones).",
+            "Check that you copied the whole key and nothing else around it.",
+        )
+    return key
+
+
+def _engine_key(url: str, given: str, deps: Deps) -> str:
+    """The key the engine at `url` answers to: `--key`, then LEPIKA_ENGINE_KEY, then
+    asked for with echo off when the engine says it wants one ("" if it wants none)."""
+    key = _checked_key(given or deps.sys.environ.get("LEPIKA_ENGINE_KEY", ""))
+    answer = health.api_answer(url, key=key, sys=deps.sys)
+    if answer == "refused" and not key:
+        typed = deps.ui.ask_secret(f"API key for {url}")
+        if typed is None:
+            raise FriendlyError(
+                f"The engine at {url} wants an API key, and there is no terminal to type it.",
+                f"Set LEPIKA_ENGINE_KEY to the key and run `lepika connect {url}` again.",
+            )
+        if not typed:
+            raise FriendlyError(
+                f"No API key given for {url}.",
+                f"Run `lepika expose --show` on that machine, then `lepika connect {url}` "
+                "again and paste the key.",
+            )
+        key = _checked_key(typed)
+        answer = health.api_answer(url, key=key, sys=deps.sys)
+    if answer == "refused":
+        raise FriendlyError(
+            f"The engine at {url} rejected the API key.",
+            f"Run `lepika expose --show` on that machine for the current key, then "
+            f"`lepika connect {url}` again.",
+        )
+    if answer != "up":
+        raise FriendlyError(
+            f"No engine answered at {url}.",
+            "Check the address and that `lepika expose` is on over there.",
+        )
+    return key
+
+
 @app.command()
 def connect(
     ctx: typer.Context,
     url: str | None = typer.Argument(None, help="Engine URL, e.g. http://gpu-box:11435"),
-    key: str = typer.Option("", "--key", help="API key, if the engine needs one."),
+    key: str = typer.Option(
+        "",
+        "--key",
+        help="API key, for scripts. Without it, LEPIKA_ENGINE_KEY is used, "
+        "or connect asks for the key when the engine wants one.",
+    ),
     local: bool = typer.Option(False, "--local", help="Go back to the engine on this machine."),
 ) -> None:
     """Use an engine running on another machine (or --local to stop doing so)."""
@@ -289,20 +339,7 @@ def connect(
             "Engine URLs start with http:// or https://",
             "Give the whole address, e.g. `lepika connect http://gpu-box:11435`.",
         )
-    if key and cfg.exposed:
-        # The mirror of `expose`'s refusal: Caddy in front of us forwards the request
-        # with the key it generates here, which the keyed remote rejects. Connecting
-        # first and exposing later is the same 401-only proxy, built the other way round.
-        raise FriendlyError(
-            f"This machine is exposed, and the proxy can't relay a keyed engine at {url}.",
-            "Run `lepika expose --off` first, then connect again — or connect without --key.",
-        )
-    if not health.api_up(url, key=key, sys=deps.sys):
-        raise FriendlyError(
-            f"No engine answered at {url}.",
-            "Check the address and that `lepika expose` is on over there "
-            "(add --key if it printed one).",
-        )
+    key = _engine_key(url, key, deps)
     remote = dataclasses.replace(cfg, engine_managed=False, engine_url=url, engine_key=key)
     # Saved once the running stack uses it: a switch that fails must not leave the
     # config naming an engine nothing here is connected to.
@@ -310,11 +347,15 @@ def connect(
         remote,
         lambda: deps.backends(remote).apply_engine_change(deps.machine(), remote),
     )
-    log.get_logger().info("engine.connect", url=url, key=key)
+    log.get_logger().info("engine.connect", url=url, keyed=bool(key))
     if restarted:
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)} — OpenWebUI restarted.")
     else:
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)}. Run `lepika up`.")
+
+
+# The one line LePika prints its API key on.
+_PASTE_KEY = "Paste this key when asked: "
 
 
 @app.command()
@@ -343,16 +384,6 @@ def expose(
         log.get_logger().info("expose.off")
         deps.ui.say("[green]✓ Back to localhost only.[/green]")
         return
-    if cfg.engine_key:
-        # Caddy checks LePika's key and then forwards the request — that same
-        # header included — to the upstream. A remote engine with its own key
-        # rejects every one of them, so the exposed API would only ever say 401.
-        raise FriendlyError(
-            f"`lepika expose` can't relay {cfg.engine_url}: that engine needs its own key, "
-            "and the proxy passes on the one it generates here.",
-            "Point other machines at that engine directly (`lepika expose --show` there), "
-            "or `lepika connect --local` first and expose an engine this machine runs.",
-        )
     # Written before the stack starts: the start refuses to run the `expose`
     # profile with an empty key, because Caddy would then match a bare `Bearer `.
     key = stack_env.api_key(paths.stack_dir() / stack_env.ENV_FILE, rotate=rotate)
@@ -393,7 +424,7 @@ def expose(
             "OpenWebUI (Admin → Settings → Connections); `lepika connect` is for "
             "Ollama engines."
         )
-        deps.ui.say(f"  Key: {key}", markup=False, soft_wrap=True)
+        deps.ui.say(_PASTE_KEY + key, markup=False, soft_wrap=True)
         if rotate:
             # Engine-neutral: reconnecting here is editing the OpenAI connection in
             # OpenWebUI, and `lepika connect` refuses a vLLM engine outright.
@@ -401,15 +432,16 @@ def expose(
     else:
         deps.ui.say(f"Engine API: http://{ip}:{cfg.api_port}")
         deps.ui.say("On another machine:")
-        deps.ui.say(
-            f"  lepika connect http://{ip}:{cfg.api_port} --key {key}", markup=False, soft_wrap=True
-        )
+        # The key on a line of its own, never in a command: a pasted command line
+        # stays in that machine's shell history. `lepika connect` asks for it.
+        deps.ui.say(f"  lepika connect http://{ip}:{cfg.api_port}", markup=False, soft_wrap=True)
+        deps.ui.say(_PASTE_KEY + key, markup=False, soft_wrap=True)
         if rotate:
             # Caddy only honours the new key, so every machine holding the old one is
             # locked out until it is told — silence there looks like a broken engine.
             deps.ui.say(
-                f"Machines that connected before need `lepika connect http://{ip}:{cfg.api_port} "
-                f"--key {key}` again.",
+                f"Machines that connected before need `lepika connect http://{ip}:{cfg.api_port}` "
+                "again, with the new key above.",
                 markup=False,
                 soft_wrap=True,
             )

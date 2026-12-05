@@ -90,8 +90,8 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika model add [ref]` | Download a model and make it the default (no ref → browse; an `hf.co/…` GGUF repo without `:TAG` → pick the quantization that fits) |
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |
-| `lepika expose` | Share engine + UI on your network behind a generated key (Server mode) |
-| `lepika connect <url>` | Use an engine on another machine (`--local` to go back) |
+| `lepika expose` | Share engine + UI on your network behind a generated key (Server mode); prints the key on its own line |
+| `lepika connect <url>` | Use an engine on another machine, asking for its key if it has one (`--local` to go back) |
 
 Global flags: `--version`, `--mode express|server` (the wizard's, not a per-command
 switch), `--dry-run`, and `--help` on every command.

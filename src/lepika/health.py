@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import urllib.error
 import urllib.request
 from collections.abc import Callable
+from typing import Literal
 
 from lepika.config import Config
 from lepika.errors import FriendlyError
@@ -12,16 +14,25 @@ from lepika.system import System
 _HEALTH_TIMEOUT = 1.0
 
 
-def api_up(url: str, timeout: float = 1.0, key: str = "", *, sys: System) -> bool:
+def api_answer(
+    url: str, timeout: float = 1.0, key: str = "", *, sys: System
+) -> Literal["up", "refused", "down"]:
+    """One probe of an Ollama API: answering, refusing the key (401/403), or neither."""
     request = urllib.request.Request(f"{url}/api/version")
     if key:
         # Unredirected: urllib copies ordinary headers onto a 30x hop, to any host.
         request.add_unredirected_header("Authorization", f"Bearer {key}")
     try:
         sys.open_url(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        return "refused" if exc.code in (401, 403) else "down"
     except Exception:
-        return False
-    return True
+        return "down"
+    return "up"
+
+
+def api_up(url: str, timeout: float = 1.0, key: str = "", *, sys: System) -> bool:
+    return api_answer(url, timeout, key, sys=sys) == "up"
 
 
 def vllm_up(url: str, *, sys: System) -> bool:

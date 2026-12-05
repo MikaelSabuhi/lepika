@@ -94,7 +94,7 @@ def _unreachable(url: str, managed: bool = True) -> FriendlyError:
         # from here are checking that box, reconnecting, or going local again.
         fix = (
             "Check that machine is up and `lepika expose` is still on there, then "
-            f"`lepika connect {url} --key <key>` again — or `lepika connect --local`."
+            f"`lepika connect {url}` again — or `lepika connect --local`."
         )
     return FriendlyError(f"Could not reach the engine at {url}.", fix)
 
@@ -104,7 +104,8 @@ def _rejected(url: str) -> FriendlyError:
     return FriendlyError(
         f"The engine at {url} rejected the API key.",
         "Run `lepika expose --show` on that machine, then "
-        f"`lepika connect {url} --key <key>` here.",
+        f"`lepika connect {url}` here and paste the key when asked "
+        "(scripts set LEPIKA_ENGINE_KEY).",
     )
 
 

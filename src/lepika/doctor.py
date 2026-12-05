@@ -99,7 +99,7 @@ def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
             if cfg.engine_managed
             # A rotated key and a dead box look identical from here, so name both.
             else f"{cfg.engine_url} is not answering — check that machine, or the key "
-            f"changed: `lepika connect {cfg.engine_url} --key <key>` — or "
+            f"changed: `lepika connect {cfg.engine_url}` asks for it — or "
             "`lepika connect --local`",
         ),
         CheckResult(

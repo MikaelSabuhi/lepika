@@ -81,6 +81,15 @@ def test_default_strips_tokens() -> None:
     assert privacy.base_env("default", environ) == {"PATH": "/bin"}
 
 
+@pytest.mark.parametrize("component", sorted(privacy.PROFILES))
+def test_no_child_inherits_the_engine_key(component: str) -> None:
+    """`lepika connect` reads LEPIKA_ENGINE_KEY from the shell; nothing it starts may."""
+    canary = "CANARYengineKEYfromTHEshell0123"
+    env = privacy.base_env(component, {"LEPIKA_ENGINE_KEY": canary, "PATH": "/bin"})
+    leaked = "LEPIKA_ENGINE_KEY" in env or canary in env.values()
+    assert not leaked, "canary leaked"
+
+
 def test_an_allowlist_profile_starts_from_only_what_it_names() -> None:
     environ = {"PATH": "/bin", "LC_ALL": "C", "AWS_SECRET_ACCESS_KEY": "c", "HTTPS_PROXY": "p"}
     env = privacy.base_env("openwebui", environ)

@@ -418,6 +418,11 @@ def test_rotate_on_a_vllm_box_stays_off_the_ollama_connect_line(
     assert result.exit_code == 0, result.output
     assert "lepika connect http" not in result.output
     assert "old key" in result.output
+    # The same one line as an Ollama box: the key alone, never inside a command.
+    key = stack_env.read_env(paths.stack_dir() / stack_env.ENV_FILE)["LEPIKA_API_KEY"]
+    shown = [line for line in result.output.splitlines() if key in line]
+    on_its_own = shown == [f"Paste this key when asked: {key}"]
+    assert on_its_own, "the key was not printed on its own line"
 
 
 def test_engine_label_follows_the_model() -> None:

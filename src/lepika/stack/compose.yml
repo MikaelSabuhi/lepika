@@ -97,6 +97,8 @@ services:
     environment:
       LEPIKA_API_KEY: ${LEPIKA_API_KEY}
       LEPIKA_UPSTREAM: ${LEPIKA_UPSTREAM}
+      LEPIKA_UPSTREAM_AUTH_HEADER: ${LEPIKA_UPSTREAM_AUTH_HEADER}
+      LEPIKA_UPSTREAM_AUTH: ${LEPIKA_UPSTREAM_AUTH}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     # The upstream may be a host-side engine: on Linux this name does not resolve

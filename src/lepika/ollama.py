@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import http.client
 import re
 import urllib.parse
@@ -203,6 +204,38 @@ def _is_ollama_process(pid: int, os_name: str, *, sys: System) -> bool:
     listed = sys.run(["ps", "-p", str(pid), "-o", "comm="], check=False, log=False)
     # `comm=` is a bare name on Linux and a full path on macOS; both end in the binary.
     return PurePosixPath(str(listed.stdout).strip()).name.startswith("ollama")
+
+
+_DESKTOP_APP_TIMEOUT = 20
+# The app bundle's own executable. Its Contents/Resources/ollama is the server binary,
+# which the `ollama` on PATH links to — so LePika's own engine can run from there too.
+_MAC_APP_EXECUTABLE = "/Ollama.app/Contents/MacOS/"
+_WINDOWS_APP_IMAGE = "ollama app.exe"  # MyAppExeName in Ollama's app/ollama.iss
+
+
+def desktop_app_running(os_name: str, *, sys: System) -> bool:
+    """Is Ollama's desktop app running? It checks ollama.com for updates every hour.
+
+    Linux has no desktop app. A pure read: nothing is logged, and no match is no app.
+    """
+    if os_name == "macos":
+        listed = sys.run(
+            ["ps", "-axo", "comm="], check=False, log=False, timeout=_DESKTOP_APP_TIMEOUT
+        )
+        return any(_MAC_APP_EXECUTABLE in line for line in str(listed.stdout).splitlines())
+    if os_name == "windows":
+        listed = sys.run(
+            ["tasklist", "/FI", f"IMAGENAME eq {_WINDOWS_APP_IMAGE}", "/FO", "CSV", "/NH"],
+            check=False,
+            log=False,
+            timeout=_DESKTOP_APP_TIMEOUT,
+        )
+        # A match is a CSV row whose first field is the image name. No match is a
+        # single "INFO: …" line, translated on a non-English Windows, so it is never
+        # read for its words: it simply is not a row naming the app.
+        rows = csv.reader(str(listed.stdout).splitlines())
+        return any(row and row[0].strip().lower() == _WINDOWS_APP_IMAGE for row in rows)
+    return False
 
 
 def stop_ollama(

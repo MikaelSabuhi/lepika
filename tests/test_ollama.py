@@ -1065,3 +1065,73 @@ def test_latest_release_gives_up_after_two_hops_of_the_same_alias() -> None:
 )
 def test_release_due(installed: str | None, target: str | None, due: bool) -> None:
     assert ollama.release_due(installed, target) is due
+
+
+# The macOS app bundle's own executable (CFBundleExecutable "Ollama", built into
+# Contents/MacOS by scripts/build_darwin.sh), beside the server binary it ships in
+# Contents/Resources — which the `ollama` on PATH links to, so it is LePika's too.
+_MAC_PS = (
+    "/sbin/launchd\n"
+    "/Applications/Ollama.app/Contents/MacOS/Ollama\n"
+    "/Applications/Ollama.app/Contents/Resources/ollama\n"
+    "/usr/bin/login\n"
+)
+# What `ps` lists when only the server binary from the bundle runs: `lepika up`'s own.
+_MAC_PS_SERVER_ONLY = "/sbin/launchd\n/Applications/Ollama.app/Contents/Resources/ollama\n"
+# app/ollama.iss: `#define MyAppExeName "ollama app.exe"`.
+_WIN_APP = '"ollama app.exe","5120","Console","1","61,440 K"\r\n'
+# tasklist's line when nothing matches; translated on a non-English Windows.
+_WIN_NONE = "INFO: No tasks are running which match the specified criteria.\r\n"
+_WIN_TASKLIST = ["tasklist", "/FI", "IMAGENAME eq ollama app.exe", "/FO", "CSV", "/NH"]
+
+
+@pytest.mark.parametrize(
+    ("listed", "running"),
+    [
+        (_MAC_PS, True),
+        (_MAC_PS_SERVER_ONLY, False),
+        ("/sbin/launchd\n/opt/homebrew/bin/ollama\n", False),
+        # A copy run from Downloads is moved to a randomised path before it starts.
+        ("/private/var/folders/x/AppTranslocation/1F/d/Ollama.app/Contents/MacOS/Ollama\n", True),
+        ("", False),
+    ],
+)
+def test_desktop_app_running_on_macos_reads_ps(listed: str, running: bool) -> None:
+    machine = FakeSystem(stdout={"ps": listed})
+    assert ollama.desktop_app_running("macos", sys=machine) is running
+    assert machine.ran == [["ps", "-axo", "comm="]]
+    assert machine.ran_kwargs[0]["log"] is False
+    assert machine.ran_kwargs[0]["check"] is False
+
+
+@pytest.mark.parametrize(
+    ("listed", "running"),
+    [
+        (_WIN_APP, True),
+        ('"Ollama App.exe","5120","Console","1","61,440 K"\r\n', True),
+        (_WIN_NONE, False),
+        ("INFO: Es werden keine Aufgaben mit den angegebenen Kriterien ausgeführt.\r\n", False),
+        ('"ollama.exe","4242","Console","1","94,208 K"\r\n', False),
+        ("", False),
+    ],
+)
+def test_desktop_app_running_on_windows_reads_tasklist(listed: str, running: bool) -> None:
+    machine = FakeSystem(stdout={"tasklist": listed})
+    assert ollama.desktop_app_running("windows", sys=machine) is running
+    assert machine.ran == [_WIN_TASKLIST]
+    assert machine.ran_kwargs[0]["log"] is False
+    assert machine.ran_kwargs[0]["check"] is False
+
+
+def test_desktop_app_running_on_linux_asks_nothing() -> None:
+    """Ollama ships no desktop app for Linux."""
+    machine = FakeSystem()
+    assert ollama.desktop_app_running("linux", sys=machine) is False
+    assert machine.ran == []
+
+
+@pytest.mark.parametrize("os_name", ["macos", "windows"])
+def test_desktop_app_running_is_bounded_by_a_timeout(os_name: str) -> None:
+    machine = FakeSystem()
+    ollama.desktop_app_running(os_name, sys=machine)
+    assert machine.ran_kwargs[0]["timeout"] == 20

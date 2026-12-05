@@ -16,6 +16,15 @@ runner = CliRunner()
 
 ENGINE = "http://127.0.0.1:11434"
 DOWN = urllib.error.URLError("refused")
+# Ollama's `/api/status` answers, as pinned in test_engine.py from its source.
+CLOUD_OFF = FakeResponse(b'{"cloud":{"disabled":true,"source":"env"}}')
+CLOUD_ON = FakeResponse(b'{"cloud":{"disabled":false,"source":"none"}}')
+CLOUD_ROW = "Ollama cloud calls off"
+DESKTOP_ROW = "Ollama desktop app not running"
+
+
+def _status_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(f"{ENGINE}/api/status", code, "status", {}, None)  # type: ignore[arg-type]
 
 
 def machine(
@@ -24,13 +33,18 @@ def machine(
     webui: bool = True,
     engine_url: str = ENGINE,
     which: dict[str, str] | None = None,
+    cloud: FakeResponse | BaseException = CLOUD_OFF,
     **kwargs: Any,
 ) -> FakeSystem:
-    """The engine at `engine_url` and OpenWebUI on 3000, each answering or refusing."""
+    """The engine at `engine_url` and OpenWebUI on 3000, each answering or refusing.
+
+    `cloud` is the engine's answer to `/api/status`.
+    """
     return FakeSystem(
         urls=routes(
             {
                 f"{engine_url}/api/version": FakeResponse() if engine else DOWN,
+                f"{engine_url}/api/status": cloud if engine else DOWN,
                 "http://127.0.0.1:3000/health": FakeResponse() if webui else DOWN,
             }
         ),
@@ -49,9 +63,13 @@ def engine_probes(fake: FakeSystem) -> list[str]:
     return [r.full_url for r in fake.requested if r.full_url.endswith("/api/version")]
 
 
-def info(ram: float = 32.0) -> Machine:
+def status_probes(fake: FakeSystem) -> list[str]:
+    return [r.full_url for r in fake.requested if r.full_url.endswith("/api/status")]
+
+
+def info(ram: float = 32.0, os_name: str = "linux") -> Machine:
     return Machine(
-        os="linux",
+        os=os_name,  # type: ignore[arg-type]
         arch="x86_64",
         gpu="nvidia",
         ram_gb=ram,
@@ -272,3 +290,140 @@ def test_the_gpu_probe_is_bounded_by_a_timeout(isolated_home: Path) -> None:
     seen = [{"cmd": cmd, **k} for cmd, k in zip(fake.ran, fake.ran_kwargs, strict=True)]
     gpu = next(c for c in seen if "--format" in c["cmd"])
     assert gpu["timeout"] == 20
+
+
+CLOUD_FIX = (
+    'Run `lepika` to turn them off, or add {"disable_ollama_cloud": true} to '
+    "~/.ollama/server.json and restart Ollama"
+)
+DESKTOP_FIX = (
+    "It checks ollama.com for updates every hour; quit it and turn off 'Open at login' "
+    "to stop that — LePika runs its own engine"
+)
+
+
+def test_an_engine_with_its_cloud_off_is_a_green_row(isolated_home: Path) -> None:
+    fake = machine(cloud=CLOUD_OFF)
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=fake)}
+    assert rows[CLOUD_ROW].ok is True
+    assert status_probes(fake) == [f"{ENGINE}/api/status"]
+
+
+def test_an_engine_with_its_cloud_on_says_how_to_turn_it_off(isolated_home: Path) -> None:
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=CLOUD_ON))}
+    assert rows[CLOUD_ROW].ok is False
+    assert rows[CLOUD_ROW].hint == CLOUD_FIX
+
+
+def test_an_ollama_without_the_status_endpoint_is_too_old_to_report(isolated_home: Path) -> None:
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=_status_error(404)))}
+    assert rows[CLOUD_ROW].ok is False
+    assert rows[CLOUD_ROW].hint == "Your Ollama is too old to report it — `lepika update`"
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_a_refused_status_probe_never_calls_ollama_too_old(isolated_home: Path, code: int) -> None:
+    """Something guarding the port with a key said no: the Ollama behind it may be new."""
+    rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=_status_error(code)))}
+    assert rows[CLOUD_ROW].ok is False
+    hint = rows[CLOUD_ROW].hint
+    assert hint.startswith("Couldn't ask Ollama whether its cloud calls are off.")
+    assert "too old" not in hint
+    assert '{"disable_ollama_cloud": true}' in hint
+
+
+def test_an_engine_that_is_not_answering_gets_no_cloud_row(isolated_home: Path) -> None:
+    """Its "Engine responding" ✗ is the finding; a second ✗ for the same cause is noise."""
+    fake = machine(engine=False)
+    names = {r.name for r in doctor.run_checks(info(), sys=fake)}
+    assert CLOUD_ROW not in names
+    assert status_probes(fake) == []
+
+
+def test_a_remote_engine_gets_no_cloud_row(isolated_home: Path) -> None:
+    """A `lepika connect` engine is the user's other machine, not ours to report on."""
+    from lepika import config
+
+    config.save(config.Config(engine_managed=False, engine_url="http://gpu-box:11435"))
+    fake = machine(
+        engine_url="http://gpu-box:11435", stdout={"ps": "/x/Ollama.app/Contents/MacOS/Ollama"}
+    )
+    names = {r.name for r in doctor.run_checks(info(os_name="macos"), sys=fake)}
+    assert CLOUD_ROW not in names
+    assert DESKTOP_ROW not in names
+    assert status_probes(fake) == []
+    assert fake.ran == []
+
+
+def test_server_mode_gets_no_cloud_or_desktop_rows(isolated_home: Path) -> None:
+    from lepika import config
+
+    config.save(config.Config(mode="server"))
+    fake = machine(which={"docker": "/usr/bin/docker"}, stdout={"docker info --format": "{}"})
+    names = {r.name for r in doctor.run_checks(info(os_name="macos"), sys=fake)}
+    assert CLOUD_ROW not in names
+    assert DESKTOP_ROW not in names
+    assert status_probes(fake) == []
+    assert not any(cmd[0] == "ps" for cmd in fake.ran)
+
+
+def test_the_macos_desktop_app_is_a_red_row_with_how_to_quit_it(isolated_home: Path) -> None:
+    fake = machine(stdout={"ps": "/sbin/launchd\n/Applications/Ollama.app/Contents/MacOS/Ollama\n"})
+    rows = {r.name: r for r in doctor.run_checks(info(os_name="macos"), sys=fake)}
+    assert rows[DESKTOP_ROW].ok is False
+    assert rows[DESKTOP_ROW].hint == DESKTOP_FIX
+
+
+def test_the_windows_desktop_app_is_a_red_row(isolated_home: Path) -> None:
+    fake = machine(stdout={"tasklist": '"ollama app.exe","5120","Console","1","61,440 K"\r\n'})
+    rows = {r.name: r for r in doctor.run_checks(info(os_name="windows"), sys=fake)}
+    assert rows[DESKTOP_ROW].ok is False
+    assert rows[DESKTOP_ROW].hint == DESKTOP_FIX
+
+
+def test_the_desktop_app_is_reported_even_while_the_engine_is_down(isolated_home: Path) -> None:
+    """Its hourly update check needs no engine: the app alone makes it."""
+    fake = machine(engine=False, stdout={"ps": "/Applications/Ollama.app/Contents/MacOS/Ollama\n"})
+    names = {r.name for r in doctor.run_checks(info(os_name="macos"), sys=fake)}
+    assert DESKTOP_ROW in names
+
+
+@pytest.mark.parametrize("os_name", ["macos", "windows", "linux"])
+def test_no_desktop_app_means_no_desktop_row(isolated_home: Path, os_name: str) -> None:
+    fake = machine(stdout={"tasklist": "INFO: No tasks are running.\r\n", "ps": "/sbin/launchd\n"})
+    results = doctor.run_checks(info(os_name=os_name), sys=fake)
+    assert DESKTOP_ROW not in {r.name for r in results}
+    assert all(r.ok for r in results)
+
+
+def test_a_process_list_that_times_out_is_no_row_and_no_abort(isolated_home: Path) -> None:
+    from lepika.errors import FriendlyError
+
+    hang = FriendlyError("Command timed out after 20s: ps -axo comm=", "Try again")
+    results = doctor.run_checks(info(os_name="macos"), sys=machine(raises={"ps": hang}))
+    assert DESKTOP_ROW not in {r.name for r in results}
+
+
+def test_the_cloud_probe_keeps_an_engine_key_out_of_every_row(isolated_home: Path) -> None:
+    from lepika import config
+
+    canary = "canary-key-77ab"
+    config.save(config.Config(engine_key=canary))
+    fake = machine(cloud=_status_error(401))
+    results = doctor.run_checks(info(), sys=fake)
+    text = " ".join(f"{r.name} {r.hint}" for r in results)
+    leaked = canary in text
+    assert not leaked, "canary leaked"
+    status = next(r for r in fake.requested if r.full_url.endswith("/api/status"))
+    in_url = canary in status.full_url
+    assert not in_url, "canary leaked into the URL"
+    sent = status.unredirected_hdrs.get("Authorization") == f"Bearer {canary}"
+    assert sent, "key not sent as an unredirected header"
+
+
+def test_doctor_prints_the_cloud_fix_and_fails(isolated_home: Path) -> None:
+    fake = machine(cloud=CLOUD_ON)
+    result = runner.invoke(cli.app, ["doctor"], obj=fakes.deps(sys=fake, machine=info()))
+    assert result.exit_code == 1
+    assert CLOUD_ROW in result.output
+    assert "disable_ollama_cloud" in result.output

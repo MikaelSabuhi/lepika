@@ -27,6 +27,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   image already ships them, and then nothing is downloaded.
 - `docs/privacy.md`: what leaves your machine, and each setting that keeps the rest
   at home, with where OpenWebUI reads it.
+- `lepika doctor` reports whether Ollama's cloud calls are off and whether the Ollama
+  desktop app is running.
 
 ### Fixed
 

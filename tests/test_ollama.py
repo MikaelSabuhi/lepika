@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+import hashlib
 import http.client
+import io
 import json
 import shlex
 import signal
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeResponse, FakeSystem, UnansweredURL, routes
+from fakes import FakeResponse, FakeSystem, FakeUI, UnansweredURL, routes
 
-from lepika import config, health, log, mlx, ollama, paths, privacy, serving
+from lepika import config, health, log, mlx, ollama, paths, privacy, serving, ui
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.paths import logs_dir
@@ -266,12 +269,6 @@ def test_linux_upgrade_survives_a_failed_dropin() -> None:
     machine = FakeSystem(which=_systemd(), codes={"sudo sh -c": 1}, euid=1000)
     ollama.upgrade_ollama(info_for("linux"), sys=machine)
     assert machine.called[1:] == [_script()]
-
-
-def test_install_ollama_windows_uses_winget() -> None:
-    machine = FakeSystem()
-    ollama.install_ollama(info_for("windows"), sys=machine)
-    assert any(c[:2] == ["winget", "install"] for c in machine.ran)
 
 
 def test_start_ollama_spawns_serve_with_its_log(isolated_home: Path) -> None:
@@ -1300,3 +1297,329 @@ def test_unit_state_is_public_for_other_modules(
 
 def test_unit_state_without_systemd_is_unknown() -> None:
     assert ollama.unit_state(sys=FakeSystem()) is None
+
+
+# Ollama's standalone Windows build: a zip per platform, and one checksum file per release.
+_RELEASES = "https://github.com/ollama/ollama/releases"
+_WIN_TAG = f"{_RELEASES}/download/v0.40.21"
+_WIN_ZIP = "ollama-windows-amd64.zip"
+_ROCM_ZIP = "ollama-windows-amd64-rocm.zip"
+_MLX_ZIP = "ollama-windows-amd64-mlx.zip"
+WIN_NVIDIA = Machine("windows", "amd64", "nvidia", 32.0)
+WIN_CPU = Machine("windows", "amd64", "none", 32.0)
+WIN_ARM = Machine("windows", "arm64", "none", 32.0)
+_STANDALONE = {"ollama.exe": b"MZ 0.40.21", "lib/ollama/ggml-base.dll": b"runner"}
+_HF_CANARY = "hf_CANARYwindowsDownload000000000000000"
+
+
+def _zip(members: Mapping[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in members.items():
+            archive.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _windows_release(
+    assets: Mapping[str, bytes],
+    *,
+    sums: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> FakeSystem:
+    """A Windows machine whose GitHub answers release v0.40.21 with `assets`, each listed
+    in sha256sum.txt as Ollama publishes it unless `sums` says otherwise."""
+    digests = {name: hashlib.sha256(data).hexdigest() for name, data in assets.items()}
+    digests |= dict(sums or {})
+    listing = "".join(f"{digest}  ./{name}\n" for name, digest in digests.items())
+    table: dict[str, Any] = {f"{_WIN_TAG}/sha256sum.txt": FakeResponse(listing.encode())}
+    for name, data in assets.items():
+        table[f"{_WIN_TAG}/{name}"] = FakeResponse(data, headers={"Content-Length": str(len(data))})
+    first = next(iter(assets))
+    kwargs.setdefault("environ", {"HF_TOKEN": _HF_CANARY})
+    return FakeSystem(
+        platform="win32",
+        architecture="AMD64",
+        locations={f"{_RELEASES}/latest/download/{first}": f"{_WIN_TAG}/{first}"},
+        urls=routes(table),
+        **kwargs,
+    )
+
+
+def _leftovers(home: Path) -> list[str]:
+    """Anything an install left beside `ollama_dir()`: a temp zip or a staging folder."""
+    if not home.exists():
+        return []
+    return sorted(p.name for p in home.iterdir() if p.name.startswith((".ollama", "ollama.")))
+
+
+def test_windows_install_downloads_zip_not_winget(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    face = FakeUI()
+    monkeypatch.setattr(ui, "REAL", face)
+    data = _zip(_STANDALONE)
+    machine = _windows_release({_WIN_ZIP: data})
+    ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert not any(c[0] == "winget" for c in machine.ran + machine.called)
+    assert (paths.ollama_dir() / "ollama.exe").read_bytes() == b"MZ 0.40.21"
+    assert (paths.ollama_dir() / "lib" / "ollama" / "ggml-base.dll").is_file()
+    assert [r.full_url for r in machine.requested] == [
+        f"{_WIN_TAG}/sha256sum.txt",
+        f"{_WIN_TAG}/{_WIN_ZIP}",
+    ]
+    assert face.progress_labels == [f"Downloading {_WIN_ZIP}"]
+    assert face.reports[-1] == (len(data), len(data))
+    assert _leftovers(isolated_home) == []
+    # Anonymous: no credential of any kind travels with a release download.
+    headers = " ".join(str(r.header_items()) for r in machine.requested)
+    leaked = _HF_CANARY in headers
+    assert not leaked, "canary leaked"
+    assert not any(r.has_header("Authorization") for r in machine.requested)
+
+
+def test_windows_install_resolves_the_release_once_from_githubs_latest_alias() -> None:
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert machine.head_requests == [(f"{_RELEASES}/latest/download/{_WIN_ZIP}", 5.0)]
+
+
+def test_latest_release_reads_githubs_alias_for_any_asset() -> None:
+    sys = FakeSystem(
+        locations={f"{_RELEASES}/latest/download/{_WIN_ZIP}": f"{_WIN_TAG}/{_WIN_ZIP}"}
+    )
+    assert ollama.latest_release(_WIN_ZIP, sys=sys) == "0.40.21"
+
+
+def test_windows_install_without_a_release_is_friendly() -> None:
+    machine = FakeSystem(
+        platform="win32",
+        locations={f"{_RELEASES}/latest/download/{_WIN_ZIP}": urllib.error.URLError("offline")},
+    )
+    with pytest.raises(FriendlyError) as exc:
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert "internet" in exc.value.fix
+    assert machine.requested == []
+
+
+def test_windows_install_on_arm_takes_the_arm_build_alone() -> None:
+    arm = "ollama-windows-arm64.zip"
+    machine = _windows_release({arm: _zip(_STANDALONE)})
+    ollama.install_ollama(WIN_ARM, sys=machine)
+    assert [r.full_url for r in machine.requested][1:] == [f"{_WIN_TAG}/{arm}"]
+    assert (paths.ollama_dir() / "ollama.exe").is_file()
+
+
+def test_windows_install_without_nvidia_adds_amds_runtime_to_the_same_folder() -> None:
+    rocm = _zip({"lib/ollama/rocm/amdhip64.dll": b"hip"})
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE), _ROCM_ZIP: rocm})
+    ollama.install_ollama(WIN_CPU, sys=machine)
+    assert [r.full_url for r in machine.requested][1:] == [
+        f"{_WIN_TAG}/{_WIN_ZIP}",
+        f"{_WIN_TAG}/{_ROCM_ZIP}",
+    ]
+    assert (paths.ollama_dir() / "ollama.exe").is_file()
+    assert (paths.ollama_dir() / "lib" / "ollama" / "rocm" / "amdhip64.dll").is_file()
+
+
+@pytest.mark.parametrize(
+    "member",
+    ["../evil.dll", "lib/../../evil.dll", "/evil.dll", "C:/evil.dll", "C:evil.dll", "..\\evil.dll"],
+)
+def test_windows_zip_rejects_path_traversal(isolated_home: Path, member: str) -> None:
+    machine = _windows_release({_WIN_ZIP: _zip({**_STANDALONE, member: b"x"})})
+    with pytest.raises(FriendlyError):
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert not paths.ollama_dir().exists()
+    assert not (isolated_home.parent / "evil.dll").exists()
+    assert _leftovers(isolated_home) == []
+
+
+def test_windows_zip_rejects_a_symlink(isolated_home: Path) -> None:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for name, data in _STANDALONE.items():
+            archive.writestr(name, data)
+        link = zipfile.ZipInfo("lib/escape")
+        link.external_attr = 0o120777 << 16  # S_IFLNK | 0777, as zip stores a symlink
+        archive.writestr(link, "../../..")
+    machine = _windows_release({_WIN_ZIP: buffer.getvalue()})
+    with pytest.raises(FriendlyError):
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert not paths.ollama_dir().exists()
+    assert _leftovers(isolated_home) == []
+
+
+def test_windows_checksum_mismatch_is_friendly_error(isolated_home: Path) -> None:
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)}, sums={_WIN_ZIP: "0" * 64})
+    with pytest.raises(FriendlyError) as exc:
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert "checksum" in exc.value.problem
+    assert not paths.ollama_dir().exists()
+    assert _leftovers(isolated_home) == []
+
+
+def test_windows_install_refuses_an_asset_the_checksum_file_does_not_list() -> None:
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    machine.urls = routes({f"{_WIN_TAG}/sha256sum.txt": FakeResponse(b"")})
+    with pytest.raises(FriendlyError) as exc:
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert "checksum" in exc.value.problem
+    assert [r.full_url for r in machine.requested] == [f"{_WIN_TAG}/sha256sum.txt"]
+    assert not paths.ollama_dir().exists()
+
+
+def test_windows_install_checks_disk_space_before_downloading(isolated_home: Path) -> None:
+    data = _zip(_STANDALONE)
+    machine = _windows_release({_WIN_ZIP: data}, free=2 * len(data) - 1)
+    with pytest.raises(FriendlyError) as exc:
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert "free" in exc.value.problem
+    assert not paths.ollama_dir().exists()
+    assert _leftovers(isolated_home) == []
+
+
+def test_windows_download_that_drops_is_friendly_and_leaves_nothing(isolated_home: Path) -> None:
+    data = _zip(_STANDALONE)
+    machine = _windows_release({_WIN_ZIP: data})
+    dropped = FakeResponse(data, headers={"Content-Length": str(len(data))}, fails=TimeoutError())
+    listing = f"{hashlib.sha256(data).hexdigest()}  ./{_WIN_ZIP}\n".encode()
+    machine.urls = routes(
+        {f"{_WIN_TAG}/sha256sum.txt": FakeResponse(listing), f"{_WIN_TAG}/{_WIN_ZIP}": dropped}
+    )
+    with pytest.raises(FriendlyError):
+        ollama.install_ollama(WIN_NVIDIA, sys=machine)
+    assert not paths.ollama_dir().exists()
+    assert _leftovers(isolated_home) == []
+
+
+def test_a_failed_windows_update_leaves_the_installed_build_whole(isolated_home: Path) -> None:
+    old = paths.ollama_dir()
+    old.mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ old")
+    # Verified, but not a zip: extraction fails after the checksum passed.
+    machine = _windows_release({_WIN_ZIP: b"not a zip"})
+    with pytest.raises(FriendlyError):
+        ollama.install_windows(WIN_NVIDIA, sys=machine)
+    assert (old / "ollama.exe").read_bytes() == b"MZ old"
+    assert _leftovers(isolated_home) == []
+
+
+def test_a_windows_update_replaces_the_whole_folder(isolated_home: Path) -> None:
+    old = paths.ollama_dir()
+    (old / "lib" / "ollama").mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ old")
+    (old / "lib" / "ollama" / "gone.dll").write_bytes(b"old runner")
+    swapped: list[bool] = []
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    ollama.install_windows(
+        WIN_NVIDIA,
+        "0.40.21",
+        sys=machine,
+        before_swap=lambda: swapped.append((old / "ollama.exe").read_bytes() == b"MZ old"),
+    )
+    assert swapped == [True]  # called once, with the old build still in place
+    assert (old / "ollama.exe").read_bytes() == b"MZ 0.40.21"
+    assert not (old / "lib" / "ollama" / "gone.dll").exists()
+    assert _leftovers(isolated_home) == []
+    assert machine.head_requests == []  # the version was given: nothing to resolve
+
+
+def test_a_windows_build_in_use_is_left_whole_and_said_so(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = paths.ollama_dir()
+    old.mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ old")
+    rename = Path.rename
+
+    def locked(self: Path, target: Any) -> Path:
+        if self == old:  # what Windows answers for a folder whose ollama.exe runs
+            raise PermissionError(13, "in use")
+        return rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", locked)
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE)})
+    with pytest.raises(FriendlyError) as exc:
+        ollama.install_windows(WIN_NVIDIA, "0.40.21", sys=machine)
+    assert "in use" in exc.value.problem
+    assert (old / "ollama.exe").read_bytes() == b"MZ old"
+    assert _leftovers(isolated_home) == []
+
+
+def test_a_windows_update_keeps_an_installed_mlx_engine() -> None:
+    old = paths.ollama_dir()
+    (old / "lib" / "ollama" / "mlx_cuda_v13").mkdir(parents=True)
+    (old / "ollama.exe").write_bytes(b"MZ old")
+    bundle = _zip({"lib/ollama/mlx_cuda_v13/mlx.dll": b"mlx"})
+    machine = _windows_release({_WIN_ZIP: _zip(_STANDALONE), _MLX_ZIP: bundle})
+    ollama.install_windows(WIN_NVIDIA, "0.40.21", sys=machine)
+    assert mlx.mlx_present(old)
+    assert [r.full_url for r in machine.requested][1:] == [
+        f"{_WIN_TAG}/{_WIN_ZIP}",
+        f"{_WIN_TAG}/{_MLX_ZIP}",
+    ]
+
+
+def _standalone_installed() -> Path:
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"MZ")
+    return exe
+
+
+def test_binary_prefers_path_then_bundled() -> None:
+    windows = FakeSystem(platform="win32")
+    assert mlx.ollama_binary(sys=windows) == "ollama"  # nothing at all: as before
+    assert mlx.ollama_path(sys=windows) is None
+    exe = _standalone_installed()
+    assert mlx.ollama_binary(sys=windows) == str(exe)
+    assert mlx.ollama_path(sys=windows) == str(exe)
+    desktop = "C:\\Users\\u\\AppData\\Local\\Programs\\Ollama\\ollama.exe"
+    on_path = FakeSystem(platform="win32", which={"ollama": desktop})
+    # PATH first: a desktop app or the user's own install stays the one LePika runs.
+    assert mlx.ollama_binary(sys=on_path) == "ollama"
+    assert mlx.ollama_path(sys=on_path) == desktop
+    # Only Windows ever has LePika's own build.
+    assert mlx.ollama_binary(sys=FakeSystem(platform="linux")) == "ollama"
+    assert mlx.ollama_path(sys=FakeSystem(platform="linux")) is None
+
+
+def test_an_ollama_on_path_is_upgraded_through_winget_as_before() -> None:
+    """The desktop app or the user's own install: LePika never downloads over it."""
+    _standalone_installed()
+    machine = FakeSystem(platform="win32", which={"ollama": "C:\\Ollama\\ollama.exe"})
+    ollama.upgrade_ollama(WIN_NVIDIA, version="0.40.21", sys=machine)
+    assert [c[:2] for c in machine.ran] == [["winget", "upgrade"]]
+    assert machine.requested == [] and machine.head_requests == []
+
+
+def test_the_standalone_engine_starts_with_ollamas_privacy_profile() -> None:
+    exe = _standalone_installed()
+    machine = FakeSystem(platform="win32", environ={"HF_TOKEN": _HF_CANARY})
+    ollama.start_ollama(sys=machine)
+    argv, env, _log = machine.spawned[0]
+    assert argv == [str(exe), "serve"]
+    # The full path still names Ollama's profile, so `RealSystem` enforces it.
+    assert privacy.component_for(argv) == "ollama"
+    leaked = _HF_CANARY in env.values()
+    assert not leaked, "canary leaked"
+
+
+def test_ensure_ollama_runs_the_standalone_build_without_installing() -> None:
+    exe = _standalone_installed()
+    machine = answering(False, True, platform="win32")
+    ollama.ensure_ollama(WIN_NVIDIA, context_length=16384, sys=machine)
+    assert machine.head_requests == []
+    assert machine.spawned[0][0] == [str(exe), "serve"]
+
+
+def test_the_standalone_version_is_read_from_its_own_binary() -> None:
+    exe = _standalone_installed()
+    machine = FakeSystem(platform="win32", stdout={f"{exe} --version": "ollama version is 0.40.21"})
+    assert ollama.ollama_binary_version(sys=machine) == "0.40.21"
+
+
+def test_mlx_finds_the_standalone_install_dir() -> None:
+    exe = _standalone_installed()
+    found = mlx.ollama_install_dir("windows", sys=FakeSystem(platform="win32"))
+    assert found == exe.parent.resolve()

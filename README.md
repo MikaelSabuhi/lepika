@@ -59,8 +59,9 @@ prerequisites; uv fetches its own Python.
 ## What it does
 
 - **Native GPU, no containers** — Apple Metal on macOS, CUDA on Linux/Windows.
-  Ollama arrives via Homebrew, the official install script, or winget; OpenWebUI via
-  `uv tool`. CPU-only machines work too (LePika warns you they'll be slow).
+  Ollama arrives via Homebrew, the official install script, or — on Windows —
+  Ollama's standalone build in `~/.lepika/ollama` (no desktop app, nothing starting
+  at login); OpenWebUI via `uv tool`. CPU-only machines work too (LePika warns you they'll be slow).
 - **Models that fit** — a curated list filtered to your RAM (Docker's, in Server
   mode), and for any `hf.co/…` GGUF repo a picker that sizes every quantization
   against your GPU and recommends one. No guessing whether a 27B fits in 16 GB.
@@ -147,7 +148,10 @@ way. Curious what it's doing on your behalf? It's a few files of plain Python in
 - **A GPU is optional.** CPU-only machines run everything, slowly, and LePika says so
   up front.
 - **macOS:** [Homebrew](https://brew.sh) (without it, LePika points you at the
-  Ollama.app download). **Windows:** winget, which ships with Windows 10/11.
+  Ollama.app download). **Windows:** nothing extra — LePika downloads Ollama's
+  standalone build from its GitHub release, checks it against the release's published
+  checksums, and keeps it in `~/.lepika/ollama` (about 4 GB free during the install).
+  An Ollama you already installed stays the one LePika uses.
   Full-weight imports have their own fine print — see the [model guide](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md).
 
 ## Documentation

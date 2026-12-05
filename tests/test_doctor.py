@@ -9,7 +9,7 @@ import pytest
 from fakes import FakeResponse, FakeSystem, routes
 from typer.testing import CliRunner
 
-from lepika import cli, doctor
+from lepika import cli, doctor, paths
 from lepika.detect import Machine
 
 runner = CliRunner()
@@ -89,6 +89,16 @@ def test_missing_ollama_has_hint(isolated_home: Path) -> None:
     failed = {r.name: r for r in results if not r.ok}
     assert "Ollama installed" in failed
     assert failed["Ollama installed"].hint
+
+
+def test_lepikas_own_windows_ollama_counts_as_installed(isolated_home: Path) -> None:
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ")
+    fake = machine(engine=False, webui=False, which={"uv": "C:\\uv\\uv.exe"})
+    fake.platform_tag = "win32"
+    results = doctor.run_checks(info(os_name="windows"), sys=fake)
+    assert next(r for r in results if r.name == "Ollama installed").ok
 
 
 def test_low_ram_is_flagged(isolated_home: Path) -> None:

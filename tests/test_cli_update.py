@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import subprocess
+import zipfile
 from typing import Any
 
 import fakes
@@ -8,7 +11,7 @@ import pytest
 from fakes import Backends, FakeBackend, FakeSystem
 from typer.testing import CliRunner
 
-from lepika import cli, detect, health, ollama, openwebui
+from lepika import cli, detect, health, ollama, openwebui, paths
 from lepika.updates import UpdateStep
 
 runner = CliRunner()
@@ -77,6 +80,60 @@ def test_update_restarts_openwebui_rather_than_probing_the_dying_one(
     result = runner.invoke(cli.app, ["update"], obj=fakes.deps(machine=info))
     assert result.exit_code == 0
     assert restarts == [(3000, "linux")]
+
+
+_RELEASES = "https://github.com/ollama/ollama/releases"
+_WIN_ZIP = "ollama-windows-amd64.zip"
+WINDOWS = detect.Machine("windows", "amd64", "nvidia", 32.0)
+
+
+def _windows_zip(version: str) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ollama.exe", f"MZ {version}")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(("installed", "downloads"), [("0.40.21", False), ("0.40.20", True)])
+def test_windows_update_downloads_only_when_newer(
+    monkeypatch: pytest.MonkeyPatch, installed: str, downloads: bool
+) -> None:
+    """LePika's own Windows build is a 1.7 GB download: only a newer release fetches it."""
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ old")
+    tag = f"{_RELEASES}/download/v0.40.21"
+    data = _windows_zip("0.40.21")
+    listing = f"{hashlib.sha256(data).hexdigest()}  ./{_WIN_ZIP}\n".encode()
+    machine = FakeSystem(
+        platform="win32",
+        architecture="AMD64",
+        locations={f"{_RELEASES}/latest/download/{_WIN_ZIP}": f"{tag}/{_WIN_ZIP}"},
+        urls=fakes.routes(
+            {
+                f"{tag}/sha256sum.txt": fakes.FakeResponse(listing),
+                f"{tag}/{_WIN_ZIP}": fakes.FakeResponse(
+                    data, headers={"Content-Length": str(len(data))}
+                ),
+            }
+        ),
+        stdout={
+            f"{exe} --version": [f"ollama version is {installed}", "ollama version is 0.40.21"]
+        },
+    )
+    monkeypatch.setattr(health, "api_up", lambda url, **k: False)
+    monkeypatch.setattr(health, "webui_up", lambda port, **k: False)
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: None)
+    result = runner.invoke(cli.app, ["update"], obj=fakes.deps(sys=machine, machine=WINDOWS))
+    assert result.exit_code == 0, result.output
+    fetched = [r.full_url for r in machine.requested]
+    assert (f"{tag}/{_WIN_ZIP}" in fetched) is downloads
+    assert (exe.read_bytes() == b"MZ 0.40.21") is downloads
+    assert not any(c[0] == "winget" for c in machine.ran + machine.called)
+    if downloads:
+        assert "Ollama: upgraded (0.40.20 → 0.40.21)" in result.output
+    else:
+        assert "Ollama: up to date (0.40.21)" in result.output
 
 
 def test_update_prints_what_happened() -> None:

@@ -61,6 +61,11 @@ terminal (a script, cron, CI) nothing is asked and nothing is changed. An engine
 hour, and that check can't be turned off. The only way to stop it is to quit the app
 and turn off "Open at login". `lepika doctor` lists the app while it runs.
 
+**On Windows**, LePika never installs the desktop app: it installs Ollama's standalone
+build into `~/.lepika/ollama`, downloaded anonymously from Ollama's GitHub release,
+which checks for no updates; `lepika update` downloads a newer release only when there
+is one.
+
 ## OpenWebUI (Express mode)
 
 OpenWebUI reads hundreds of environment variables, and many of them send data out:

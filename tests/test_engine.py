@@ -435,6 +435,29 @@ def test_retemplate_rebuilds_the_model_with_the_given_template() -> None:
     assert 'TEMPLATE """TPL {{ .Tools }}"""' in seen["modelfile"]
 
 
+def _standalone_ollama() -> str:
+    """LePika's own Ollama build on Windows, with nothing named `ollama` on PATH."""
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    exe.write_bytes(b"MZ")
+    return str(exe)
+
+
+def test_retemplate_runs_the_standalone_ollama_on_windows() -> None:
+    exe = _standalone_ollama()
+    sys = FakeSystem(platform="win32")
+    engine.retemplate("http://x", "o/r", "TPL", sys=sys)
+    assert sys.streamed[0][0] == [exe, "create", "o/r"]
+
+
+def test_import_model_runs_the_standalone_ollama_on_windows(tmp_path: Path) -> None:
+    exe = _standalone_ollama()
+    sys = _versioned("0.33.0")
+    sys.platform_tag = "win32"
+    engine.import_model("http://x", "Qwen/Qwen3.5-2B", tmp_path, sys=sys)
+    assert sys.streamed[0][0][:2] == [exe, "create"]
+
+
 def test_retemplate_failure_is_friendly() -> None:
     with pytest.raises(FriendlyError):
         engine.retemplate("http://x", "o/r", "TPL", sys=FakeSystem(stream=(1, "boom")))

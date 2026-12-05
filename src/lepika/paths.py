@@ -39,6 +39,12 @@ def openwebui_data_dir() -> Path:
     return d
 
 
+def ollama_dir() -> Path:
+    """Where LePika keeps Ollama's standalone Windows build. Not created here: whether it
+    exists is what says LePika installed one."""
+    return lepika_home() / "ollama"
+
+
 def hf_dir() -> Path:
     d = lepika_home() / "hf"
     d.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import urllib.error
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -437,6 +440,55 @@ def test_update_on_macos_without_brew_leaves_the_app_to_update_itself(
     machine = _machine({"ollama --version": _version("0.34.0")}, which=())
     _update(_info("macos"), machine, engine=_serving("0.34.0"))
     assert not any(c[0] == "brew" for c in machine.ran)
+
+
+def test_update_stops_its_own_standalone_engine_only_to_replace_it(
+    restarts: list[str], isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows cannot replace a folder whose ollama.exe runs: ours stops once the new
+    build is downloaded and verified, and is started again from the new one."""
+    _pid_file()
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ old")
+    seen_at_stop: list[bytes] = []
+    monkeypatch.setattr(
+        ollama,
+        "stop_ollama",
+        lambda os_name, url, **k: bool(seen_at_stop.append(exe.read_bytes())) or True,
+    )
+    releases = "https://github.com/ollama/ollama/releases"
+    asset = "ollama-windows-amd64.zip"
+    tag = f"{releases}/download/v0.35.0"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("ollama.exe", "MZ new")
+    data = buffer.getvalue()
+    listing = f"{hashlib.sha256(data).hexdigest()}  ./{asset}\n".encode()
+    machine = _machine(
+        {
+            f"{exe} --version": [_version("0.34.0"), _version("0.35.0")],
+            "tasklist": ['"ollama.exe","4242"\n', "INFO: No tasks are running\n"],
+        },
+        which=(),
+        platform="win32",
+        locations={f"{releases}/latest/download/{asset}": f"{tag}/{asset}"},
+    )
+    downloads = {
+        f"{tag}/sha256sum.txt": FakeResponse(listing),
+        f"{tag}/{asset}": FakeResponse(data, headers={"Content-Length": str(len(data))}),
+    }
+    engine: list[Answer] = [_serving("0.34.0"), _DOWN, _serving("0.35.0")]
+    served = routes({_VERSION_URL: engine})
+    machine.urls = lambda r: downloads[r.full_url] if r.full_url in downloads else served(r)
+    steps = ExpressBackend(sys=machine, ui=FakeUI()).update(
+        detect.Machine("windows", "amd64", "nvidia", 32.0), config.Config()
+    )
+    assert seen_at_stop == [b"MZ old"]  # stopped after the download, before the swap
+    assert exe.read_bytes() == b"MZ new"
+    assert restarts[0] == "start"
+    assert steps[0] == UpdateStep("Ollama", "upgraded", "0.34.0 → 0.35.0")
+    assert not any(c[0] == "winget" for c in machine.ran)
 
 
 def test_update_on_windows_accepts_no_applicable_update(restarts: list[str]) -> None:

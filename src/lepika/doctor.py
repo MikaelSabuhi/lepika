@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import config, engine, health, ollama, ollama_cloud, server, serving
+from lepika import config, engine, health, mlx, ollama, ollama_cloud, server, serving
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -140,7 +140,7 @@ def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
             checks.append(
                 CheckResult(
                     "Ollama installed",
-                    sys.which("ollama") is not None,
+                    mlx.ollama_path(sys=sys) is not None,
                     "Run `lepika` to install it, or see https://ollama.com/download",
                 )
             )

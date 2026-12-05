@@ -53,10 +53,7 @@ class ExpressBackend:
         # Never downloaded here: a start must work with the network off, and chat
         # does without these models.
         if offline_models.missing(openwebui_data_dir()):
-            self.ui.say(
-                "[yellow]Document uploads and voice input need models that aren't "
-                "downloaded yet — run `lepika update` while online.[/yellow]"
-            )
+            self.ui.say(offline_models.MISSING_WARNING)
         return health.webui_url(cfg.webui_port)
 
     def _ensure_ollama(self, info: Machine, cfg: Config) -> None:

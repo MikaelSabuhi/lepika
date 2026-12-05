@@ -90,8 +90,8 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika model add [ref]` | Download a model and make it the default (no ref → browse; an `hf.co/…` GGUF repo without `:TAG` → pick the quantization that fits) |
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |
-| `lepika expose` | Share engine + UI on your network behind a generated key (Server mode) |
-| `lepika connect <url>` | Use an engine on another machine (`--local` to go back) |
+| `lepika expose` | Share engine + UI on your network behind a generated key (Server mode); prints the key on its own line |
+| `lepika connect <url>` | Use an engine on another machine, asking for its key if it has one (`--local` to go back) |
 
 Global flags: `--version`, `--mode express|server` (the wizard's, not a per-command
 switch), `--dry-run`, and `--help` on every command.
@@ -114,7 +114,7 @@ Your chats, uploads and prompts go only to your own engine — on this computer,
 one you `lepika connect` to. What reaches the internet is what you asked for: a model you download (Ollama's registry or Hugging Face sees your
 IP and the file), and, on first setup and `lepika update`, the installs and updates
 themselves plus the small models OpenWebUI needs for document uploads and voice input,
-fetched anonymously from Hugging Face. In Express mode, telemetry and update checks
+fetched anonymously from Hugging Face. In both modes, telemetry and update checks
 are off, OpenWebUI's internet-only features (web search, code execution, community
 sharing…) are off at every start, and the UI loads nothing from other sites, so an
 external image in an answer won't show.

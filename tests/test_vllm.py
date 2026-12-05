@@ -95,13 +95,13 @@ def test_profiles_and_env_switch_to_vllm() -> None:
     cfg = config.Config(mode="server", model=REPO)
     assert server.profiles(cfg) == ["vllm"]
     values = server.env_values(cfg, existing={}, environ={})
-    assert values["VLLM_MODEL"] == REPO
-    assert values["ENABLE_OPENAI_API"] == "true"
-    assert values["OPENAI_API_BASE_URL"] == "http://vllm:8000/v1"
-    assert values["OPENAI_API_KEY"] == "none"
+    assert values["LEPIKA_VLLM_MODEL"] == REPO
+    assert values["LEPIKA_ENABLE_OPENAI_API"] == "true"
+    assert values["LEPIKA_OPENAI_API_BASE_URL"] == "http://vllm:8000/v1"
+    assert values["LEPIKA_OPENAI_API_KEY"] == "none"
     assert values["LEPIKA_UPSTREAM"] == "vllm:8000"
     # The ollama service is stopped, so the UI offers vLLM's model and nothing else.
-    assert values["OLLAMA_BASE_URL"] == "http://ollama:11434"
+    assert values["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
 
 
 def test_vllm_up_probes_health() -> None:
@@ -128,7 +128,8 @@ def test_start_stack_waits_for_vllm_not_ollama(isolated_home: Path) -> None:
     )
     ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
     # After the pre-flight's look at port 11434, Ollama is never waited for.
-    assert [r.full_url for r in machine.requested] == [port, vllm, webui]
+    # vLLM is asked twice: once online, once recreated offline.
+    assert [r.full_url for r in machine.requested] == [port, vllm, vllm, webui]
 
 
 def test_start_stack_vllm_without_toolkit_is_friendly(isolated_home: Path) -> None:
@@ -148,7 +149,7 @@ def test_hf_token_prompt_writes_once_and_skips_when_present(tmp_path: Path) -> N
         sys=FakeSystem(environ={}),
         ui=FakeUI(secret_reader=lambda prompt: asked.append("?") or "hf_abc"),
     )
-    assert stack_env.read_env(env)["HF_TOKEN"] == "hf_abc"
+    assert stack_env.read_env(env)["LEPIKA_HF_TOKEN"] == "hf_abc"
     server.hf_token_prompt(
         env,
         sys=FakeSystem(environ={}),
@@ -168,7 +169,7 @@ def test_hf_token_prompt_skips_when_the_shell_has_one(tmp_path: Path) -> None:
 def test_hf_token_prompt_accepts_empty(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(secrets=[""]))
-    assert stack_env.read_env(env).get("HF_TOKEN", "") == ""
+    assert stack_env.read_env(env).get("LEPIKA_HF_TOKEN", "") == ""
 
 
 def test_model_add_hf_repo_in_server_mode_saves_without_pulling(
@@ -417,6 +418,11 @@ def test_rotate_on_a_vllm_box_stays_off_the_ollama_connect_line(
     assert result.exit_code == 0, result.output
     assert "lepika connect http" not in result.output
     assert "old key" in result.output
+    # The same one line as an Ollama box: the key alone, never inside a command.
+    key = stack_env.read_env(paths.stack_dir() / stack_env.ENV_FILE)["LEPIKA_API_KEY"]
+    shown = [line for line in result.output.splitlines() if key in line]
+    on_its_own = shown == [f"Paste this key when asked: {key}"]
+    assert on_its_own, "the key was not printed on its own line"
 
 
 def test_engine_label_follows_the_model() -> None:
@@ -514,3 +520,190 @@ def test_model_add_vllm_refused_before_compose_up_leaves_the_config(
     assert "Container Toolkit" in result.exception.fix
     assert machine.called == []
     assert config.load() == config.Config(mode="server", model="qwen3:8b")
+
+
+def _start_vllm(machine: FakeSystem, cfg: config.Config) -> str:
+    """One Server-mode start of `cfg`; the `LEPIKA_VLLM_OFFLINE` its first `compose up`
+    read, which is what vLLM starts with before any recreate."""
+    read: list[str] = []
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        if not read:
+            read.append(stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"])
+        return call(cmd, env=env)
+
+    machine.call = recorded  # type: ignore[method-assign]
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    return read[0]
+
+
+def test_compose_hands_vllm_the_offline_switch() -> None:
+    text = (Path(server.__file__).parent / "stack" / "compose.yml").read_text(encoding="utf-8")
+    vllm_block = text.split("\n  vllm:")[1].split("\n  caddy:")[0]
+    assert "      HF_HUB_OFFLINE: ${LEPIKA_VLLM_OFFLINE}\n" in vllm_block
+
+
+def test_vllm_cached_model_round_trips_and_defaults_to_empty(isolated_home: Path) -> None:
+    assert config.Config().vllm_cached_model == ""
+    config.save(config.Config(mode="server", model=REPO, vllm_cached_model=REPO))
+    assert config.load().vllm_cached_model == REPO
+    # A config.toml written before the setting existed.
+    config.config_path().write_text('mode = "server"\n', encoding="utf-8")
+    assert config.load().vllm_cached_model == ""
+
+
+def test_vllm_offline_after_first_ready(isolated_home: Path) -> None:
+    """The first start downloads the weights; every one after that asks the Hub nothing."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    assert _start_vllm(_vllm_box(FakeResponse()), cfg) == "0"
+    assert config.load().vllm_cached_model == REPO
+    assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "1"
+
+
+def test_vllm_online_for_new_model(isolated_home: Path) -> None:
+    """A different model is the user asking for a download: that start goes online."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model="org/older-model")
+    config.save(cfg)
+    assert _start_vllm(_vllm_box(FakeResponse()), cfg) == "0"
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_vllm_is_not_recorded_as_cached_before_it_answered(isolated_home: Path) -> None:
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    with pytest.raises(FriendlyError):
+        _start_vllm(_vllm_box(OSError("connection refused")), cfg)
+    assert config.load().vllm_cached_model == ""
+
+
+def test_an_offline_vllm_that_never_answers_says_to_run_update(isolated_home: Path) -> None:
+    """Its weights may be gone (a removed volume); going online is the user's call."""
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(OSError("connection refused"))
+    with pytest.raises(FriendlyError) as exc:
+        _start_vllm(machine, cfg)
+    assert "vLLM did not become ready" in exc.value.problem
+    assert "offline" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    # Never retried online behind the user's back.
+    assert len([c for c in machine.called if "up" in c]) == 1
+    assert stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"] == "1"
+
+
+def _vllm_timeline(machine: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each compose call and vLLM probe in order, with the offline switch .env held then."""
+    env_path = paths.stack_dir() / ".env"
+    seen: list[str] = []
+
+    def offline() -> str:
+        return stack_env.read_env(env_path).get("LEPIKA_VLLM_OFFLINE", "")
+
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        tail = cmd[cmd.index("up") :] if "up" in cmd else cmd[-1:]
+        seen.append(f"{' '.join(tail)} [{offline()}]")
+        return call(cmd, env=env)
+
+    urls = machine.urls
+
+    def probed(request: Any) -> Any:
+        if request.full_url == "http://127.0.0.1:8000/health":
+            seen.append(f"wait [{offline()}]")
+        return urls(request)
+
+    monkeypatch.setattr(machine, "call", recorded)
+    machine.urls = probed
+    return seen
+
+
+def test_a_first_vllm_start_ends_with_the_container_created_offline(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`restart: unless-stopped` would bring an online container back online at every
+    boot; once the weights are in the volume it is recreated with the Hub off."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    seen = _vllm_timeline(machine, monkeypatch)
+    face = FakeUI()
+    said: list[str] = []
+    face.say = lambda text, **k: said.append(str(text))  # type: ignore[method-assign]
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, cfg)
+    assert seen == [
+        "up -d --remove-orphans --pull never [0]",
+        "wait [0]",
+        "up -d --pull never vllm [1]",
+        "wait [1]",
+    ]
+    assert said.count("Restarting vLLM offline, from the downloaded copy…") == 1
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_an_offline_vllm_start_is_not_recreated(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    seen = _vllm_timeline(machine, monkeypatch)
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert seen == ["up -d --remove-orphans --pull never [1]", "wait [1]"]
+
+
+def test_update_ends_with_vllm_recreated_offline(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    seen = _vllm_timeline(machine, monkeypatch)
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, cfg)
+    assert seen == [
+        "pull [0]",
+        "up -d --remove-orphans --pull never [0]",
+        "wait [0]",
+        "up -d --pull never vllm [1]",
+        "wait [1]",
+    ]
+    assert config.load().vllm_cached_model == REPO
+    assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "1"
+
+
+def test_a_vllm_that_fails_once_recreated_offline_says_to_run_update(
+    isolated_home: Path,
+) -> None:
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    # Answers the online wait, then never again.
+    vllm = [FakeResponse(), OSError("connection refused")]
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=_vllm_box(vllm), ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert "offline" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    # The weights were there when it answered: the next start stays offline.
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_a_first_vllm_start_inside_expose_keeps_the_recorded_flag(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    """`expose` saves the config it loaded once the start returns; the flag that start
+    recorded is not undone by it."""
+    config.save(config.Config(mode="server", model=REPO))
+    monkeypatch.setattr(detect, "detect", lambda **k: LINUX_NVIDIA)
+    monkeypatch.setattr(system, "REAL", _vllm_box(FakeResponse()))
+    monkeypatch.setattr(server, "lan_ips", lambda **k: ["192.168.1.20"])
+    result = runner.invoke(cli.app, ["expose"])
+    assert result.exit_code == 0, result.output
+    saved = config.load()
+    assert saved.exposed is True
+    assert saved.vllm_cached_model == REPO
+
+
+def test_recording_the_cached_model_never_writes_a_default_config(isolated_home: Path) -> None:
+    config.record_vllm_cached(REPO)
+    assert not config.config_path().exists()

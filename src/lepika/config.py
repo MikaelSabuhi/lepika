@@ -48,6 +48,22 @@ class Config:
     # `ollama serve` environment; Server: the container's). An engine LePika only
     # adopted keeps its own — `context_note` says so.
     context_length: int = DEFAULT_CONTEXT_LENGTH
+    # The full-weight repo vLLM last answered with (Server mode). Its weights are then
+    # in the stack's hf-cache volume, so vLLM starts with the Hub switched off while
+    # `model` still names it. Written by LePika; "" until vLLM has answered once.
+    vllm_cached_model: str = ""
+
+
+# Characters an engine key may not hold, beyond spaces and anything outside printable
+# ASCII. The key is substituted into a quoted Caddyfile token before Caddy splits
+# tokens: a quote or backslash there ends or escapes the token, and a brace is read
+# as a placeholder when the request is sent.
+_KEY_UNSAFE = frozenset("\"'`\\{}")
+
+
+def engine_key_ok(key: str) -> bool:
+    """Can this engine key go into a header line and the API proxy's config unchanged?"""
+    return all("!" <= ch <= "~" and ch not in _KEY_UNSAFE for ch in key)
 
 
 def config_path() -> Path:
@@ -93,10 +109,44 @@ def _dump_toml(data: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save(cfg: Config) -> None:
-    """Write atomically so an interrupted save can't leave a half-written config."""
+def _write(cfg: Config) -> None:
     # Private, because the file can hold an engine key.
     fsio.write_private(config_path(), _dump_toml(dataclasses.asdict(cfg)))
+
+
+def _cached_on_disk() -> str | None:
+    """`vllm_cached_model` as config.toml holds it now; None when there is none to read."""
+    try:
+        value = tomllib.loads(config_path().read_text(encoding="utf-8")).get("vllm_cached_model")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def save(cfg: Config) -> None:
+    """Write atomically so an interrupted save can't leave a half-written config.
+
+    `vllm_cached_model` keeps the value on disk: it records what is in the stack's
+    volume, and only `record_vllm_cached` knows that. A command holding a Config it
+    loaded before a start that recorded it would otherwise write the old value back.
+    """
+    on_disk = _cached_on_disk()
+    if on_disk is not None:
+        cfg = dataclasses.replace(cfg, vllm_cached_model=on_disk)
+    _write(cfg)
+
+
+def record_vllm_cached(model: str) -> None:
+    """Note that vLLM has served `model`, so its weights are in the volume.
+
+    Only into a config.toml that exists: every start that gets this far has saved
+    one, and writing a default config here would claim a mode nobody chose.
+    """
+    if not config_path().exists():
+        return
+    saved = load()
+    if saved.vllm_cached_model != model:
+        _write(dataclasses.replace(saved, vllm_cached_model=model))
 
 
 T = TypeVar("T")

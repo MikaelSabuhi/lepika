@@ -21,6 +21,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   both keep working with OpenWebUI offline. An embedding model an earlier OpenWebUI
   already downloaded is copied over instead. When they are missing, `lepika up` still
   starts and says to run `lepika update` while online.
+- In Server mode, the same models are downloaded once, anonymously, into the OpenWebUI
+  container when its volume lacks them (one from an older or slimmer image), so
+  document uploads and voice input work with OpenWebUI offline there too. The default
+  image already ships them, and then nothing is downloaded.
 - `docs/privacy.md`: what leaves your machine, and each setting that keeps the rest
   at home, with where OpenWebUI reads it.
 
@@ -95,6 +99,18 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only from itself.
 - `lepika up` no longer runs `uv tool install` when OpenWebUI is already installed,
   and starts it without asking the package index anything.
+- In Server mode, every name in `~/.lepika/stack/.env` now starts with `LEPIKA_`
+  (`LEPIKA_OLLAMA_IMAGE`, `LEPIKA_HF_TOKEN`…). An existing file is moved to the new
+  names automatically, image pins included, by the first `lepika up`, `down` or
+  `update`.
+- `lepika up` in Server mode no longer contacts image registries once the images are
+  present; vLLM starts offline once its model is cached.
+- `lepika connect <url>` asks for the engine's key, with typing hidden, when the engine
+  needs one, so the key stays out of your shell history; scripts can set
+  `LEPIKA_ENGINE_KEY` (`--key` still works). A key with spaces, quotes, backslashes or
+  braces is refused. `lepika expose` prints the connect line without the key, and the
+  key on its own line.
+- `lepika expose` now works with a remote engine that has its own key.
 
 ### Security
 
@@ -112,6 +128,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and so are the usage reports of the libraries it runs on.
 - Variables set in your shell (provider keys, engine lists, webhooks, proxies) no
   longer reach OpenWebUI in Express mode; it starts from only what it needs to run.
+- Server mode's privacy settings are fixed in the compose file, and variables set in
+  your shell can no longer override them: OpenWebUI gets the same settings as in
+  Express mode, the Ollama container's cloud calls are off, and vLLM sends no usage
+  stats.
+- The API proxy `lepika expose` runs never forwards LePika's key or the client's
+  address (`X-Forwarded-*`) to the engine; a remote engine with its own key gets only
+  that key.
 
 ## [0.2.0] - 2026-11-10
 

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import subprocess
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -8,7 +10,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 
-from lepika import config, detect, log, paths, server, stack_env
+from lepika import config, detect, log, offline_models, paths, privacy, server, stack_env
 from lepika.errors import FriendlyError
 from lepika.server import ServerBackend
 from lepika.updates import UpdateStep
@@ -108,11 +110,11 @@ def test_start_stack_writes_env_ups_and_waits(isolated_home: Path) -> None:
     )
     assert url == "http://localhost:3000"
     up_cmd = next(c for c in machine.called if "up" in c)
-    assert up_cmd[-3:] == ["up", "-d", "--remove-orphans"]
+    assert up_cmd[-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"]
     assert "--profile" in up_cmd and "engine" in up_cmd
     assert str(isolated_home / "stack" / "compose.nvidia.yml") in up_cmd
     env = stack_env.read_env(isolated_home / "stack" / ".env")
-    assert env["OLLAMA_BASE_URL"] == "http://ollama:11434"
+    assert env["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
     # Port 11434 is asked about before anything starts, then the engine is waited for
     # before the hook runs, and the UI after it.
     assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
@@ -132,10 +134,61 @@ def test_start_stack_writes_env_ups_and_waits(isolated_home: Path) -> None:
 
 def test_start_stack_takes_the_shell_hf_token_from_the_system(isolated_home: Path) -> None:
     """The shell's token wins over the file's, and the shell is the system's environment."""
-    stack_env.write_env(paths.stack_dir() / ".env", {"HF_TOKEN": "old"})
+    stack_env.write_env(paths.stack_dir() / ".env", {"LEPIKA_HF_TOKEN": "old"})
     machine = _box({"docker info": '{"nvidia": {}}\n'}, environ={"HF_TOKEN": "from-shell"})
     ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
-    assert stack_env.read_env(isolated_home / "stack" / ".env")["HF_TOKEN"] == "from-shell"
+    written = stack_env.read_env(isolated_home / "stack" / ".env")
+    assert written["LEPIKA_HF_TOKEN"] == "from-shell"
+
+
+_CANARY = "canary-7f3a"
+
+
+def test_hostile_shell_cannot_override_server_values(isolated_home: Path) -> None:
+    """Compose lets a shell variable override .env when it interpolates compose.yml, and
+    hands a container whatever an `environment:` entry names. Neither may let the shell
+    steer the stack: provider keys, an engine URL or a token of its own."""
+    hostile = {
+        "OPENAI_API_KEY": _CANARY,
+        "OPENAI_API_BASE_URL": "http://evil",
+        "OFFLINE_MODE": "false",
+        "LEPIKA_OLLAMA_BASE_URL": "http://evil",
+        "LEPIKA_HF_TOKEN": _CANARY,
+    }
+    machine = _box({"docker info": '{"nvidia": {}}\n'}, environ={**hostile, "PATH": "/bin"})
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    index = next(i for i, c in enumerate(machine.called) if "up" in c)
+    up = machine.called[index]
+    # What `RealSystem.call` would launch compose with.
+    env = privacy.enforce(up, machine.called_env[index], machine.environ)
+    assert env["PATH"] == "/bin"
+    reached = sorted(name for name in hostile if name in env and name != "OFFLINE_MODE")
+    assert reached == []
+    # OFFLINE_MODE does reach compose, which does nothing with it: compose.yml names it
+    # only as a literal, and interpolates `LEPIKA_*` names alone.
+    compose = (isolated_home / "stack" / "compose.yml").read_text(encoding="utf-8")
+    assert '      OFFLINE_MODE: "true"\n' in compose
+    named = set(re.findall(r"\$\{([^}]*)\}", compose))
+    assert "OFFLINE_MODE" not in named
+    assert "OPENAI_API_KEY" not in named
+    assert "OPENAI_API_BASE_URL" not in named
+    # The `LEPIKA_` names compose does interpolate come from .env, which LePika wrote.
+    env_path = isolated_home / "stack" / ".env"
+    assert stack_env.read_env(env_path)["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
+    leaked = _CANARY in env_path.read_text()
+    assert not leaked, "canary leaked"
+
+
+def test_start_moves_an_old_env_to_the_new_names(isolated_home: Path) -> None:
+    """The user's pin survives the rename; the old names leave the file."""
+    env_path = paths.stack_dir() / ".env"
+    env_path.write_text("OPENWEBUI_IMAGE='custom:tag'\nOPENAI_API_KEY='none'\n")
+    machine = _box({"docker info": '{"nvidia": {}}\n'})
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    written = stack_env.read_env(env_path)
+    assert written["LEPIKA_OPENWEBUI_IMAGE"] == "custom:tag"
+    lines = env_path.read_text().splitlines()
+    assert [line for line in lines if line.startswith(("OPENWEBUI_IMAGE=", "OPENAI_"))] == []
 
 
 def _with_ps(ps_stdout: str) -> FakeSystem:
@@ -155,7 +208,9 @@ def test_start_stack_proceeds_when_the_engine_on_11434_is_our_own_container(
     machine = _with_ps("9f8e7d6c5b4a\n")
     url = ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
     assert url == "http://localhost:3000"
-    assert any(c[-3:] == ["up", "-d", "--remove-orphans"] for c in machine.called)
+    assert any(
+        c[-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"] for c in machine.called
+    )
     ps_cmd = next(c for c in machine.ran if "ps" in c)
     assert ps_cmd[-4:] == ["-q", "--status", "running", "ollama"]
 
@@ -217,6 +272,32 @@ def test_start_stack_refuses_to_expose_without_an_api_key(isolated_home: Path) -
     assert machine.called == []
 
 
+_UNSAFE_CANARY = "CANARYengineKEY0123456789"
+
+
+def test_start_stack_refuses_to_expose_a_saved_key_caddy_cannot_carry(
+    isolated_home: Path,
+) -> None:
+    """A key saved before connect checked it can hold a quote or a brace, which would
+    break the Caddyfile line it is substituted into, or be read there as a placeholder."""
+    stack_env.write_env(paths.stack_dir() / stack_env.ENV_FILE, {"LEPIKA_API_KEY": "ours"})
+    cfg = config.Config(
+        mode="server",
+        exposed=True,
+        engine_managed=False,
+        engine_url="http://gpu-box:11435",
+        engine_key=f'{_UNSAFE_CANARY}"}}',
+    )
+    machine = _box({"docker info": "{}"})
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    text = f"{exc.value.problem} {exc.value.fix}"
+    leaked = _UNSAFE_CANARY in text
+    assert not leaked, "canary leaked"
+    assert "lepika connect http://gpu-box:11435" in exc.value.fix
+    assert machine.called == []
+
+
 def test_start_stack_compose_failure_is_friendly(isolated_home: Path) -> None:
     machine = _box({"docker info": "{}"}, codes={"docker compose": 1})
     with pytest.raises(FriendlyError) as exc:
@@ -245,6 +326,130 @@ def test_start_stack_with_remote_engine_does_not_wait_for_a_container(
     ]
     up_cmd = next(c for c in machine.called if "up" in c)
     assert "engine" not in up_cmd
+
+
+_OWUI = "ghcr.io/open-webui/open-webui:main"
+_OLLAMA = "ollama/ollama:latest"
+
+
+class _ImageBox(FakeSystem):
+    """A Docker host whose project runs `images` (service -> image), `present` of them
+    already on the machine.
+
+    It answers the compose questions an image check asks — `config --images`, `config
+    --services`, and `config --images <service>` — as compose does for the active
+    profiles, and `docker image inspect` exits 1 for an image it does not have.
+    `services_code` is what `config --services` exits with.
+    """
+
+    def __init__(
+        self, images: dict[str, str], present: set[str], services_code: int = 0, **kwargs: Any
+    ) -> None:
+        super().__init__(**kwargs)
+        self.images = images
+        self.present = present
+        self.services_code = services_code
+
+    def run(self, cmd: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        done = super().run(cmd, **kwargs)
+        argv = list(cmd)
+        if argv[:3] == ["docker", "image", "inspect"]:
+            code = 0 if argv[-1] in self.present else 1
+            return subprocess.CompletedProcess(argv, code, stdout="", stderr="")
+        if "config" not in argv:
+            return done
+        tail = argv[argv.index("config") + 1 :]
+        code = 0
+        if tail == ["--images"]:
+            out = "\n".join(self.images.values())
+        elif tail == ["--services"]:
+            out, code = "\n".join(self.images), self.services_code
+        else:
+            out = self.images[tail[-1]]
+        return subprocess.CompletedProcess(argv, code, stdout=out + "\n", stderr="")
+
+
+def _image_box(present: set[str], **kwargs: Any) -> _ImageBox:
+    """An Ollama stack (OpenWebUI + the ollama container) whose engine answers once up."""
+    webui = routes({_UI: _UP})
+
+    def answer(request: urllib.request.Request) -> Any:
+        if request.full_url != _ENGINE:
+            return webui(request)
+        if any("up" in c for c in machine.called):
+            return _UP
+        raise OSError("connection refused")
+
+    machine = _ImageBox(
+        {"openwebui": _OWUI, "ollama": _OLLAMA},
+        present,
+        stdout={"docker info": "{}"},
+        which=DOCKER,
+        urls=answer,
+        **kwargs,
+    )
+    return machine
+
+
+def _said(face: FakeUI) -> list[str]:
+    said: list[str] = []
+    face.say = lambda text, **k: said.append(str(text))  # type: ignore[method-assign]
+    return said
+
+
+def test_up_never_pulls_when_images_present(isolated_home: Path) -> None:
+    """Once the images are on the machine, an ordinary start asks no registry anything."""
+    machine = _image_box({_OWUI, _OLLAMA})
+    face = FakeUI()
+    said = _said(face)
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called == [[*base, "up", "-d", "--remove-orphans", "--pull", "never"]]
+    # Asked of the active profiles, and quietly: the answers are not worth a log line.
+    asked = [
+        (c, kw["log"])
+        for c, kw in zip(machine.ran, machine.ran_kwargs, strict=True)
+        if "config" in c or c[:3] == ["docker", "image", "inspect"]
+    ]
+    assert [c for c, _ in asked] == [
+        [*base, "config", "--images"],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", _OWUI],
+        ["docker", "image", "inspect", "--format", "{{.Id}}", _OLLAMA],
+    ]
+    assert all(quiet is False for _, quiet in asked)
+    assert not any("Downloading" in line for line in said)
+
+
+def test_up_pulls_only_missing_images_first(isolated_home: Path) -> None:
+    """A first start, or a profile switched on since: only what is missing is fetched."""
+    machine = _image_box({_OWUI})
+    face = FakeUI()
+    said = _said(face)
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called == [
+        [*base, "pull", "ollama"],
+        [*base, "up", "-d", "--remove-orphans", "--pull", "never"],
+    ]
+    assert said.count("Downloading container images…") == 1
+
+
+def test_up_pulls_the_active_set_when_compose_cannot_name_the_services(
+    isolated_home: Path,
+) -> None:
+    machine = _image_box(set(), services_code=1)
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    assert machine.called[0] == [*base, "pull"]
+
+
+def test_a_failed_first_pull_is_friendly_and_starts_nothing(isolated_home: Path) -> None:
+    base = server.compose_cmd(isolated_home / "stack", ["engine"], gpu_overlay=False)
+    machine = _image_box({_OWUI}, codes={" ".join([*base, "pull"]): 1})
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    assert exc.value.problem == "`docker compose pull` failed."
+    assert not any("up" in c for c in machine.called)
 
 
 def _every_profile(*tail: str) -> str:
@@ -342,6 +547,59 @@ def test_update_pulls_then_starts(isolated_home: Path, monkeypatch: pytest.Monke
     ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.Config(mode="server"))
     assert any(c[-1] == "pull" for c in machine.called)
     assert started == ["up"]
+
+
+_OLD_ENV = "OLLAMA_IMAGE='ollama/ollama:0.11.4'\nHF_TOKEN='hf_old'\nWEBUI_PORT='3000'\n"
+
+
+def _old_names_at_each_compose_command(machine: FakeSystem, monkeypatch: Any) -> list[bool]:
+    """Whether .env still held an old name as each compose command ran, in order."""
+    env_path = paths.stack_dir() / ".env"
+    seen: list[bool] = []
+
+    def look(cmd: list[str]) -> None:
+        if cmd[:2] == ["docker", "compose"]:
+            lines = env_path.read_text().splitlines() if env_path.exists() else []
+            seen.append(any(not line.startswith(("LEPIKA_", "COMPOSE_")) for line in lines))
+
+    machine.while_running = look
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        look(list(cmd))
+        return call(cmd, env=env)
+
+    monkeypatch.setattr(machine, "call", recorded)
+    return seen
+
+
+def test_update_migrates_an_old_env_before_any_compose_command(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """compose.yml is replaced first; an .env still under the old names would leave
+    every image empty, and `compose pull` would refuse the project."""
+    env_path = paths.stack_dir() / ".env"
+    env_path.write_text(_OLD_ENV)
+    machine = FakeSystem(stdout={"docker info": "{}"}, which=DOCKER)
+    seen = _old_names_at_each_compose_command(machine, monkeypatch)
+    monkeypatch.setattr(ServerBackend, "start", lambda self, info, cfg, **k: "u")
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.Config(mode="server"))
+    assert any(c[-1] == "pull" for c in machine.called)
+    assert seen and not any(seen)
+    written = stack_env.read_env(env_path)
+    assert written["LEPIKA_OLLAMA_IMAGE"] == "ollama/ollama:0.11.4"
+    assert written["LEPIKA_HF_TOKEN"] == "hf_old"
+
+
+def test_down_migrates_an_old_env_before_any_compose_command(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (paths.stack_dir() / ".env").write_text(_OLD_ENV)
+    machine = FakeSystem(which=DOCKER)
+    seen = _old_names_at_each_compose_command(machine, monkeypatch)
+    _stop(machine)
+    assert any(c[-1] == "down" for c in machine.ran)
+    assert seen and not any(seen)
 
 
 def _image_ids(before: str, after: str) -> FakeSystem:
@@ -507,9 +765,10 @@ def test_vllm_runs_the_hook_once_compose_up_succeeded_before_its_long_wait(
     cfg = config.Config(mode="server", model="org/repo")
     ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, cfg, after_engine=hook)
     # `compose up` and the stop of the inactive profiles have run; vLLM was not yet asked.
-    assert machine.called[0][-3:] == ["up", "-d", "--remove-orphans"]
+    assert machine.called[0][-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"]
     assert at_hook == [(1, True, [_ENGINE])]
-    assert _probed(machine) == [_ENGINE, _VLLM, _UI]
+    # A first start: vLLM is waited for online, then again once recreated offline.
+    assert _probed(machine) == [_ENGINE, _VLLM, _VLLM, _UI]
     loading = next(i for i, line in enumerate(said) if "vLLM is loading" in line)
     assert said.index("hook") < loading
 
@@ -550,3 +809,147 @@ def test_a_remote_engine_runs_the_hook_after_it_answered(isolated_home: Path) ->
     )
     assert at_hook == [[remote]]
     assert _probed(machine) == [remote, _UI]
+
+
+_SEED_SAID = "Downloading the models OpenWebUI needs for document uploads and voice input…"
+_SEED_CANARY = "hf_CANARYserverSEEDtoken0123456789"
+
+
+def _seed_box(check: int, fetch: int = 0, **kwargs: Any) -> FakeSystem:
+    """A Docker host whose OpenWebUI container answers the model check with `check`
+    (0: every model there, 3: one missing) and the download with `fetch`."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    codes = {
+        " ".join([*base, "exec", "-T", "openwebui"]): check,
+        " ".join([*base, "exec", "-T", "-e"]): fetch,
+    }
+    return _box({"docker info": "{}"}, codes=codes, **kwargs)
+
+
+def _seed_start(machine: FakeSystem) -> tuple[str, list[str]]:
+    face = FakeUI()
+    said = _said(face)
+    url = ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, config.Config(mode="server"))
+    return url, said
+
+
+def _container(machine: FakeSystem, *tail: str) -> list[list[str]]:
+    """Every compose command, run or called, that went on with `tail` after the base."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    every = [*machine.ran, *machine.called]
+    return [c for c in every if c[: len(base) + len(tail)] == [*base, *tail]]
+
+
+def test_server_seeds_models_only_when_missing(isolated_home: Path) -> None:
+    """The default image ships the models, and a volume created from it holds them: a
+    start that finds them downloads nothing and restarts nothing."""
+    present = _seed_box(check=0)
+    url, said = _seed_start(present)
+    assert url == "http://localhost:3000"
+    checks = _container(present, "exec", "-T", "openwebui")
+    assert len(checks) == 1
+    assert checks[0][-3:-1] == ["python", "-c"]
+    kw = present.ran_kwargs[present.ran.index(checks[0])]
+    assert (kw["check"], kw["log"]) == (False, False)
+    assert _container(present, "exec", "-T", "-e") == []
+    assert _container(present, "restart") == []
+    assert _SEED_SAID not in said
+    assert _probed(present) == [_ENGINE, _ENGINE, _UI]
+
+    missing = _seed_box(check=3)
+    url, said = _seed_start(missing)
+    assert url == "http://localhost:3000"
+    fetches = _container(missing, "exec", "-T", "-e")
+    assert len(fetches) == 1
+    fetch = fetches[0]
+    assert fetch[fetch.index("openwebui") + 1 : -1] == ["python", "-c"]
+    flags = fetch[: fetch.index("openwebui")]
+    for value in ("HF_HUB_OFFLINE=0", "HF_HUB_DISABLE_IMPLICIT_TOKEN=1", "HF_TOKEN="):
+        assert flags[flags.index(value) - 1] == "-e"
+    # After the stack is up and the UI answered; then only OpenWebUI restarts, as its
+    # embedding model loads at startup, and is waited for again.
+    up = next(i for i, c in enumerate(missing.called) if "up" in c)
+    assert missing.called.index(fetch) > up
+    assert said.count(_SEED_SAID) == 1
+    restarts = _container(missing, "restart")
+    assert [c[-2:] for c in restarts] == [["restart", "openwebui"]]
+    assert _probed(missing) == [_ENGINE, _ENGINE, _UI, _UI]
+
+
+def test_seed_snippet_has_no_token(isolated_home: Path) -> None:
+    """The download is anonymous: no token of the user's is handed to the container."""
+    (paths.stack_dir() / ".env").write_text(f"LEPIKA_HF_TOKEN='{_SEED_CANARY}'\n")
+    machine = _seed_box(check=3, environ={"HF_TOKEN": _SEED_CANARY})
+    _seed_start(machine)
+    fetch = _container(machine, "exec", "-T", "-e")[0]
+    text = "\n".join(" ".join(c) for c in [*machine.ran, *machine.called])
+    leaked = "HF_TOKEN=" + _SEED_CANARY in text or _SEED_CANARY in text
+    assert not leaked, "canary leaked"
+    assert fetch[fetch.index("HF_TOKEN=") - 1] == "-e"
+    assert "token=False" in fetch[-1]
+    # Nothing beyond what the docker privacy profile leaves of LePika's own environment.
+    assert machine.called_env[machine.called.index(fetch)] is None
+
+
+def test_a_failed_seed_warns_and_still_starts(isolated_home: Path) -> None:
+    machine = _seed_box(check=3, fetch=1)
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    assert _container(machine, "restart") == []
+    warning = [line for line in said if "aren't downloaded yet" in line]
+    assert len(warning) == 1 and "`lepika update`" in warning[0]
+
+
+def test_a_failed_restart_after_the_seed_says_how_to_finish(isolated_home: Path) -> None:
+    """The next start finds the models present and restarts nothing, so it says so now."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    machine = _seed_box(check=3)
+    machine.codes[" ".join([*base, "restart"])] = 1
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    warning = [line for line in said if "Couldn't restart OpenWebUI" in line]
+    assert len(warning) == 1 and "`lepika down`, then `lepika up`" in warning[0]
+    assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
+
+
+def test_a_restart_that_times_out_after_the_seed_warns_and_still_starts(
+    isolated_home: Path,
+) -> None:
+    """A hung `restart` is the same outcome as a failed one: the models are there, and
+    the next stop and start loads them."""
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    machine = _seed_box(check=3)
+    machine.raises[" ".join([*base, "restart"])] = FriendlyError(
+        "Command timed out after 120s", "Try again"
+    )
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    warning = [line for line in said if "Couldn't restart OpenWebUI" in line]
+    assert len(warning) == 1 and "`lepika down`, then `lepika up`" in warning[0]
+    assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
+
+
+def test_the_seed_check_counts_missing_as_an_answer(isolated_home: Path) -> None:
+    """A model reported missing is the answer the check exists for, not a failure."""
+    machine = _seed_box(check=3)
+    _seed_start(machine)
+    check = _container(machine, "exec", "-T", "openwebui")[0]
+    kw = machine.ran_kwargs[machine.ran.index(check)]
+    assert tuple(kw["ok"]) == (0, offline_models.CONTAINER_MISSING)
+
+
+def test_a_seed_check_that_cannot_run_downloads_nothing(isolated_home: Path) -> None:
+    """Any other answer (no container, no python) cannot say a model is missing."""
+    machine = _seed_box(check=1)
+    url, said = _seed_start(machine)
+    assert url == "http://localhost:3000"
+    assert _container(machine, "exec", "-T", "-e") == []
+    assert _SEED_SAID not in said
+
+
+def test_update_repairs_missing_models(isolated_home: Path) -> None:
+    """A volume from an older or slimmer image keeps lacking them; update fills them in."""
+    machine = _seed_box(check=3)
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.Config(mode="server"))
+    assert len(_container(machine, "exec", "-T", "-e")) == 1
+    assert [c[-2:] for c in _container(machine, "restart")] == [["restart", "openwebui"]]

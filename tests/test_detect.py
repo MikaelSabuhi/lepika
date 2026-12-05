@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import urllib.error
+from email.message import Message
+from typing import Any
+
 import pytest
 from fakes import FakeResponse, FakeSystem, routes
 
@@ -222,3 +226,24 @@ def test_docker_memory_is_zero_when_docker_fails_or_babbles() -> None:
     babble = FakeSystem(stdout={"docker info": "Cannot connect to the Docker daemon"})
     assert detect.docker_memory_gb(sys=babble) == 0.0
     assert detect.docker_memory_gb(sys=FakeSystem(stdout={"docker info": ""})) == 0.0
+
+
+def _http_error(code: int) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("http://x/api/version", code, "no", Message(), None)
+
+
+@pytest.mark.parametrize(
+    "answer,expected",
+    [
+        (FakeResponse(b"{}"), "up"),
+        (_http_error(401), "refused"),
+        (_http_error(403), "refused"),
+        (_http_error(502), "down"),
+        (OSError("refused"), "down"),
+    ],
+)
+def test_api_answer_tells_a_refused_key_from_a_dead_engine(answer: Any, expected: str) -> None:
+    """`lepika connect` asks for a key only when the engine said it wants one."""
+    sys = FakeSystem(urls=routes({"http://x/api/version": answer}))
+    assert health.api_answer("http://x", sys=sys) == expected
+    assert health.api_up("http://x", sys=sys) is (expected == "up")

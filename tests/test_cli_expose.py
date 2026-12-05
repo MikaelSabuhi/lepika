@@ -43,7 +43,9 @@ def test_expose_turns_on_generates_a_key_and_prints_the_connect_line(
     assert cfg.exposed is True
     key = stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_API_KEY"]
     assert key and key in result.output
-    assert f"lepika connect http://192.168.1.20:11435 --key {key}" in result.output
+    lines = result.output.splitlines()
+    assert "  lepika connect http://192.168.1.20:11435" in lines
+    assert f"Paste this key when asked: {key}" in lines
     assert "http://192.168.1.20:3000" in result.output
     assert exposed_box == ["start"]
 
@@ -52,7 +54,7 @@ def test_expose_show_reprints_without_restarting(exposed_box: Starts) -> None:
     runner.invoke(cli.app, ["expose"], obj=exposed_box.deps)
     result = runner.invoke(cli.app, ["expose", "--show"], obj=exposed_box.deps)
     assert result.exit_code == 0
-    assert "--key" in result.output
+    assert "Paste this key when asked: " in result.output
     assert exposed_box == ["start"]
 
 
@@ -89,7 +91,7 @@ def test_show_before_exposing_says_it_is_off(exposed_box: Starts) -> None:
     result = runner.invoke(cli.app, ["expose", "--show"], obj=exposed_box.deps)
     assert result.exit_code == 0, result.output
     assert "Not exposed yet" in result.output
-    assert "--key" in result.output
+    assert "Paste this key when asked: " in result.output
     assert config.load().exposed is False
     assert exposed_box == []
 
@@ -150,8 +152,9 @@ def test_a_plain_expose_does_not_talk_about_reconnecting(exposed_box: Starts) ->
     assert "connected before" not in result.output
 
 
-def test_expose_refuses_an_engine_that_needs_its_own_key(isolated_home: Path) -> None:
-    """Caddy forwards the caller's key upstream, where a keyed remote engine rejects it."""
+def test_exposed_keyed_remote_now_allowed(isolated_home: Path) -> None:
+    """The proxy drops our key and sends the engine's own, so a keyed remote can be
+    shared like any other engine."""
     starts: list[str] = []
     config.save(
         config.Config(
@@ -159,18 +162,31 @@ def test_expose_refuses_an_engine_that_needs_its_own_key(isolated_home: Path) ->
         )
     )
     deps = fakes.deps(
+        machine=DOCKER,
         backends=Backends(
-            server=FakeBackend(on_start=lambda info, cfg, **k: starts.append("start"))
-        )
+            server=FakeBackend(on_start=lambda info, cfg, **k: starts.append(cfg.engine_key))
+        ),
     )
     result = runner.invoke(cli.app, ["expose"], obj=deps)
-    assert result.exit_code != 0
-    exc = result.exception
-    assert isinstance(exc, FriendlyError)
-    assert "gpu-box" in exc.problem
-    assert "lepika connect --local" in exc.fix
-    assert starts == []
-    assert config.load().exposed is False
+    assert result.exit_code == 0, result.output
+    assert starts == ["k"]
+    assert config.load().exposed is True
+
+
+@pytest.mark.parametrize("args", [["expose"], ["expose", "--show"], ["expose", "--rotate"]])
+def test_expose_output_has_no_key_in_a_command(exposed_box: Starts, args: list[str]) -> None:
+    """A command line holding the key ends up in shell history wherever it is pasted:
+    the key is printed on its own, for `lepika connect` to ask for."""
+    runner.invoke(cli.app, ["expose"], obj=exposed_box.deps)
+    result = runner.invoke(cli.app, args, obj=exposed_box.deps)
+    assert result.exit_code == 0, result.output
+    key = stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_API_KEY"]
+    lines = result.output.splitlines()
+    leaked = any("--key " + key in line or ("lepika " in line and key in line) for line in lines)
+    assert not leaked, "the key was printed inside a command"
+    shown = [line for line in lines if key in line]
+    on_its_own = shown == [f"Paste this key when asked: {key}"]
+    assert on_its_own, "the key was not printed on its own line"
 
 
 def test_expose_off_still_works_with_a_keyed_remote_engine(isolated_home: Path) -> None:

@@ -6,7 +6,20 @@
 :11435 {
 	@authed header Authorization "Bearer {$LEPIKA_API_KEY}"
 	handle @authed {
-		reverse_proxy {$LEPIKA_UPSTREAM}
+		# LePika's key is for this proxy alone. Removed here, before the proxy runs:
+		# inside reverse_proxy a header set always happens before a header delete, so a
+		# `header_up -Authorization` would also remove the engine's key set below.
+		request_header -Authorization
+		reverse_proxy {$LEPIKA_UPSTREAM} {
+			# The engine learns nothing about who asked, or under which address.
+			header_up -X-Forwarded-For
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			# The engine's own key, or a harmless placeholder when it has none. Quoted:
+			# environment values are substituted before the line is split into tokens,
+			# and `Bearer <key>` has a space in it.
+			header_up {$LEPIKA_UPSTREAM_AUTH_HEADER} "{$LEPIKA_UPSTREAM_AUTH}"
+		}
 	}
 	handle {
 		respond 401

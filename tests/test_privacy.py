@@ -81,6 +81,15 @@ def test_default_strips_tokens() -> None:
     assert privacy.base_env("default", environ) == {"PATH": "/bin"}
 
 
+@pytest.mark.parametrize("component", sorted(privacy.PROFILES))
+def test_no_child_inherits_the_engine_key(component: str) -> None:
+    """`lepika connect` reads LEPIKA_ENGINE_KEY from the shell; nothing it starts may."""
+    canary = "CANARYengineKEYfromTHEshell0123"
+    env = privacy.base_env(component, {"LEPIKA_ENGINE_KEY": canary, "PATH": "/bin"})
+    leaked = "LEPIKA_ENGINE_KEY" in env or canary in env.values()
+    assert not leaked, "canary leaked"
+
+
 def test_an_allowlist_profile_starts_from_only_what_it_names() -> None:
     environ = {"PATH": "/bin", "LC_ALL": "C", "AWS_SECRET_ACCESS_KEY": "c", "HTTPS_PROXY": "p"}
     env = privacy.base_env("openwebui", environ)
@@ -123,6 +132,36 @@ def test_openwebui_forces_exactly_the_documented_settings() -> None:
         "RAG_EMBEDDING_MODEL",
         "CONTENT_SECURITY_POLICY",
     }
+
+
+def test_docker_strips_the_shells_lepika_names() -> None:
+    """Compose lets a shell variable override .env when it interpolates compose.yml,
+    whose names all start with `LEPIKA_`: the shell's must not reach it."""
+    environ = {"LEPIKA_HF_TOKEN": "c", "LEPIKA_OLLAMA_BASE_URL": "http://x", "PATH": "/bin"}
+    assert privacy.base_env("docker", environ) == {"PATH": "/bin"}
+
+
+def test_only_docker_strips_by_prefix() -> None:
+    environ = {"LEPIKA_HOME": "/h", "PATH": "/bin"}
+    assert privacy.base_env("uv", environ) == environ
+
+
+def test_compose_literals_follow_the_profiles() -> None:
+    openwebui = dict(privacy.PROFILES["openwebui"].force)
+    # Interpolated instead: the vLLM stack turns it on to reach vLLM's API.
+    del openwebui["ENABLE_OPENAI_API"]
+    assert privacy.compose_literals("openwebui") == openwebui
+    assert privacy.compose_literals("ollama") == dict(privacy.PROFILES["ollama"].force)
+    assert privacy.compose_literals("vllm") == {
+        "VLLM_NO_USAGE_STATS": "1",
+        "DO_NOT_TRACK": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+    }
+
+
+def test_compose_literals_are_a_copy() -> None:
+    privacy.compose_literals("ollama")["OLLAMA_NO_CLOUD"] = "0"
+    assert privacy.compose_literals("ollama")["OLLAMA_NO_CLOUD"] == "1"
 
 
 def test_csp_has_no_external_host() -> None:

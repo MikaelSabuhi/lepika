@@ -81,7 +81,8 @@ def test_an_unreachable_remote_engine_is_not_told_to_run_lepika_up() -> None:
         engine.list_models("http://gpu-box:11435", key="k", sys=down, managed=False)
     assert "gpu-box" in exc.value.problem
     assert "lepika up" not in exc.value.fix
-    assert "lepika connect http://gpu-box:11435 --key" in exc.value.fix
+    assert "`lepika connect http://gpu-box:11435`" in exc.value.fix
+    assert "--key" not in exc.value.fix
     assert "lepika connect --local" in exc.value.fix
 
 
@@ -258,7 +259,9 @@ def test_a_rejected_key_is_named_as_such(name: str, call: Any, code: int) -> Non
     with pytest.raises(FriendlyError) as exc:
         call(rejecting(code))
     assert exc.value.problem == "The engine at http://gpu-box:11435 rejected the API key."
-    assert "lepika connect http://gpu-box:11435 --key <key>" in exc.value.fix
+    assert "`lepika connect http://gpu-box:11435`" in exc.value.fix
+    assert "LEPIKA_ENGINE_KEY" in exc.value.fix
+    assert "--key" not in exc.value.fix
 
 
 @pytest.mark.parametrize("name,call", CALLS, ids=[c[0] for c in CALLS])

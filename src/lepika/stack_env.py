@@ -9,8 +9,56 @@ from lepika import fsio, log
 
 ENV_FILE = ".env"
 
+# The names compose.yml interpolated before they took the LEPIKA_ prefix, which keeps a
+# shell variable of the same name from overriding this file.
+_UNPREFIXED = frozenset(
+    {
+        "OPENWEBUI_IMAGE",
+        "OLLAMA_IMAGE",
+        "VLLM_IMAGE",
+        "CADDY_IMAGE",
+        "HF_TOKEN",
+        "WEBUI_BIND",
+        "WEBUI_PORT",
+        "OLLAMA_BASE_URL",
+        "OLLAMA_API_CONFIGS",
+        "OLLAMA_CONTEXT_LENGTH",
+        "ENABLE_OPENAI_API",
+        "OPENAI_API_BASE_URL",
+        "OPENAI_API_KEY",
+        "VLLM_MODEL",
+        "API_PORT",
+    }
+)
+
 
 def read_env(path: Path) -> dict[str, str]:
+    """The file's values, an older file's names already moved to their LEPIKA_ form."""
+    return _migrated(_parse(path))
+
+
+def _migrated(values: dict[str, str]) -> dict[str, str]:
+    """Every reader sees the new names, and the next write leaves the old ones out.
+
+    A name already in its new form wins: the old one beside it is the leftover.
+    """
+    moved = {f"LEPIKA_{k}": v for k, v in values.items() if k in _UNPREFIXED}
+    return moved | {k: v for k, v in values.items() if k not in _UNPREFIXED}
+
+
+def migrate(path: Path) -> None:
+    """Rewrite an older file under the new names, on disk; a current or missing one is
+    left untouched.
+
+    compose reads the file itself, so the names must have moved before its first call:
+    under the old ones every `${LEPIKA_*}` is empty and compose refuses the project.
+    """
+    if _UNPREFIXED.isdisjoint(_parse(path)):
+        return
+    write_env(path, {})
+
+
+def _parse(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.exists():
         return values

@@ -25,9 +25,26 @@ Desktop → Settings → Resources to fit bigger ones.
 
 The stack lives in `~/.lepika/stack/`. LePika owns `compose.yml`; you own `.env`
 (created private, `0600`). Pin a version by editing it —
-`OLLAMA_IMAGE='ollama/ollama:0.11.4'` — and LePika keeps your pins on every
-`lepika up` / `lepika update`. Models and chats live in named Docker volumes and
+`LEPIKA_OLLAMA_IMAGE='ollama/ollama:0.11.4'` — and LePika keeps your pins on every
+`lepika up` / `lepika update`. Every name in `.env` starts with `LEPIKA_`; a file from
+an older LePika (`OLLAMA_IMAGE=…`) is moved to the new names, pins included, by the
+first Server-mode command that runs compose (`lepika up`, `down` or `update`). A
+`LEPIKA_` variable in your shell never overrides `.env`, and the privacy settings are
+fixed in `compose.yml` itself. Models and chats live in named Docker volumes and
 survive `lepika down`.
+
+`lepika up` downloads container images only the first time it needs them — the first
+start, or a profile you just switched on, like `lepika expose`'s proxy. Once they are
+on the machine, `up` starts them without contacting any image registry; `lepika
+update` is what fetches newer ones. vLLM downloads a full-weight model on its first
+start, and as soon as it has, LePika restarts it offline from the downloaded copy —
+so a reboot never sends it back to Hugging Face. `lepika update`, or switching to a
+different model, goes online for that one download the same way. OpenWebUI runs
+offline, so the models behind document uploads and voice input must already be in its
+volume; the default image ships them. When they are missing (a volume from an older or
+slimmer image), `lepika up` or `lepika update` downloads them once, anonymously, into
+the container and restarts OpenWebUI; a failed download leaves chat working and says to
+run `lepika update` while online.
 
 Both modes serve the UI on the same port, so switching between them stops the stack
 you're leaving before it starts the one you're moving to — including the native Ollama
@@ -49,24 +66,29 @@ problem? [SECURITY.md](../SECURITY.md) says how to report it privately.
 The chat UI runs where you are; the models run where the GPU is.
 
 ```sh
-lepika expose                                     # on the box: prints the key and the exact connect line
-lepika connect http://gpu-box:11435 --key <key>   # on your laptop: paste that line
-lepika up                                         # UI here, models there
-lepika connect --local                            # back to this machine
+lepika expose                         # on the box: prints the connect line, and the key on its own line
+lepika connect http://gpu-box:11435   # on your laptop: paste the key when asked
+lepika up                             # UI here, models there
+lepika connect --local                # back to this machine
 ```
 
-`lepika expose` (Server mode) puts a small Caddy proxy in front of the engine on port
-`11435`: only requests carrying the generated key get through. It shares the engine
-this machine runs — or an unkeyed remote one — and refuses an engine that needs its
-own key, since the proxy would forward LePika's key to it and be told no every time
-(`lepika connect --key` refuses on an exposed machine for the same reason). It prints
-the address this box would dial out on, plus every other address it answers on when
-there is more than one — the one your laptop can reach is not always the first.
+`lepika connect` asks for the key, with typing hidden, only when the engine says it
+needs one — so the key never lands in your shell history. In a script, set
+`LEPIKA_ENGINE_KEY` instead. A key with spaces, quotes, backslashes or braces is
+refused.
 
-`--show` reprints the line, `--rotate` issues a new key (machines that already
-connected have to run `lepika connect` again with it), `--off` goes back to localhost
-only. If the box runs a full-weight repo on vLLM, `lepika expose` prints an
-OpenAI-compatible URL to add in OpenWebUI instead of a `connect` line.
+`lepika expose` (Server mode) puts a small Caddy proxy in front of the engine on port
+`11435`: only requests carrying the generated key get through. The proxy removes that
+key before passing a request on, along with the caller's address (`X-Forwarded-*`):
+the engine sees neither. It shares the engine this machine runs, or a remote one it is
+connected to — with that engine's own key, if it has one. It prints the address this
+box would dial out on, plus every other address it answers on when there is more than
+one — the one your laptop can reach is not always the first.
+
+`--show` reprints the connect line and the key, `--rotate` issues a new key (machines
+that already connected have to run `lepika connect` again and paste it), `--off` goes
+back to localhost only. If the box runs a full-weight repo on vLLM, `lepika expose`
+prints an OpenAI-compatible URL to add in OpenWebUI instead of a `connect` line.
 
 LePika never installs or starts anything on an engine it didn't set up — it only
 checks that it answers, and says so plainly when it doesn't. If the chat UI is already

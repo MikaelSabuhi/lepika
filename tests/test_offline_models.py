@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import os
+import sys as python_sys
+import types
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
@@ -313,3 +315,116 @@ def test_a_failed_first_download_still_starts_the_ui(isolated_home: Path) -> Non
     sys = _express_machine(installed=False, stream=(1, "offline"))
     openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys)
     assert len(sys.spawned) == 1
+
+
+def test_container_caches_are_where_the_image_keeps_them() -> None:
+    """The OpenWebUI image's own SENTENCE_TRANSFORMERS_HOME and WHISPER_MODEL_DIR, inside
+    the volume at /app/backend/data, laid out as Express lays its data dir."""
+    assert offline_models.CONTAINER_CACHE == {
+        "SENTENCE_TRANSFORMERS_HOME": "/app/backend/data/cache/embedding/models",
+        "WHISPER_MODEL_DIR": "/app/backend/data/cache/whisper/models",
+    }
+    express = openwebui.cache_dirs(Path("data"))
+    for var, path in offline_models.CONTAINER_CACHE.items():
+        inside = PurePosixPath(path).relative_to("/app/backend/data")
+        assert inside.as_posix() == express[var].relative_to("data").as_posix()
+    assert {m.cache_var for m in offline_models.OFFLINE_MODELS} <= set(
+        offline_models.CONTAINER_CACHE
+    )
+
+
+def _in_container(monkeypatch: pytest.MonkeyPatch, data_dir: Path) -> None:
+    """The container's caches, moved to `data_dir` laid out as the image lays them."""
+    caches = openwebui.cache_dirs(data_dir)
+    moved = {var: str(caches[var]) for var in offline_models.CONTAINER_CACHE}
+    monkeypatch.setattr(offline_models, "CONTAINER_CACHE", moved)
+
+
+def _run_snippet(snippet: str) -> object:
+    """What the snippet exits with, as the container's python would: None when it ends."""
+    try:
+        exec(snippet, {"__name__": "__main__"})
+    except SystemExit as stop:
+        return stop.code
+    return None
+
+
+def _partial(data_dir: Path) -> None:
+    offline_models_present(data_dir)
+    whisper = offline_models.OFFLINE_MODELS[2]
+    snapshot = _repo_dir(_cache_of(whisper, data_dir), whisper.repo) / "snapshots" / "c0ffee"
+    (snapshot / "model.bin").unlink()
+
+
+def _no_ref(data_dir: Path) -> None:
+    offline_models_present(data_dir)
+    minilm = offline_models.OFFLINE_MODELS[0]
+    (_repo_dir(_cache_of(minilm, data_dir), minilm.repo) / "refs" / "main").write_text("")
+
+
+@pytest.mark.parametrize(
+    "lay_out",
+    [lambda d: None, offline_models_present, _partial, _no_ref],
+    ids=["empty", "complete", "a weight file short", "refs/main empty"],
+)
+def test_the_container_check_applies_the_same_rule_as_express(
+    lay_out: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Present means refs/main names a snapshot holding a match for every pattern."""
+    lay_out(tmp_path)
+    _in_container(monkeypatch, tmp_path)
+    code = _run_snippet(offline_models.container_check())
+    expected = offline_models.CONTAINER_MISSING if offline_models.missing(tmp_path) else 0
+    assert code == expected
+
+
+def _fake_hub(
+    monkeypatch: pytest.MonkeyPatch, fail: set[str] | None = None
+) -> list[tuple[str, dict[str, Any]]]:
+    """huggingface_hub as the container has it: each download leaves a tree listing."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def snapshot_download(repo_id: str, **kwargs: Any) -> str:
+        calls.append((repo_id, kwargs))
+        root = _repo_dir(Path(kwargs["cache_dir"]), repo_id)
+        (root / "trees").mkdir(parents=True, exist_ok=True)
+        if repo_id in (fail or set()):
+            raise OSError("Network is unreachable")
+        return str(root)
+
+    hub = types.ModuleType("huggingface_hub")
+    hub.snapshot_download = snapshot_download  # type: ignore[attr-defined]
+    monkeypatch.setitem(python_sys.modules, "huggingface_hub", hub)
+    return calls
+
+
+def test_the_container_download_is_anonymous_and_drops_the_tree_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _in_container(monkeypatch, tmp_path)
+    calls = _fake_hub(monkeypatch)
+    assert _run_snippet(offline_models.container_fetch()) is None
+    assert calls == [
+        (
+            m.repo,
+            {
+                "cache_dir": offline_models.CONTAINER_CACHE[m.cache_var],
+                "allow_patterns": list(m.include),
+                "token": False,
+            },
+        )
+        for m in offline_models.OFFLINE_MODELS
+    ]
+    assert list(tmp_path.rglob("trees")) == []
+
+
+def test_a_failed_container_download_exits_with_the_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """No traceback on the user's terminal, and no tree listing left behind."""
+    _in_container(monkeypatch, tmp_path)
+    _fake_hub(monkeypatch, fail={_MINILM})
+    assert _run_snippet(offline_models.container_fetch()) == 1
+    err = capsys.readouterr().err
+    assert err.strip().splitlines() == [f"Couldn't download {_MINILM}: Network is unreachable"]
+    assert list(tmp_path.rglob("trees")) == []

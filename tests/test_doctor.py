@@ -114,7 +114,8 @@ def test_a_remote_engine_hint_offers_reconnecting_with_a_new_key(isolated_home: 
         info(), sys=machine(engine=False, engine_url="http://gpu-box:11435")
     )
     hint = next(r for r in results if r.name == "Engine responding").hint
-    assert "lepika connect http://gpu-box:11435 --key <key>" in hint
+    assert "`lepika connect http://gpu-box:11435`" in hint
+    assert "--key" not in hint
     assert "lepika connect --local" in hint
 
 

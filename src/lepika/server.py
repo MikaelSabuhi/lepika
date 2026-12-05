@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.resources
 import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from lepika import health, log, serving, stack_env
+from lepika import config, health, log, offline_models, serving, stack_env
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -32,13 +33,13 @@ _VLLM_READY_SECONDS = 1800
 
 # Written only when absent: these are yours to pin or fill in.
 PRESERVED_DEFAULTS = {
-    "OPENWEBUI_IMAGE": "ghcr.io/open-webui/open-webui:main",
-    "OLLAMA_IMAGE": "ollama/ollama:latest",
-    "VLLM_IMAGE": "vllm/vllm-openai:latest",
-    "CADDY_IMAGE": "caddy:2",
+    "LEPIKA_OPENWEBUI_IMAGE": "ghcr.io/open-webui/open-webui:main",
+    "LEPIKA_OLLAMA_IMAGE": "ollama/ollama:latest",
+    "LEPIKA_VLLM_IMAGE": "vllm/vllm-openai:latest",
+    "LEPIKA_CADDY_IMAGE": "caddy:2",
     # B105: an empty placeholder, not a credential — the real token comes from
     # the shell or from .env.
-    "HF_TOKEN": "",  # nosec B105
+    "LEPIKA_HF_TOKEN": "",  # nosec B105
     "LEPIKA_API_KEY": "",
 }
 # profile -> the service to stop when that profile is no longer active.
@@ -56,6 +57,9 @@ def install_stack() -> Path:
     for name in STACK_FILES:
         text = bundle.joinpath(name).read_text(encoding="utf-8")
         (target / name).write_text(text, encoding="utf-8")
+    # The new compose.yml reads only LEPIKA_ names: an .env from an older LePika moves
+    # to them here, before any compose call (`down`, `update`) rather than at `up`.
+    stack_env.migrate(target / stack_env.ENV_FILE)
     return target
 
 
@@ -115,7 +119,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     """Every key compose.yml interpolates — managed ones from config, the rest preserved."""
     values = {k: existing.get(k, v) for k, v in PRESERVED_DEFAULTS.items()}
     # A token in the shell is the freshest one the user has; it wins over the file.
-    values["HF_TOKEN"] = environ.get("HF_TOKEN", values["HF_TOKEN"])
+    values["LEPIKA_HF_TOKEN"] = environ.get("HF_TOKEN", values["LEPIKA_HF_TOKEN"])
     engine_url = (
         "http://ollama:11434" if cfg.engine_managed else container_engine_url(cfg.engine_url)
     )
@@ -123,30 +127,47 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     # `engine` profile is inactive, so `ollama:11434` would be a 502 on every request.
     upstream = "ollama:11434" if cfg.engine_managed else _upstream(engine_url)
     api_configs = json.dumps({"0": {"key": cfg.engine_key}}) if cfg.engine_key else "{}"
+    # What Caddy sends the engine in place of the caller's header, which holds LePika's
+    # own key. Without an engine key it sets a header nobody reads: the Caddyfile line
+    # is always there, and an empty `Bearer ` would be a credential of a sort.
+    upstream_auth = (
+        ("Authorization", f"Bearer {cfg.engine_key}")
+        if cfg.engine_key
+        else ("X-Lepika-Unused", "-")
+    )
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
-        "WEBUI_PORT": str(cfg.webui_port),
+        "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
         # B104: reaching the network is exactly what `lepika expose` is for.
-        "WEBUI_BIND": "0.0.0.0" if cfg.exposed else "127.0.0.1",  # nosec B104
-        "OLLAMA_BASE_URL": engine_url,
-        "OLLAMA_API_CONFIGS": api_configs,
-        # The engine container's default context; compose recreates it on a change.
-        "OLLAMA_CONTEXT_LENGTH": str(cfg.context_length),
-        "ENABLE_OPENAI_API": "false",
-        "OPENAI_API_BASE_URL": "",
-        "OPENAI_API_KEY": "",
-        "VLLM_MODEL": "",
-        "API_PORT": str(cfg.api_port),
+        "LEPIKA_WEBUI_BIND": "0.0.0.0" if cfg.exposed else "127.0.0.1",  # nosec B104
+        "LEPIKA_OLLAMA_BASE_URL": engine_url,
+        "LEPIKA_OLLAMA_API_CONFIGS": api_configs,
+        # The engine container's default context; compose recreates it on a change. One
+        # in the shell wins, as it does for the Ollama Express starts (`ollama_env`).
+        "LEPIKA_OLLAMA_CONTEXT_LENGTH": environ.get(
+            "OLLAMA_CONTEXT_LENGTH", str(cfg.context_length)
+        ),
+        "LEPIKA_ENABLE_OPENAI_API": "false",
+        "LEPIKA_OPENAI_API_BASE_URL": "",
+        "LEPIKA_OPENAI_API_KEY": "",
+        "LEPIKA_VLLM_MODEL": "",
+        "LEPIKA_VLLM_OFFLINE": "0",
+        "LEPIKA_API_PORT": str(cfg.api_port),
         "LEPIKA_UPSTREAM": upstream,
+        "LEPIKA_UPSTREAM_AUTH_HEADER": upstream_auth[0],
+        "LEPIKA_UPSTREAM_AUTH": upstream_auth[1],
     }
     if serving.vllm_active(cfg):
-        # OLLAMA_BASE_URL is left pointing at the stopped ollama service on purpose:
+        # The engine URL is left pointing at the stopped ollama service on purpose:
         # OpenWebUI then lists no Ollama models, so the only model offered is vLLM's.
         values |= {
-            "VLLM_MODEL": cfg.model,
-            "ENABLE_OPENAI_API": "true",
-            "OPENAI_API_BASE_URL": "http://vllm:8000/v1",
-            "OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
+            "LEPIKA_VLLM_MODEL": cfg.model,
+            # Offline only once this model's weights are known to be in the volume: a
+            # model vLLM has not served yet is the user asking for its download.
+            "LEPIKA_VLLM_OFFLINE": "1" if cfg.vllm_cached_model == cfg.model else "0",
+            "LEPIKA_ENABLE_OPENAI_API": "true",
+            "LEPIKA_OPENAI_API_BASE_URL": "http://vllm:8000/v1",
+            "LEPIKA_OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
             "LEPIKA_UPSTREAM": "vllm:8000",
         }
     return values
@@ -167,7 +188,7 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
     Gated repos (Llama, Gemma…) 401 without one. The answer goes straight to .env
     (0600) — never onto the command line, and never into LePika's log.
     """
-    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("HF_TOKEN"):
+    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
         return
     token = ui.ask_secret("Hugging Face token (needed for gated repos; Enter to skip)")
     if token is None:
@@ -176,7 +197,7 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
             "[dim]No terminal to type a Hugging Face token privately — skipping; "
             "set HF_TOKEN for gated models.[/dim]"
         )
-    stack_env.write_env(env_path, {"HF_TOKEN": token or ""})
+    stack_env.write_env(env_path, {"LEPIKA_HF_TOKEN": token or ""})
 
 
 def nvidia_in_docker(info: Machine, *, sys: System) -> bool:
@@ -279,6 +300,107 @@ def _image_ids(base: list[str], *, sys: System) -> str:
     return f"{ids.returncode}\n{ids.stdout}"
 
 
+def _missing_images(base: list[str], *, sys: System) -> list[str]:
+    """The images the active profiles use that are not on this machine yet.
+
+    Asked of Docker's local store only, so the answer costs no registry a request. A
+    project compose cannot read names nothing: `up` then fails and says why itself.
+    """
+    listed = sys.run([*base, "config", "--images"], check=False, log=False)
+    if listed.returncode != 0:
+        return []
+    missing: list[str] = []
+    for image in dict.fromkeys(str(listed.stdout or "").split()):
+        found = sys.run(
+            ["docker", "image", "inspect", "--format", "{{.Id}}", image], check=False, log=False
+        )
+        if found.returncode != 0:
+            missing.append(image)
+    return missing
+
+
+def _services_using(base: list[str], images: list[str], *, sys: System) -> list[str]:
+    """The active services that run one of `images`; empty when compose cannot say.
+
+    Asked one service at a time: `config --images` lists in no order that matches
+    `config --services`, and `config --format json` would hand back every secret in
+    .env along with the image names.
+    """
+    services = sys.run([*base, "config", "--services"], check=False, log=False)
+    if services.returncode != 0:
+        return []
+    using: list[str] = []
+    for service in str(services.stdout or "").split():
+        own = sys.run([*base, "config", "--images", service], check=False, log=False)
+        if own.returncode != 0:
+            return []
+        if set(str(own.stdout or "").split()) & set(images):
+            using.append(service)
+    return using
+
+
+def _seed_container_models(base: list[str], *, sys: System, ui: UI) -> bool:
+    """Download the models OpenWebUI's offline mode reads when its container lacks them;
+    True when OpenWebUI was restarted to load them.
+
+    Asked of the running container: the volume hides whatever the image ships at
+    /app/backend/data once it exists, and a volume from an older or slimmer image may
+    lack them. The default image ships them, so this is normally one quick check.
+    """
+    logger = log.get_logger()
+    check = [*base, "exec", "-T", "openwebui", "python", "-c", offline_models.container_check()]
+    try:
+        # A model reported missing is the answer asked for, not a failure to log.
+        checked = sys.run(
+            check, check=False, log=False, timeout=60, ok=(0, offline_models.CONTAINER_MISSING)
+        )
+    except FriendlyError:
+        checked = None
+    if checked is None or checked.returncode not in (0, offline_models.CONTAINER_MISSING):
+        # No answer is no reason to download: chat works without these models either way.
+        logger.warning("stack.offline_models", result="unknown")
+        return False
+    if checked.returncode == 0:
+        return False
+    ui.say("Downloading the models OpenWebUI needs for document uploads and voice input…")
+    # Public repos, fetched anonymously: online for this one command only, with no token
+    # of the user's set, sent, or picked up from anything the container holds.
+    fetch = [
+        *base,
+        "exec",
+        "-T",
+        "-e",
+        "HF_HUB_OFFLINE=0",
+        "-e",
+        "HF_HUB_DISABLE_IMPLICIT_TOKEN=1",
+        "-e",
+        "HF_TOKEN=",
+        "openwebui",
+        "python",
+        "-c",
+        offline_models.container_fetch(),
+    ]
+    if sys.call(fetch) != 0:
+        logger.warning("stack.offline_models", result="failed")
+        ui.say(offline_models.MISSING_WARNING)
+        return False
+    logger.info("stack.offline_models", result="success")
+    # OpenWebUI loads its embedding model once, at startup. The next start finds the
+    # models present and restarts nothing, so a failure here says how to finish the job.
+    try:
+        restarted = sys.run([*base, "restart", "openwebui"], check=False, timeout=120)
+    except FriendlyError:
+        restarted = None  # a restart that hung is one that failed
+    if restarted is None or restarted.returncode != 0:
+        logger.warning("stack.offline_models", result="restart failed")
+        ui.say(
+            "[yellow]Couldn't restart OpenWebUI to load the downloaded models — run "
+            "`lepika down`, then `lepika up`.[/yellow]"
+        )
+        return False
+    return True
+
+
 class ServerBackend:
     """Server mode's lifecycle: the docker compose stack."""
 
@@ -315,13 +437,22 @@ class ServerBackend:
         values = env_values(cfg, stack_env.read_env(env_path), self.sys.environ)
         active = profiles(cfg)
         gpu = nvidia_in_docker(info, sys=self.sys)
-        # Both refusals come before anything is written or started.
+        # Every refusal comes before anything is written or started.
         # Caddy matches `Authorization: Bearer {$LEPIKA_API_KEY}`; an empty key makes a
         # bare `Bearer ` header match, which is an open proxy on the network.
         if "expose" in active and not values["LEPIKA_API_KEY"]:
             raise FriendlyError(
                 "Network exposure is on, but there is no API key to protect it.",
                 "Run `lepika expose` to generate one, or `lepika expose --off`.",
+            )
+        # `lepika connect` refuses such a key now, but one saved before it checked would
+        # break the Caddyfile line it is substituted into. The key itself is never shown.
+        if "expose" in active and not config.engine_key_ok(cfg.engine_key):
+            raise FriendlyError(
+                f"The saved key for {cfg.engine_url} has characters the API proxy "
+                "can't pass on (spaces, quotes, backslashes or braces).",
+                f"Run `lepika connect {cfg.engine_url}` again and paste the key when asked, "
+                "or `lepika expose --off`.",
             )
         # vLLM has no CPU fallback worth offering: without the GPU the container starts
         # and then dies, which is a far worse way to learn the toolkit is missing.
@@ -333,9 +464,18 @@ class ServerBackend:
         stack_env.write_env(env_path, values)
         base = compose_cmd(stack, active, gpu_overlay=gpu)
         log.get_logger().info("stack.up", mode="server", profiles=active, gpu=info.gpu)
-        # Streamed, not captured: the first run pulls gigabytes of images and a silent
-        # terminal for minutes looks like a hang.
-        if self.sys.call([*base, "up", "-d", "--remove-orphans"]) != 0:
+        # Only what is missing is fetched, and `up` itself never pulls: compose would
+        # otherwise ask a registry about every image on every start. Newer images are
+        # `lepika update`'s job, which the user runs on purpose.
+        missing = _missing_images(base, sys=self.sys)
+        if missing:
+            self.ui.say("Downloading container images…")
+            # Streamed, not captured: gigabytes of images and a silent terminal for
+            # minutes looks like a hang. No services named pulls the active set.
+            services = _services_using(base, missing, sys=self.sys)
+            if self.sys.call([*base, "pull", *services]) != 0:
+                raise _compose_failed("pull")
+        if self.sys.call([*base, "up", "-d", "--remove-orphans", "--pull", "never"]) != 0:
             raise _compose_failed("up")
         # Compose does not stop services whose profile just went inactive; we do —
         # in one call, since compose takes several profiles and several services.
@@ -362,12 +502,19 @@ class ServerBackend:
                 "vLLM is loading the model — the first time this downloads the full "
                 "weights; watch with `lepika logs`."
             )
-            health.wait_for(
-                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
-                _VLLM_READY_SECONDS,
-                "vLLM",
-                sys=self.sys,
-            )
+            offline = values["LEPIKA_VLLM_OFFLINE"] == "1"
+            self._wait_for_vllm(offline=offline)
+            # Answering means the weights are in the volume: from here on it runs offline.
+            config.record_vllm_cached(cfg.model)
+            if not offline:
+                # Recreated now, not at the next `lepika up`: `restart: unless-stopped`
+                # brings a container back as it was created, so one created online
+                # would ask the Hub again after every reboot.
+                stack_env.write_env(env_path, {"LEPIKA_VLLM_OFFLINE": "1"})
+                self.ui.say("Restarting vLLM offline, from the downloaded copy…")
+                if self.sys.call([*base, "up", "-d", "--pull", "never", "vllm"]) != 0:
+                    raise _compose_failed("up")
+                self._wait_for_vllm(offline=True)
         else:
             if cfg.engine_managed:
                 health.wait_for(
@@ -384,7 +531,34 @@ class ServerBackend:
         health.wait_for(
             lambda: health.webui_up(cfg.webui_port, sys=self.sys), 180, "OpenWebUI", sys=self.sys
         )
+        if _seed_container_models(base, sys=self.sys, ui=self.ui):
+            health.wait_for(
+                lambda: health.webui_up(cfg.webui_port, sys=self.sys),
+                180,
+                "OpenWebUI",
+                sys=self.sys,
+            )
         return health.webui_url(cfg.webui_port)
+
+    def _wait_for_vllm(self, *, offline: bool) -> None:
+        """Wait for vLLM to answer; one started offline that never does says the way back."""
+        try:
+            health.wait_for(
+                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
+                _VLLM_READY_SECONDS,
+                "vLLM",
+                sys=self.sys,
+            )
+        except FriendlyError as exc:
+            if not offline:
+                raise
+            # Never retried online here: whether to reach the Hub is the user's call.
+            raise FriendlyError(
+                f"{exc.problem} It started offline, from the copy of the model it "
+                "downloaded before.",
+                "If that copy is gone (a removed Docker volume), `lepika update` starts "
+                "vLLM online to fetch it again; `lepika logs` shows why it stopped.",
+            ) from exc
 
     def stop(self, info: Machine, cfg: Config) -> bool:
         """`lepika down` in Server mode: stop and remove the containers; volumes stay.
@@ -417,12 +591,17 @@ class ServerBackend:
         ensure_docker(retry="lepika update", sys=self.sys)
         stack = install_stack()
         log.get_logger().info("stack.update")
+        # Online for this run: an update is the user asking for what is new, and the
+        # one way back for a cached model whose volume was removed. The start below
+        # records the model as cached again, so the next `lepika up` is offline.
+        online = dataclasses.replace(cfg, vllm_cached_model="")
+        stack_env.write_env(stack / stack_env.ENV_FILE, {"LEPIKA_VLLM_OFFLINE": "0"})
         base = compose_cmd(stack, profiles(cfg), gpu_overlay=False)
         before = _image_ids(base, sys=self.sys)
         if self.sys.call([*base, "pull"]) != 0:
             raise _compose_failed("pull")
         after = _image_ids(base, sys=self.sys)
-        self.start(info, cfg)
+        self.start(info, online)
         if not after:
             # Nothing to compare: "up to date" would be a claim nobody checked. Unreadable
             # before but readable after is different: the pull certainly fetched something.

@@ -97,7 +97,8 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and starts it without asking the package index anything.
 - In Server mode, every name in `~/.lepika/stack/.env` now starts with `LEPIKA_`
   (`LEPIKA_OLLAMA_IMAGE`, `LEPIKA_HF_TOKEN`…). An existing file is moved to the new
-  names automatically, image pins included.
+  names automatically, image pins included, by the first `lepika up`, `down` or
+  `update`.
 
 ### Security
 

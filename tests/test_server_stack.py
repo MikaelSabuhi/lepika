@@ -396,6 +396,59 @@ def test_update_pulls_then_starts(isolated_home: Path, monkeypatch: pytest.Monke
     assert started == ["up"]
 
 
+_OLD_ENV = "OLLAMA_IMAGE='ollama/ollama:0.11.4'\nHF_TOKEN='hf_old'\nWEBUI_PORT='3000'\n"
+
+
+def _old_names_at_each_compose_command(machine: FakeSystem, monkeypatch: Any) -> list[bool]:
+    """Whether .env still held an old name as each compose command ran, in order."""
+    env_path = paths.stack_dir() / ".env"
+    seen: list[bool] = []
+
+    def look(cmd: list[str]) -> None:
+        if cmd[:2] == ["docker", "compose"]:
+            lines = env_path.read_text().splitlines() if env_path.exists() else []
+            seen.append(any(not line.startswith(("LEPIKA_", "COMPOSE_")) for line in lines))
+
+    machine.while_running = look
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        look(list(cmd))
+        return call(cmd, env=env)
+
+    monkeypatch.setattr(machine, "call", recorded)
+    return seen
+
+
+def test_update_migrates_an_old_env_before_any_compose_command(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """compose.yml is replaced first; an .env still under the old names would leave
+    every image empty, and `compose pull` would refuse the project."""
+    env_path = paths.stack_dir() / ".env"
+    env_path.write_text(_OLD_ENV)
+    machine = FakeSystem(stdout={"docker info": "{}"}, which=DOCKER)
+    seen = _old_names_at_each_compose_command(machine, monkeypatch)
+    monkeypatch.setattr(ServerBackend, "start", lambda self, info, cfg, **k: "u")
+    ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, config.Config(mode="server"))
+    assert any(c[-1] == "pull" for c in machine.called)
+    assert seen and not any(seen)
+    written = stack_env.read_env(env_path)
+    assert written["LEPIKA_OLLAMA_IMAGE"] == "ollama/ollama:0.11.4"
+    assert written["LEPIKA_HF_TOKEN"] == "hf_old"
+
+
+def test_down_migrates_an_old_env_before_any_compose_command(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (paths.stack_dir() / ".env").write_text(_OLD_ENV)
+    machine = FakeSystem(which=DOCKER)
+    seen = _old_names_at_each_compose_command(machine, monkeypatch)
+    _stop(machine)
+    assert any(c[-1] == "down" for c in machine.ran)
+    assert seen and not any(seen)
+
+
 def _image_ids(before: str, after: str) -> FakeSystem:
     """`docker image inspect` answers `before` until the pull has run, then `after`."""
     return FakeSystem(

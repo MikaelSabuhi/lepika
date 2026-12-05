@@ -56,6 +56,9 @@ def install_stack() -> Path:
     for name in STACK_FILES:
         text = bundle.joinpath(name).read_text(encoding="utf-8")
         (target / name).write_text(text, encoding="utf-8")
+    # The new compose.yml reads only LEPIKA_ names: an .env from an older LePika moves
+    # to them here, before any compose call (`down`, `update`) rather than at `up`.
+    stack_env.migrate(target / stack_env.ENV_FILE)
     return target
 
 

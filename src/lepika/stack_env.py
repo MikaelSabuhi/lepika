@@ -46,6 +46,18 @@ def _migrated(values: dict[str, str]) -> dict[str, str]:
     return moved | {k: v for k, v in values.items() if k not in _UNPREFIXED}
 
 
+def migrate(path: Path) -> None:
+    """Rewrite an older file under the new names, on disk; a current or missing one is
+    left untouched.
+
+    compose reads the file itself, so the names must have moved before its first call:
+    under the old ones every `${LEPIKA_*}` is empty and compose refuses the project.
+    """
+    if _UNPREFIXED.isdisjoint(_parse(path)):
+        return
+    write_env(path, {})
+
+
 def _parse(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.exists():

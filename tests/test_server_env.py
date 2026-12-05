@@ -47,6 +47,39 @@ def test_env_file_is_private(tmp_path: Path) -> None:
     assert stat.S_IMODE(os.stat(env).st_mode) == 0o600
 
 
+def test_migrate_rewrites_old_names_on_disk(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("OLLAMA_IMAGE='ollama/ollama:0.11.4'\nHF_TOKEN='hf_old'\nMY_NOTE='x'\n")
+    stack_env.migrate(env)
+    lines = env.read_text().splitlines()
+    assert sorted(lines) == [
+        "LEPIKA_HF_TOKEN='hf_old'",
+        "LEPIKA_OLLAMA_IMAGE='ollama/ollama:0.11.4'",
+        "MY_NOTE='x'",
+    ]
+
+
+def test_migrate_leaves_a_current_file_and_a_missing_one_alone(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    stack_env.migrate(env)
+    assert not env.exists()
+    # Not rewritten, so not reformatted either: a user's own layout and comments stay.
+    current = "# my pins\nLEPIKA_OLLAMA_IMAGE=ollama/ollama:0.11.4\n"
+    env.write_text(current)
+    stack_env.migrate(env)
+    stack_env.migrate(env)
+    assert env.read_text() == current
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_migrate_keeps_the_file_private(tmp_path: Path) -> None:
+    env = tmp_path / ".env"
+    env.write_text("HF_TOKEN='hf_old'\n")
+    os.chmod(env, 0o600)
+    stack_env.migrate(env)
+    assert stat.S_IMODE(os.stat(env).st_mode) == 0o600
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
 def test_write_env_tightens_a_world_readable_file(tmp_path: Path) -> None:
     env = tmp_path / ".env"

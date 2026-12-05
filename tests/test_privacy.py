@@ -125,6 +125,36 @@ def test_openwebui_forces_exactly_the_documented_settings() -> None:
     }
 
 
+def test_docker_strips_the_shells_lepika_names() -> None:
+    """Compose lets a shell variable override .env when it interpolates compose.yml,
+    whose names all start with `LEPIKA_`: the shell's must not reach it."""
+    environ = {"LEPIKA_HF_TOKEN": "c", "LEPIKA_OLLAMA_BASE_URL": "http://x", "PATH": "/bin"}
+    assert privacy.base_env("docker", environ) == {"PATH": "/bin"}
+
+
+def test_only_docker_strips_by_prefix() -> None:
+    environ = {"LEPIKA_HOME": "/h", "PATH": "/bin"}
+    assert privacy.base_env("uv", environ) == environ
+
+
+def test_compose_literals_follow_the_profiles() -> None:
+    openwebui = dict(privacy.PROFILES["openwebui"].force)
+    # Interpolated instead: the vLLM stack turns it on to reach vLLM's API.
+    del openwebui["ENABLE_OPENAI_API"]
+    assert privacy.compose_literals("openwebui") == openwebui
+    assert privacy.compose_literals("ollama") == dict(privacy.PROFILES["ollama"].force)
+    assert privacy.compose_literals("vllm") == {
+        "VLLM_NO_USAGE_STATS": "1",
+        "DO_NOT_TRACK": "1",
+        "HF_HUB_DISABLE_TELEMETRY": "1",
+    }
+
+
+def test_compose_literals_are_a_copy() -> None:
+    privacy.compose_literals("ollama")["OLLAMA_NO_CLOUD"] = "0"
+    assert privacy.compose_literals("ollama")["OLLAMA_NO_CLOUD"] == "1"
+
+
 def test_csp_has_no_external_host() -> None:
     """The UI may load from itself only: an image, font or script from another site
     is a request that tells that site who is chatting and when."""

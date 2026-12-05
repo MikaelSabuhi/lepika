@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -8,7 +9,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 
-from lepika import config, detect, log, paths, server, stack_env
+from lepika import config, detect, log, paths, privacy, server, stack_env
 from lepika.errors import FriendlyError
 from lepika.server import ServerBackend
 from lepika.updates import UpdateStep
@@ -112,7 +113,7 @@ def test_start_stack_writes_env_ups_and_waits(isolated_home: Path) -> None:
     assert "--profile" in up_cmd and "engine" in up_cmd
     assert str(isolated_home / "stack" / "compose.nvidia.yml") in up_cmd
     env = stack_env.read_env(isolated_home / "stack" / ".env")
-    assert env["OLLAMA_BASE_URL"] == "http://ollama:11434"
+    assert env["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
     # Port 11434 is asked about before anything starts, then the engine is waited for
     # before the hook runs, and the UI after it.
     assert _probed(machine) == [_ENGINE, _ENGINE, _UI]
@@ -132,10 +133,61 @@ def test_start_stack_writes_env_ups_and_waits(isolated_home: Path) -> None:
 
 def test_start_stack_takes_the_shell_hf_token_from_the_system(isolated_home: Path) -> None:
     """The shell's token wins over the file's, and the shell is the system's environment."""
-    stack_env.write_env(paths.stack_dir() / ".env", {"HF_TOKEN": "old"})
+    stack_env.write_env(paths.stack_dir() / ".env", {"LEPIKA_HF_TOKEN": "old"})
     machine = _box({"docker info": '{"nvidia": {}}\n'}, environ={"HF_TOKEN": "from-shell"})
     ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
-    assert stack_env.read_env(isolated_home / "stack" / ".env")["HF_TOKEN"] == "from-shell"
+    written = stack_env.read_env(isolated_home / "stack" / ".env")
+    assert written["LEPIKA_HF_TOKEN"] == "from-shell"
+
+
+_CANARY = "canary-7f3a"
+
+
+def test_hostile_shell_cannot_override_server_values(isolated_home: Path) -> None:
+    """Compose lets a shell variable override .env when it interpolates compose.yml, and
+    hands a container whatever an `environment:` entry names. Neither may let the shell
+    steer the stack: provider keys, an engine URL or a token of its own."""
+    hostile = {
+        "OPENAI_API_KEY": _CANARY,
+        "OPENAI_API_BASE_URL": "http://evil",
+        "OFFLINE_MODE": "false",
+        "LEPIKA_OLLAMA_BASE_URL": "http://evil",
+        "LEPIKA_HF_TOKEN": _CANARY,
+    }
+    machine = _box({"docker info": '{"nvidia": {}}\n'}, environ={**hostile, "PATH": "/bin"})
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    index = next(i for i, c in enumerate(machine.called) if "up" in c)
+    up = machine.called[index]
+    # What `RealSystem.call` would launch compose with.
+    env = privacy.enforce(up, machine.called_env[index], machine.environ)
+    assert env["PATH"] == "/bin"
+    reached = sorted(name for name in hostile if name in env and name != "OFFLINE_MODE")
+    assert reached == []
+    # OFFLINE_MODE does reach compose, which does nothing with it: compose.yml names it
+    # only as a literal, and interpolates `LEPIKA_*` names alone.
+    compose = (isolated_home / "stack" / "compose.yml").read_text(encoding="utf-8")
+    assert '      OFFLINE_MODE: "true"\n' in compose
+    named = set(re.findall(r"\$\{([^}]*)\}", compose))
+    assert "OFFLINE_MODE" not in named
+    assert "OPENAI_API_KEY" not in named
+    assert "OPENAI_API_BASE_URL" not in named
+    # The `LEPIKA_` names compose does interpolate come from .env, which LePika wrote.
+    env_path = isolated_home / "stack" / ".env"
+    assert stack_env.read_env(env_path)["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
+    leaked = _CANARY in env_path.read_text()
+    assert not leaked, "canary leaked"
+
+
+def test_start_moves_an_old_env_to_the_new_names(isolated_home: Path) -> None:
+    """The user's pin survives the rename; the old names leave the file."""
+    env_path = paths.stack_dir() / ".env"
+    env_path.write_text("OPENWEBUI_IMAGE='custom:tag'\nOPENAI_API_KEY='none'\n")
+    machine = _box({"docker info": '{"nvidia": {}}\n'})
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, config.Config(mode="server"))
+    written = stack_env.read_env(env_path)
+    assert written["LEPIKA_OPENWEBUI_IMAGE"] == "custom:tag"
+    lines = env_path.read_text().splitlines()
+    assert [line for line in lines if line.startswith(("OPENWEBUI_IMAGE=", "OPENAI_"))] == []
 
 
 def _with_ps(ps_stdout: str) -> FakeSystem:

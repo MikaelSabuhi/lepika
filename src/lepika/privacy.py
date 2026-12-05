@@ -22,6 +22,7 @@ class Profile:
     strip: frozenset[str]  # removed from an inherited env
     allow: frozenset[str] | None  # None = inherit; set = start from only these
     allow_prefixes: tuple[str, ...] = ()  # e.g. ("LC_",)
+    strip_prefixes: tuple[str, ...] = ()  # removed from an inherited env, by name prefix
 
     def __post_init__(self) -> None:
         # Read-only and a copy of its own: what is forced cannot be changed at runtime,
@@ -124,7 +125,9 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
             allow=None,
         ),
         # Compose reads its own settings from the env file LePika writes, not from here.
-        "docker": Profile(force={}, strip=_TOKENS, allow=None),
+        # A shell variable would override that file wherever compose.yml interpolates,
+        # and every name it interpolates starts with LEPIKA_: the shell's never arrive.
+        "docker": Profile(force={}, strip=_TOKENS, allow=None, strip_prefixes=("LEPIKA_",)),
         # winget only installs; it needs nothing of the shell's tokens.
         "winget": Profile(force={}, strip=_TOKENS, allow=None),
         # OpenWebUI reads dozens of variables, provider keys among them, so it starts
@@ -172,6 +175,29 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
     }
 )
 
+# What compose.yml writes into each container's environment as literals, so neither the
+# shell nor .env has a say in them. ENABLE_OPENAI_API is interpolated instead: the vLLM
+# stack turns it on, since vLLM's API is the OpenAI-style one.
+COMPOSE_LITERALS: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        "openwebui": MappingProxyType(
+            {k: v for k, v in _OPENWEBUI_FORCE.items() if k != "ENABLE_OPENAI_API"}
+        ),
+        "ollama": PROFILES["ollama"].force,
+        # vLLM reports usage to its maintainers unless one of the first two is set
+        # (vllm/usage/usage_lib.py); the third is for huggingface_hub, which it downloads with.
+        "vllm": MappingProxyType(
+            {"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
+        ),
+    }
+)
+
+
+def compose_literals(service: str) -> dict[str, str]:
+    """The settings compose.yml fixes in `service`'s container."""
+    return dict(COMPOSE_LITERALS[service])
+
+
 _BY_PROGRAM = {"ollama": "ollama", "brew": "brew", "docker": "docker", "winget": "winget"}
 
 
@@ -200,7 +226,11 @@ def base_env(component: str, environ: Mapping[str, str]) -> dict[str, str]:
             k: v for k, v in environ.items() if k in allow or k.startswith(profile.allow_prefixes)
         }
     else:
-        env = {k: v for k, v in environ.items() if k not in profile.strip}
+        env = {
+            k: v
+            for k, v in environ.items()
+            if k not in profile.strip and not k.startswith(profile.strip_prefixes)
+        }
     return env | dict(profile.force)
 
 

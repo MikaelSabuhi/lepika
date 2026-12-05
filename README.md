@@ -114,7 +114,7 @@ Your chats, uploads and prompts go only to your own engine — on this computer,
 one you `lepika connect` to. What reaches the internet is what you asked for: a model you download (Ollama's registry or Hugging Face sees your
 IP and the file), and, on first setup and `lepika update`, the installs and updates
 themselves plus the small models OpenWebUI needs for document uploads and voice input,
-fetched anonymously from Hugging Face. In Express mode, telemetry and update checks
+fetched anonymously from Hugging Face. In both modes, telemetry and update checks
 are off, OpenWebUI's internet-only features (web search, code execution, community
 sharing…) are off at every start, and the UI loads nothing from other sites, so an
 external image in an answer won't show.

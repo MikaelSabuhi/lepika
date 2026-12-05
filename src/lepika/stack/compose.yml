@@ -1,43 +1,78 @@
 # LePika Server mode. Owned by LePika: edit .env (next to this file), not this.
 # Profiles: engine (Ollama) · vllm (Linux + NVIDIA, full-weight HF repos) · expose (Caddy API proxy)
+# Every name interpolated here starts with LEPIKA_, and LePika runs compose without the
+# shell's LEPIKA_ variables, so only .env fills them in. The quoted values are LePika's
+# privacy settings, from its table in src/lepika/privacy.py.
 name: lepika
 
 services:
   openwebui:
-    image: ${OPENWEBUI_IMAGE}
+    image: ${LEPIKA_OPENWEBUI_IMAGE}
     restart: unless-stopped
     ports:
-      - "${WEBUI_BIND}:${WEBUI_PORT}:8080"
+      - "${LEPIKA_WEBUI_BIND}:${LEPIKA_WEBUI_PORT}:8080"
     environment:
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL}
-      OLLAMA_API_CONFIGS: ${OLLAMA_API_CONFIGS}
-      ENABLE_OPENAI_API: ${ENABLE_OPENAI_API}
-      OPENAI_API_BASE_URL: ${OPENAI_API_BASE_URL}
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
+      OLLAMA_BASE_URL: ${LEPIKA_OLLAMA_BASE_URL}
+      OLLAMA_BASE_URLS: ${LEPIKA_OLLAMA_BASE_URL}
+      OLLAMA_API_CONFIGS: ${LEPIKA_OLLAMA_API_CONFIGS}
+      ENABLE_OPENAI_API: ${LEPIKA_ENABLE_OPENAI_API}
+      OPENAI_API_BASE_URL: ${LEPIKA_OPENAI_API_BASE_URL}
+      OPENAI_API_KEY: ${LEPIKA_OPENAI_API_KEY}
       ENABLE_PERSISTENT_CONFIG: "false"
+      OFFLINE_MODE: "true"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"
+      ANONYMIZED_TELEMETRY: "false"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      ENABLE_VERSION_UPDATE_CHECK: "false"
+      RAG_EMBEDDING_MODEL_AUTO_UPDATE: "false"
+      RAG_RERANKING_MODEL_AUTO_UPDATE: "false"
+      WHISPER_MODEL_AUTO_UPDATE: "false"
+      ENABLE_OTEL: "false"
+      ENABLE_OTEL_TRACES: "false"
+      ENABLE_OTEL_METRICS: "false"
+      ENABLE_OTEL_LOGS: "false"
+      ENABLE_COMMUNITY_SHARING: "false"
+      ENABLE_PROFILE_IMAGE_URL_FORWARDING: "false"
+      ENABLE_CODE_INTERPRETER: "false"
+      ENABLE_CODE_EXECUTION: "false"
+      ENABLE_WEB_SEARCH: "false"
+      ENABLE_IMAGE_GENERATION: "false"
+      ENABLE_DIRECT_CONNECTIONS: "false"
+      ENABLE_OAUTH_SIGNUP: "false"
+      RAG_TEXT_SPLITTER: "character"
+      AUDIO_STT_ENGINE: ""
+      WHISPER_MODEL: "base"
+      RAG_EMBEDDING_MODEL: "sentence-transformers/all-MiniLM-L6-v2"
+      CONTENT_SECURITY_POLICY: "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'"
     volumes:
       - openwebui:/app/backend/data
     extra_hosts:
       - "host.docker.internal:host-gateway"
 
   ollama:
-    image: ${OLLAMA_IMAGE}
+    image: ${LEPIKA_OLLAMA_IMAGE}
     profiles: ["engine"]
     restart: unless-stopped
     ports:
       - "127.0.0.1:11434:11434"
     environment:
-      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH}
+      OLLAMA_CONTEXT_LENGTH: ${LEPIKA_OLLAMA_CONTEXT_LENGTH}
+      OLLAMA_NO_CLOUD: "1"
     volumes:
       - ollama:/root/.ollama
 
   vllm:
-    image: ${VLLM_IMAGE}
+    image: ${LEPIKA_VLLM_IMAGE}
     profiles: ["vllm"]
     restart: unless-stopped
-    command: ["--model", "${VLLM_MODEL}", "--host", "0.0.0.0", "--port", "8000"]
+    command: ["--model", "${LEPIKA_VLLM_MODEL}", "--host", "0.0.0.0", "--port", "8000"]
     environment:
-      HF_TOKEN: ${HF_TOKEN}
+      HF_TOKEN: ${LEPIKA_HF_TOKEN}
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
     ipc: host
     ports:
       - "127.0.0.1:8000:8000"
@@ -52,11 +87,11 @@ services:
               capabilities: [gpu]
 
   caddy:
-    image: ${CADDY_IMAGE}
+    image: ${LEPIKA_CADDY_IMAGE}
     profiles: ["expose"]
     restart: unless-stopped
     ports:
-      - "${API_PORT}:11435"
+      - "${LEPIKA_API_PORT}:11435"
     environment:
       LEPIKA_API_KEY: ${LEPIKA_API_KEY}
       LEPIKA_UPSTREAM: ${LEPIKA_UPSTREAM}

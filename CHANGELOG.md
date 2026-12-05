@@ -95,6 +95,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   only from itself.
 - `lepika up` no longer runs `uv tool install` when OpenWebUI is already installed,
   and starts it without asking the package index anything.
+- In Server mode, every name in `~/.lepika/stack/.env` now starts with `LEPIKA_`
+  (`LEPIKA_OLLAMA_IMAGE`, `LEPIKA_HF_TOKEN`…). An existing file is moved to the new
+  names automatically, image pins included.
 
 ### Security
 
@@ -112,6 +115,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and so are the usage reports of the libraries it runs on.
 - Variables set in your shell (provider keys, engine lists, webhooks, proxies) no
   longer reach OpenWebUI in Express mode; it starts from only what it needs to run.
+- Server mode's privacy settings are fixed in the compose file, and variables set in
+  your shell can no longer override them: OpenWebUI gets the same settings as in
+  Express mode, the Ollama container's cloud calls are off, and vLLM sends no usage
+  stats.
 
 ## [0.2.0] - 2026-11-10
 

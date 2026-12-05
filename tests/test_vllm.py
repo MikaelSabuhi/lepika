@@ -95,13 +95,13 @@ def test_profiles_and_env_switch_to_vllm() -> None:
     cfg = config.Config(mode="server", model=REPO)
     assert server.profiles(cfg) == ["vllm"]
     values = server.env_values(cfg, existing={}, environ={})
-    assert values["VLLM_MODEL"] == REPO
-    assert values["ENABLE_OPENAI_API"] == "true"
-    assert values["OPENAI_API_BASE_URL"] == "http://vllm:8000/v1"
-    assert values["OPENAI_API_KEY"] == "none"
+    assert values["LEPIKA_VLLM_MODEL"] == REPO
+    assert values["LEPIKA_ENABLE_OPENAI_API"] == "true"
+    assert values["LEPIKA_OPENAI_API_BASE_URL"] == "http://vllm:8000/v1"
+    assert values["LEPIKA_OPENAI_API_KEY"] == "none"
     assert values["LEPIKA_UPSTREAM"] == "vllm:8000"
     # The ollama service is stopped, so the UI offers vLLM's model and nothing else.
-    assert values["OLLAMA_BASE_URL"] == "http://ollama:11434"
+    assert values["LEPIKA_OLLAMA_BASE_URL"] == "http://ollama:11434"
 
 
 def test_vllm_up_probes_health() -> None:
@@ -148,7 +148,7 @@ def test_hf_token_prompt_writes_once_and_skips_when_present(tmp_path: Path) -> N
         sys=FakeSystem(environ={}),
         ui=FakeUI(secret_reader=lambda prompt: asked.append("?") or "hf_abc"),
     )
-    assert stack_env.read_env(env)["HF_TOKEN"] == "hf_abc"
+    assert stack_env.read_env(env)["LEPIKA_HF_TOKEN"] == "hf_abc"
     server.hf_token_prompt(
         env,
         sys=FakeSystem(environ={}),
@@ -168,7 +168,7 @@ def test_hf_token_prompt_skips_when_the_shell_has_one(tmp_path: Path) -> None:
 def test_hf_token_prompt_accepts_empty(tmp_path: Path) -> None:
     env = tmp_path / ".env"
     server.hf_token_prompt(env, sys=FakeSystem(environ={}), ui=FakeUI(secrets=[""]))
-    assert stack_env.read_env(env).get("HF_TOKEN", "") == ""
+    assert stack_env.read_env(env).get("LEPIKA_HF_TOKEN", "") == ""
 
 
 def test_model_add_hf_repo_in_server_mode_saves_without_pulling(

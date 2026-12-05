@@ -25,9 +25,12 @@ Desktop → Settings → Resources to fit bigger ones.
 
 The stack lives in `~/.lepika/stack/`. LePika owns `compose.yml`; you own `.env`
 (created private, `0600`). Pin a version by editing it —
-`OLLAMA_IMAGE='ollama/ollama:0.11.4'` — and LePika keeps your pins on every
-`lepika up` / `lepika update`. Models and chats live in named Docker volumes and
-survive `lepika down`.
+`LEPIKA_OLLAMA_IMAGE='ollama/ollama:0.11.4'` — and LePika keeps your pins on every
+`lepika up` / `lepika update`. Every name in `.env` starts with `LEPIKA_`; a file from
+an older LePika (`OLLAMA_IMAGE=…`) is moved to the new names, pins included, on the
+next `lepika up`. A `LEPIKA_` variable in your shell never overrides `.env`, and the
+privacy settings are fixed in `compose.yml` itself. Models and chats live in named Docker
+volumes and survive `lepika down`.
 
 Both modes serve the UI on the same port, so switching between them stops the stack
 you're leaving before it starts the one you're moving to — including the native Ollama

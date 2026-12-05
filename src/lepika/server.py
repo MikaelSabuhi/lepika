@@ -32,13 +32,13 @@ _VLLM_READY_SECONDS = 1800
 
 # Written only when absent: these are yours to pin or fill in.
 PRESERVED_DEFAULTS = {
-    "OPENWEBUI_IMAGE": "ghcr.io/open-webui/open-webui:main",
-    "OLLAMA_IMAGE": "ollama/ollama:latest",
-    "VLLM_IMAGE": "vllm/vllm-openai:latest",
-    "CADDY_IMAGE": "caddy:2",
+    "LEPIKA_OPENWEBUI_IMAGE": "ghcr.io/open-webui/open-webui:main",
+    "LEPIKA_OLLAMA_IMAGE": "ollama/ollama:latest",
+    "LEPIKA_VLLM_IMAGE": "vllm/vllm-openai:latest",
+    "LEPIKA_CADDY_IMAGE": "caddy:2",
     # B105: an empty placeholder, not a credential — the real token comes from
     # the shell or from .env.
-    "HF_TOKEN": "",  # nosec B105
+    "LEPIKA_HF_TOKEN": "",  # nosec B105
     "LEPIKA_API_KEY": "",
 }
 # profile -> the service to stop when that profile is no longer active.
@@ -115,7 +115,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     """Every key compose.yml interpolates — managed ones from config, the rest preserved."""
     values = {k: existing.get(k, v) for k, v in PRESERVED_DEFAULTS.items()}
     # A token in the shell is the freshest one the user has; it wins over the file.
-    values["HF_TOKEN"] = environ.get("HF_TOKEN", values["HF_TOKEN"])
+    values["LEPIKA_HF_TOKEN"] = environ.get("HF_TOKEN", values["LEPIKA_HF_TOKEN"])
     engine_url = (
         "http://ollama:11434" if cfg.engine_managed else container_engine_url(cfg.engine_url)
     )
@@ -125,28 +125,31 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     api_configs = json.dumps({"0": {"key": cfg.engine_key}}) if cfg.engine_key else "{}"
     values |= {
         "COMPOSE_PROJECT_NAME": "lepika",
-        "WEBUI_PORT": str(cfg.webui_port),
+        "LEPIKA_WEBUI_PORT": str(cfg.webui_port),
         # B104: reaching the network is exactly what `lepika expose` is for.
-        "WEBUI_BIND": "0.0.0.0" if cfg.exposed else "127.0.0.1",  # nosec B104
-        "OLLAMA_BASE_URL": engine_url,
-        "OLLAMA_API_CONFIGS": api_configs,
-        # The engine container's default context; compose recreates it on a change.
-        "OLLAMA_CONTEXT_LENGTH": str(cfg.context_length),
-        "ENABLE_OPENAI_API": "false",
-        "OPENAI_API_BASE_URL": "",
-        "OPENAI_API_KEY": "",
-        "VLLM_MODEL": "",
-        "API_PORT": str(cfg.api_port),
+        "LEPIKA_WEBUI_BIND": "0.0.0.0" if cfg.exposed else "127.0.0.1",  # nosec B104
+        "LEPIKA_OLLAMA_BASE_URL": engine_url,
+        "LEPIKA_OLLAMA_API_CONFIGS": api_configs,
+        # The engine container's default context; compose recreates it on a change. One
+        # in the shell wins, as it does for the Ollama Express starts (`ollama_env`).
+        "LEPIKA_OLLAMA_CONTEXT_LENGTH": environ.get(
+            "OLLAMA_CONTEXT_LENGTH", str(cfg.context_length)
+        ),
+        "LEPIKA_ENABLE_OPENAI_API": "false",
+        "LEPIKA_OPENAI_API_BASE_URL": "",
+        "LEPIKA_OPENAI_API_KEY": "",
+        "LEPIKA_VLLM_MODEL": "",
+        "LEPIKA_API_PORT": str(cfg.api_port),
         "LEPIKA_UPSTREAM": upstream,
     }
     if serving.vllm_active(cfg):
-        # OLLAMA_BASE_URL is left pointing at the stopped ollama service on purpose:
+        # The engine URL is left pointing at the stopped ollama service on purpose:
         # OpenWebUI then lists no Ollama models, so the only model offered is vLLM's.
         values |= {
-            "VLLM_MODEL": cfg.model,
-            "ENABLE_OPENAI_API": "true",
-            "OPENAI_API_BASE_URL": "http://vllm:8000/v1",
-            "OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
+            "LEPIKA_VLLM_MODEL": cfg.model,
+            "LEPIKA_ENABLE_OPENAI_API": "true",
+            "LEPIKA_OPENAI_API_BASE_URL": "http://vllm:8000/v1",
+            "LEPIKA_OPENAI_API_KEY": "none",  # OpenWebUI insists on a value; vLLM ignores it
             "LEPIKA_UPSTREAM": "vllm:8000",
         }
     return values
@@ -167,7 +170,7 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
     Gated repos (Llama, Gemma…) 401 without one. The answer goes straight to .env
     (0600) — never onto the command line, and never into LePika's log.
     """
-    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("HF_TOKEN"):
+    if sys.environ.get("HF_TOKEN") or stack_env.read_env(env_path).get("LEPIKA_HF_TOKEN"):
         return
     token = ui.ask_secret("Hugging Face token (needed for gated repos; Enter to skip)")
     if token is None:
@@ -176,7 +179,7 @@ def hf_token_prompt(env_path: Path, *, sys: System, ui: UI) -> None:
             "[dim]No terminal to type a Hugging Face token privately — skipping; "
             "set HF_TOKEN for gated models.[/dim]"
         )
-    stack_env.write_env(env_path, {"HF_TOKEN": token or ""})
+    stack_env.write_env(env_path, {"LEPIKA_HF_TOKEN": token or ""})
 
 
 def nvidia_in_docker(info: Machine, *, sys: System) -> bool:

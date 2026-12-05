@@ -294,3 +294,15 @@ def test_save_before_saves_first_and_keeps_it_when_the_action_raises(
     assert seen == [False]
     assert config.load().exposed is False
     assert config.save_before(config.Config(), lambda: 7) == 7
+
+
+def test_save_keeps_the_cached_vllm_model_already_on_disk(isolated_home: Path) -> None:
+    """Only `record_vllm_cached` changes it: a Config loaded before a start that recorded
+    it must not write the old value back."""
+    config.save(config.Config(mode="server", model="org/repo"))
+    stale = config.load()
+    config.record_vllm_cached("org/repo")
+    config.save(dataclasses.replace(stale, exposed=True))
+    saved = config.load()
+    assert saved.exposed is True
+    assert saved.vllm_cached_model == "org/repo"

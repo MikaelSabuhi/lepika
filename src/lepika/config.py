@@ -97,10 +97,44 @@ def _dump_toml(data: dict[str, object]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save(cfg: Config) -> None:
-    """Write atomically so an interrupted save can't leave a half-written config."""
+def _write(cfg: Config) -> None:
     # Private, because the file can hold an engine key.
     fsio.write_private(config_path(), _dump_toml(dataclasses.asdict(cfg)))
+
+
+def _cached_on_disk() -> str | None:
+    """`vllm_cached_model` as config.toml holds it now; None when there is none to read."""
+    try:
+        value = tomllib.loads(config_path().read_text(encoding="utf-8")).get("vllm_cached_model")
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def save(cfg: Config) -> None:
+    """Write atomically so an interrupted save can't leave a half-written config.
+
+    `vllm_cached_model` keeps the value on disk: it records what is in the stack's
+    volume, and only `record_vllm_cached` knows that. A command holding a Config it
+    loaded before a start that recorded it would otherwise write the old value back.
+    """
+    on_disk = _cached_on_disk()
+    if on_disk is not None:
+        cfg = dataclasses.replace(cfg, vllm_cached_model=on_disk)
+    _write(cfg)
+
+
+def record_vllm_cached(model: str) -> None:
+    """Note that vLLM has served `model`, so its weights are in the volume.
+
+    Only into a config.toml that exists: every start that gets this far has saved
+    one, and writing a default config here would claim a mode nobody chose.
+    """
+    if not config_path().exists():
+        return
+    saved = load()
+    if saved.vllm_cached_model != model:
+        _write(dataclasses.replace(saved, vllm_cached_model=model))
 
 
 T = TypeVar("T")

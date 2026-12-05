@@ -128,7 +128,8 @@ def test_start_stack_waits_for_vllm_not_ollama(isolated_home: Path) -> None:
     )
     ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
     # After the pre-flight's look at port 11434, Ollama is never waited for.
-    assert [r.full_url for r in machine.requested] == [port, vllm, webui]
+    # vLLM is asked twice: once online, once recreated offline.
+    assert [r.full_url for r in machine.requested] == [port, vllm, vllm, webui]
 
 
 def test_start_stack_vllm_without_toolkit_is_friendly(isolated_home: Path) -> None:
@@ -517,9 +518,19 @@ def test_model_add_vllm_refused_before_compose_up_leaves_the_config(
 
 
 def _start_vllm(machine: FakeSystem, cfg: config.Config) -> str:
-    """One Server-mode start of `cfg`; the `LEPIKA_VLLM_OFFLINE` its `compose up` read."""
+    """One Server-mode start of `cfg`; the `LEPIKA_VLLM_OFFLINE` its first `compose up`
+    read, which is what vLLM starts with before any recreate."""
+    read: list[str] = []
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        if not read:
+            read.append(stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"])
+        return call(cmd, env=env)
+
+    machine.call = recorded  # type: ignore[method-assign]
     ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
-    return stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"]
+    return read[0]
 
 
 def test_compose_hands_vllm_the_offline_switch() -> None:
@@ -577,23 +588,117 @@ def test_an_offline_vllm_that_never_answers_says_to_run_update(isolated_home: Pa
     assert stack_env.read_env(paths.stack_dir() / ".env")["LEPIKA_VLLM_OFFLINE"] == "1"
 
 
-def test_update_starts_vllm_online_then_the_next_up_is_offline(
+def _vllm_timeline(machine: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Each compose call and vLLM probe in order, with the offline switch .env held then."""
+    env_path = paths.stack_dir() / ".env"
+    seen: list[str] = []
+
+    def offline() -> str:
+        return stack_env.read_env(env_path).get("LEPIKA_VLLM_OFFLINE", "")
+
+    call = machine.call
+
+    def recorded(cmd: Any, *, env: Any = None) -> int:
+        tail = cmd[cmd.index("up") :] if "up" in cmd else cmd[-1:]
+        seen.append(f"{' '.join(tail)} [{offline()}]")
+        return call(cmd, env=env)
+
+    urls = machine.urls
+
+    def probed(request: Any) -> Any:
+        if request.full_url == "http://127.0.0.1:8000/health":
+            seen.append(f"wait [{offline()}]")
+        return urls(request)
+
+    monkeypatch.setattr(machine, "call", recorded)
+    machine.urls = probed
+    return seen
+
+
+def test_a_first_vllm_start_ends_with_the_container_created_offline(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`restart: unless-stopped` would bring an online container back online at every
+    boot; once the weights are in the volume it is recreated with the Hub off."""
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    seen = _vllm_timeline(machine, monkeypatch)
+    face = FakeUI()
+    said: list[str] = []
+    face.say = lambda text, **k: said.append(str(text))  # type: ignore[method-assign]
+    ServerBackend(sys=machine, ui=face).start(LINUX_NVIDIA, cfg)
+    assert seen == [
+        "up -d --remove-orphans --pull never [0]",
+        "wait [0]",
+        "up -d --pull never vllm [1]",
+        "wait [1]",
+    ]
+    assert said.count("Restarting vLLM offline, from the downloaded copy…") == 1
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_an_offline_vllm_start_is_not_recreated(
     isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
     config.save(cfg)
-    env_path = paths.stack_dir() / ".env"
     machine = _vllm_box(FakeResponse())
-    at_compose: list[tuple[str, str]] = []
-    call = machine.call
+    seen = _vllm_timeline(machine, monkeypatch)
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert seen == ["up -d --remove-orphans --pull never [1]", "wait [1]"]
 
-    def recorded(cmd: Any, *, env: Any = None) -> int:
-        step = "pull" if "pull" in cmd and "--pull" not in cmd else "up"
-        at_compose.append((step, stack_env.read_env(env_path).get("LEPIKA_VLLM_OFFLINE", "")))
-        return call(cmd, env=env)
 
-    monkeypatch.setattr(machine, "call", recorded)
+def test_update_ends_with_vllm_recreated_offline(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config.Config(mode="server", model=REPO, vllm_cached_model=REPO)
+    config.save(cfg)
+    machine = _vllm_box(FakeResponse())
+    seen = _vllm_timeline(machine, monkeypatch)
     ServerBackend(sys=machine, ui=FakeUI()).update(LINUX_NVIDIA, cfg)
-    assert at_compose == [("pull", "0"), ("up", "0")]
+    assert seen == [
+        "pull [0]",
+        "up -d --remove-orphans --pull never [0]",
+        "wait [0]",
+        "up -d --pull never vllm [1]",
+        "wait [1]",
+    ]
     assert config.load().vllm_cached_model == REPO
     assert _start_vllm(_vllm_box(FakeResponse()), config.load()) == "1"
+
+
+def test_a_vllm_that_fails_once_recreated_offline_says_to_run_update(
+    isolated_home: Path,
+) -> None:
+    cfg = config.Config(mode="server", model=REPO)
+    config.save(cfg)
+    # Answers the online wait, then never again.
+    vllm = [FakeResponse(), OSError("connection refused")]
+    with pytest.raises(FriendlyError) as exc:
+        ServerBackend(sys=_vllm_box(vllm), ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    assert "offline" in exc.value.problem
+    assert "lepika update" in exc.value.fix
+    # The weights were there when it answered: the next start stays offline.
+    assert config.load().vllm_cached_model == REPO
+
+
+def test_a_first_vllm_start_inside_expose_keeps_the_recorded_flag(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    """`expose` saves the config it loaded once the start returns; the flag that start
+    recorded is not undone by it."""
+    config.save(config.Config(mode="server", model=REPO))
+    monkeypatch.setattr(detect, "detect", lambda **k: LINUX_NVIDIA)
+    monkeypatch.setattr(system, "REAL", _vllm_box(FakeResponse()))
+    monkeypatch.setattr(server, "lan_ips", lambda **k: ["192.168.1.20"])
+    result = runner.invoke(cli.app, ["expose"])
+    assert result.exit_code == 0, result.output
+    saved = config.load()
+    assert saved.exposed is True
+    assert saved.vllm_cached_model == REPO
+
+
+def test_recording_the_cached_model_never_writes_a_default_config(isolated_home: Path) -> None:
+    config.record_vllm_cached(REPO)
+    assert not config.config_path().exists()

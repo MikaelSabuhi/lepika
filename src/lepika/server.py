@@ -329,17 +329,6 @@ def _services_using(base: list[str], images: list[str], *, sys: System) -> list[
     return using
 
 
-def _record_vllm_cached(cfg: Config) -> None:
-    """Note in config.toml that vLLM has served `cfg.model`, so its next start is offline.
-
-    Read and written back here rather than left to the caller: every caller has already
-    saved what it meant to by now, and only this one setting changes.
-    """
-    saved = config.load()
-    if saved.vllm_cached_model != cfg.model:
-        config.save(dataclasses.replace(saved, vllm_cached_model=cfg.model))
-
-
 class ServerBackend:
     """Server mode's lifecycle: the docker compose stack."""
 
@@ -432,24 +421,19 @@ class ServerBackend:
                 "vLLM is loading the model — the first time this downloads the full "
                 "weights; watch with `lepika logs`."
             )
-            try:
-                health.wait_for(
-                    lambda: health.vllm_up(VLLM_URL, sys=self.sys),
-                    _VLLM_READY_SECONDS,
-                    "vLLM",
-                    sys=self.sys,
-                )
-            except FriendlyError as exc:
-                if values["LEPIKA_VLLM_OFFLINE"] != "1":
-                    raise
-                # Never retried online here: whether to reach the Hub is the user's call.
-                raise FriendlyError(
-                    f"{exc.problem} It started offline, from the copy of the model it "
-                    "downloaded before.",
-                    "If that copy is gone (a removed Docker volume), `lepika update` starts "
-                    "vLLM online to fetch it again; `lepika logs` shows why it stopped.",
-                ) from exc
-            _record_vllm_cached(cfg)
+            offline = values["LEPIKA_VLLM_OFFLINE"] == "1"
+            self._wait_for_vllm(offline=offline)
+            # Answering means the weights are in the volume: from here on it runs offline.
+            config.record_vllm_cached(cfg.model)
+            if not offline:
+                # Recreated now, not at the next `lepika up`: `restart: unless-stopped`
+                # brings a container back as it was created, so one created online
+                # would ask the Hub again after every reboot.
+                stack_env.write_env(env_path, {"LEPIKA_VLLM_OFFLINE": "1"})
+                self.ui.say("Restarting vLLM offline, from the downloaded copy…")
+                if self.sys.call([*base, "up", "-d", "--pull", "never", "vllm"]) != 0:
+                    raise _compose_failed("up")
+                self._wait_for_vllm(offline=True)
         else:
             if cfg.engine_managed:
                 health.wait_for(
@@ -467,6 +451,26 @@ class ServerBackend:
             lambda: health.webui_up(cfg.webui_port, sys=self.sys), 180, "OpenWebUI", sys=self.sys
         )
         return health.webui_url(cfg.webui_port)
+
+    def _wait_for_vllm(self, *, offline: bool) -> None:
+        """Wait for vLLM to answer; one started offline that never does says the way back."""
+        try:
+            health.wait_for(
+                lambda: health.vllm_up(VLLM_URL, sys=self.sys),
+                _VLLM_READY_SECONDS,
+                "vLLM",
+                sys=self.sys,
+            )
+        except FriendlyError as exc:
+            if not offline:
+                raise
+            # Never retried online here: whether to reach the Hub is the user's call.
+            raise FriendlyError(
+                f"{exc.problem} It started offline, from the copy of the model it "
+                "downloaded before.",
+                "If that copy is gone (a removed Docker volume), `lepika update` starts "
+                "vLLM online to fetch it again; `lepika logs` shows why it stopped.",
+            ) from exc
 
     def stop(self, info: Machine, cfg: Config) -> bool:
         """`lepika down` in Server mode: stop and remove the containers; volumes stay.

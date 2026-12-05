@@ -741,7 +741,8 @@ def test_vllm_runs_the_hook_once_compose_up_succeeded_before_its_long_wait(
     # `compose up` and the stop of the inactive profiles have run; vLLM was not yet asked.
     assert machine.called[0][-5:] == ["up", "-d", "--remove-orphans", "--pull", "never"]
     assert at_hook == [(1, True, [_ENGINE])]
-    assert _probed(machine) == [_ENGINE, _VLLM, _UI]
+    # A first start: vLLM is waited for online, then again once recreated offline.
+    assert _probed(machine) == [_ENGINE, _VLLM, _VLLM, _UI]
     loading = next(i for i, line in enumerate(said) if "vLLM is loading" in line)
     assert said.index("hook") < loading
 

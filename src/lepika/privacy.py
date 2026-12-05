@@ -195,7 +195,8 @@ COMPOSE_LITERALS: Mapping[str, Mapping[str, str]] = MappingProxyType(
         ),
         "ollama": PROFILES["ollama"].force,
         # vLLM reports usage to its maintainers unless one of the first two is set
-        # (vllm/usage/usage_lib.py); the third is for huggingface_hub, which it downloads with.
+        # (vllm/envs.py:892-899 in v0.34.0, which vllm/usage/usage_lib.py reads); the
+        # third is for huggingface_hub, which it downloads with.
         "vllm": MappingProxyType(
             {"VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
         ),

@@ -34,6 +34,14 @@ yourself and chose to leave as it is still makes its own calls; see
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on |
 
+A network check names more hosts than the table, because most downloads are served
+from the host's CDN: Hugging Face's files from cas-bridge.xethub.hf.co (and
+cdn-lfs*.hf.co for older repos), GitHub release assets (Ollama's builds, its MLX
+bundle) from objects.githubusercontent.com or release-assets.githubusercontent.com,
+Homebrew's formula list from formulae.brew.sh and its bottles from ghcr.io and its
+download CDN, Ollama models from registry.ollama.ai and its download CDN, and Docker
+Hub's images from its download CDN.
+
 The curated model list ships with LePika; only `lepika update` refreshes it, from
 raw.githubusercontent.com. Before `lepika update` downloads Ollama again — the
 install script on Linux, LePika's own build on Windows — it asks which release is the
@@ -292,11 +300,13 @@ in.
 ### vLLM
 
 vLLM (Linux with NVIDIA) runs with `VLLM_NO_USAGE_STATS=1` and `DO_NOT_TRACK=1`, so
-it sends no usage stats (`vllm/usage/usage_lib.py:50` in vLLM v0.34.0), and `HF_HUB_DISABLE_TELEMETRY=1`
+it sends no usage stats (`vllm/envs.py:892-899` in vLLM v0.34.0), and `HF_HUB_DISABLE_TELEMETRY=1`
 for the huggingface_hub it downloads with. It goes online only to download your
 model: on its first start with that model, after a model switch, and on `lepika
 update`. As soon as it answers, LePika recreates it with `HF_HUB_OFFLINE=1`, from the
-copy in its volume, so it stays offline across reboots too; `vllm_cached_model` in
+copy in its volume, so it stays offline across reboots too. A first download that is
+interrupted (`lepika up` stopped, or the machine restarted) leaves vLLM online, with
+the token if the repo needed one, until the next `lepika up` finishes it; `vllm_cached_model` in
 `~/.lepika/config.toml` records which model that copy is. If that volume is gone (a
 `docker system prune --volumes`, say), `lepika up` says so instead of starting vLLM,
 and forgets the copy: the next `lepika up` or `lepika update` downloads it again.
@@ -304,7 +314,8 @@ and forgets the copy: the next `lepika up` or `lepika update` downloads it again
 It gets your Hugging Face token only for such an online start, and only when an
 anonymous check says the repo needs one (gated, private, or not visible without
 one); otherwise compose hands it an empty token. The offline restart drops the token
-too.
+too. With no token from LePika, vLLM uses one saved inside its cache volume, if
+someone ran `hf auth login` in the container.
 
 ### `lepika expose`
 

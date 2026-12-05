@@ -96,6 +96,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Detecting the machine no longer probes the local Ollama port, so `down`, `update`,
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;
   the context-length note on `lepika up` follows `engine_url`.
+- Going back to 0.2.0 works, with two things to know. It ignores the settings this
+  release adds to `~/.lepika/config.toml` (`ollama_cloud_declined`,
+  `vllm_cached_model`) and drops them when it next saves, so after upgrading again
+  LePika may ask once more about a reused Ollama's cloud calls, and vLLM goes online
+  once to check its model. And in Server mode it doesn't read the `LEPIKA_` names in
+  `~/.lepika/stack/.env`: image pins and the Hugging Face token there need setting
+  again under its own names (`OLLAMA_IMAGE`, `HF_TOKEN`…).
 - LePika restarts the Ollama and OpenWebUI it started, once, when its privacy settings
   change. On Windows, restart OpenWebUI yourself once after upgrading: `lepika down`,
   then `lepika up`.

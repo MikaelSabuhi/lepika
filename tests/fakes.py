@@ -85,6 +85,9 @@ class FakeResponse:
             raise self.fails
 
     def __enter__(self) -> FakeResponse:
+        # A route that answers every request with this one response serves each its own
+        # body, from the start, as a new response would.
+        self._read = 0
         return self
 
     def __exit__(self, *exc: object) -> None:

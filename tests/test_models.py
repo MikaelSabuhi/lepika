@@ -155,6 +155,32 @@ def test_refresh_failure_is_a_note_not_an_error(answer: Any) -> None:
     assert [m.ref for m in models.load_curated(sys=FakeSystem())] == ["cached:1b"]
 
 
+class _Endless(FakeResponse):
+    """A body that never ends; reading it whole would never return."""
+
+    def read(self, amt: int | None = None) -> bytes:
+        assert amt is not None, "the whole body was asked for"
+        return b"#" * amt
+
+
+def test_an_oversized_model_list_is_a_note_and_read_no_further() -> None:
+    _cache(_CACHED)
+    answer = _Endless()
+    step = models.refresh_curated(sys=_serving(answer))
+    assert (step.component, step.outcome) == ("Model list", "note")
+    assert "isn't one this LePika reads" in step.detail
+    assert answer.closed
+    assert [m.ref for m in models.load_curated(sys=FakeSystem())] == ["cached:1b"]
+
+
+def test_a_model_list_up_to_the_limit_is_read() -> None:
+    padded = _CACHED + "#" * (models._MAX_LIST_BYTES - len(_CACHED.encode()))
+    answer = FakeResponse(padded.encode("utf-8"))
+    step = models.refresh_curated(sys=_serving(answer))
+    assert step.outcome == "upgraded"
+    assert answer.closed
+
+
 def test_a_model_list_that_cant_be_saved_is_a_note_not_an_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

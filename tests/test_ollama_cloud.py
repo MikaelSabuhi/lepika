@@ -529,6 +529,19 @@ def test_a_missing_service_file_is_created_through_sudo() -> None:
     assert json.loads(content) == {"disable_ollama_cloud": True}
 
 
+def test_another_files_absence_is_not_the_service_files() -> None:
+    """A warning about some other path, and then a `cat` that failed for its own reason:
+    the file may hold settings, so it is never written over."""
+    fake = spy(**systemd_active(), codes={"sudo cat": 1})
+    fake.stderr["sudo cat"] = (
+        "sudo: unable to open /etc/sudoers.d/extra: No such file or directory\n"
+        f"cat: {service_json()}: Permission denied\n"
+    )
+    ollama_cloud.offer(info(), saved_config(), sys=fake, ui=FakeUI(confirms=[True]))
+    assert fake.installed == []
+    assert not any("install" in c for c in fake.called)
+
+
 def test_the_service_file_is_read_in_the_c_locale() -> None:
     """`cat`'s "No such file or directory" is matched as text: never a translation of it.
     The environment is otherwise the default one, with no tokens in it."""

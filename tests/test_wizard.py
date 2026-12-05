@@ -56,6 +56,16 @@ def test_choose_model_by_number_picks_fitting_curated() -> None:
     assert ref.kind == "ollama"
 
 
+def test_choose_model_reads_the_list_without_a_request() -> None:
+    """The wizard offers the list LePika has; fetching it is `lepika update`'s job."""
+    machine = FakeSystem()  # no URL is answered: a request raises `UnansweredURL`
+    ref = wizard.choose_model(
+        INFO, config.Config(), ui=FakeUI(reader=lambda *a, **k: "1"), sys=machine
+    )
+    assert ref.raw
+    assert machine.requested == []
+
+
 def _offline(request: Any, timeout: float = 0) -> Any:
     raise OSError("no network")
 

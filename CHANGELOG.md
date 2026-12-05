@@ -90,6 +90,7 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The setup wizard no longer fetches the model list; `lepika update` refreshes it.
 - The wizard's mode question also accepts `express` or `server` by name.
 - Detecting the machine no longer probes the local Ollama port, so `down`, `update`,
   `doctor`, `model add`/`import`, `connect` and `expose` each make one request fewer;

@@ -87,7 +87,7 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika status` | Mode, engine, UI, and default model at a glance |
 | `lepika doctor` | Diagnose the setup; every ✗ has a one-line fix |
 | `lepika logs` | Tail LePika's logs (`--lines`, default 50) |
-| `lepika update` | Upgrade the engine and OpenWebUI, and fetch the models its document uploads and voice input use — chats kept |
+| `lepika update` | Upgrade the engine and OpenWebUI, fetch the models its document uploads and voice input use, and refresh the curated model list — chats kept |
 | `lepika model add [ref]` | Download a model and make it the default (no ref → browse; an `hf.co/…` GGUF repo without `:TAG` → pick the quantization that fits) |
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |

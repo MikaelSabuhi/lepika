@@ -7,7 +7,7 @@ import pytest
 from fakes import Backends, FakeBackend, FakeSystem, FakeUI
 from typer.testing import CliRunner
 
-from lepika import cli, config, detect, health, paths, server
+from lepika import cli, config, detect, health, models, paths, server
 from lepika.server import ServerBackend
 
 runner = CliRunner()
@@ -25,7 +25,12 @@ def server_mode(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> Calls:
     """A configured Server-mode machine where every Express entry point is a failure."""
     calls = Calls()
     config.save(config.Config(mode="server", model="qwen3:8b"))
-    machine, face = FakeSystem(which={"docker": "/usr/bin/docker"}), FakeUI()
+    # `update` ends by fetching the curated list in this mode too.
+    published = {
+        models.CURATED_MODELS_URL: fakes.FakeResponse(models._bundled_models_text().encode())
+    }
+    machine = FakeSystem(which={"docker": "/usr/bin/docker"}, urls=fakes.routes(published))
+    face = FakeUI()
     docker_stack = FakeBackend(
         on_start=lambda info, cfg, **k: calls.append("start") or "http://localhost:3000",
         on_stop=lambda info, cfg, **k: calls.append("stop") or True,
@@ -54,7 +59,9 @@ def test_down_status_logs_update_use_server_backend(
     server_mode: Calls, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert runner.invoke(cli.app, ["down"], obj=server_mode.deps).exit_code == 0
-    assert runner.invoke(cli.app, ["update"], obj=server_mode.deps).exit_code == 0
+    updated = runner.invoke(cli.app, ["update"], obj=server_mode.deps)
+    assert updated.exit_code == 0
+    assert "✓ Model list: up to date" in updated.output
     assert server_mode == ["stop", "update"]
     assert "ready" in runner.invoke(cli.app, ["logs"], obj=server_mode.deps).output
     monkeypatch.setattr(health, "api_up", lambda url, **k: True)

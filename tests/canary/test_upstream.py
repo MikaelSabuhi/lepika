@@ -49,7 +49,7 @@ def _no_stored_token(tmp_path: Path) -> System:
 
 
 def test_pull_of_the_smallest_curated_model_succeeds() -> None:
-    curated = models.load_curated(fetch_remote=False, sys=system.REAL)
+    curated = models.load_curated(sys=system.REAL)
     smallest = min(curated, key=lambda m: m.min_ram_gb)
     engine.pull_model(OLLAMA_URL, models.parse_model_ref(smallest.ref), sys=system.REAL, ui=ui.REAL)
     installed = [name for name, _size in engine.list_models(OLLAMA_URL, sys=system.REAL)]

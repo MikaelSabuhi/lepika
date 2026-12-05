@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, routes
 
-from lepika import models
+from lepika import log, models, paths
 from lepika.errors import FriendlyError
 
 
@@ -43,38 +43,29 @@ def test_a_model_ref_with_a_control_character_is_refused() -> None:
     assert "qwen3:8b" in excinfo.value.fix
 
 
-def test_load_curated_falls_back_to_bundled_on_network_error(isolated_home: Any) -> None:
-    boom = FakeSystem(urls=routes({models.CURATED_MODELS_URL: OSError("no network")}))
-    curated = models.load_curated(sys=boom)
-    assert len(curated) >= 5
-    assert all(m.min_ram_gb > 0 for m in curated)
-
-
-def test_load_curated_skips_network_when_disabled() -> None:
-    # No URL is answered: a request would raise past the fallback's broad except.
-    curated = models.load_curated(fetch_remote=False, sys=FakeSystem())
-    assert curated
-
-
-def _serving(text: str) -> FakeSystem:
-    """A system that serves `text` as the remote models.toml."""
-    return FakeSystem(urls=routes({models.CURATED_MODELS_URL: FakeResponse(text.encode("utf-8"))}))
-
-
-def test_load_curated_falls_back_to_bundled_on_invalid_remote_toml() -> None:
-    curated = models.load_curated(sys=_serving("this is [not valid toml"))
-    assert len(curated) >= 5
+def test_load_curated_makes_no_request() -> None:
+    """The wizard reads the list LePika has: only `lepika update` asks the network."""
+    machine = FakeSystem()  # no URL is answered: a request raises `UnansweredURL`
+    curated = models.load_curated(sys=machine)
     assert any(m.ref == "qwen3:8b" for m in curated)
+    assert machine.requested == []
 
 
-def test_load_curated_falls_back_to_bundled_when_remote_has_no_models() -> None:
-    curated = models.load_curated(sys=_serving("schema = 1\n"))
-    assert len(curated) >= 5
-    assert any(m.ref == "qwen3:8b" for m in curated)
+_CACHED = 'schema = 1\n[[models]]\nname = "Cached"\nref = "cached:1b"\nmin_ram_gb = 4\n'
 
 
-def test_load_curated_ignores_unknown_keys_in_remote_entries() -> None:
-    remote = (
+def _cache(text: str) -> None:
+    (paths.lepika_home() / "models.toml").write_text(text, encoding="utf-8")
+
+
+def test_load_curated_prefers_valid_cache() -> None:
+    _cache(_CACHED)
+    curated = models.load_curated(sys=FakeSystem())
+    assert curated == [models.CuratedModel(name="Cached", ref="cached:1b", min_ram_gb=4)]
+
+
+def test_cached_list_from_a_newer_lepika_drops_unknown_keys() -> None:
+    _cache(
         "schema = 1\n"
         "\n"
         "[[models]]\n"
@@ -85,7 +76,7 @@ def test_load_curated_ignores_unknown_keys_in_remote_entries() -> None:
         "context_window = 128000\n"
         'tags = ["experimental"]\n'
     )
-    curated = models.load_curated(sys=_serving(remote))
+    curated = models.load_curated(sys=FakeSystem())
     assert curated == [
         models.CuratedModel(
             name="Future model", ref="future:1b", min_ram_gb=4, notes="from the future"
@@ -93,57 +84,81 @@ def test_load_curated_ignores_unknown_keys_in_remote_entries() -> None:
     ]
 
 
-def test_load_curated_skips_remote_entries_missing_required_fields() -> None:
-    remote = (
-        "schema = 1\n"
-        "[[models]]\n"
-        'name = "Good"\n'
-        'ref = "good:1b"\n'
-        "min_ram_gb = 4\n"
-        "\n"
-        "[[models]]\n"
-        'name = "Broken — no ref"\n'
-        "min_ram_gb = 8\n"
-    )
-    curated = models.load_curated(sys=_serving(remote))
-    assert [m.ref for m in curated] == ["good:1b"]
+_GOOD = 'name = "Good"\nref = "good:1b"\nmin_ram_gb = 4\n'
+_GOOD_THEN = f"schema = 1\n[[models]]\n{_GOOD}\n[[models]]\n"
+
+# Each is a list this LePika must not offer: one bad entry rejects the whole file, so a
+# half-read list never stands in for the bundled one.
+_CORRUPT = {
+    "invalid toml": "this is [not valid toml",
+    "no models": "schema = 1\n",
+    "empty models": "schema = 1\nmodels = []\n",
+    "another schema": "schema = 2\n[[models]]\n" + _GOOD,
+    "no schema": "[[models]]\n" + _GOOD,
+    "models not a list": 'schema = 1\nmodels = "qwen3:8b"\n',
+    "missing ref": _GOOD_THEN + 'name = "No ref"\nmin_ram_gb = 8\n',
+    # A plausible TOML typo constructs fine and then raises deep inside `fitting`.
+    "quoted number": _GOOD_THEN + 'name = "Q"\nref = "q:8b"\nmin_ram_gb = "8"\n',
+    "boolean ram": 'schema = 1\n[[models]]\nname = "B"\nref = "b:1b"\nmin_ram_gb = true\n',
+    "number name": 'schema = 1\n[[models]]\nname = 42\nref = "n:1b"\nmin_ram_gb = 4\n',
+    "number notes": f"schema = 1\n[[models]]\n{_GOOD}notes = 5\n",
+    "not utf-8": "schema = 1\n# \udcff\n",
+}
 
 
-def test_load_curated_skips_remote_entries_with_wrong_field_types() -> None:
-    """A plausible TOML typo (quoted number) must not reach `fitting` and crash there."""
-    remote = (
-        "schema = 1\n"
-        "[[models]]\n"
-        'name = "Good"\n'
-        'ref = "good:1b"\n'
-        "min_ram_gb = 4\n"
-        "\n"
-        "[[models]]\n"
-        'name = "Quoted number"\n'
-        'ref = "typo:8b"\n'
-        'min_ram_gb = "8"\n'
-        "\n"
-        "[[models]]\n"
-        "name = 42\n"
-        'ref = "notaname:1b"\n'
-        "min_ram_gb = 4\n"
-        "\n"
-        "[[models]]\n"
-        'name = "Boolean ram"\n'
-        'ref = "bool:1b"\n'
-        "min_ram_gb = true\n"
-    )
-    curated = models.load_curated(sys=_serving(remote))
-    assert [m.ref for m in curated] == ["good:1b"]
-    assert models.fitting(curated, ram_gb=16.0) == curated
-
-
-@pytest.mark.parametrize("header", ["schema = 2\n", ""])
-def test_remote_list_with_another_schema_falls_back_to_bundled(header: str) -> None:
-    remote = header + '[[models]]\nname = "Other"\nref = "other:1b"\nmin_ram_gb = 4\n'
-    curated = models.load_curated(sys=_serving(remote))
-    assert all(m.ref != "other:1b" for m in curated)
+@pytest.mark.parametrize("text", list(_CORRUPT.values()), ids=list(_CORRUPT))
+def test_load_curated_ignores_corrupt_cache(text: str) -> None:
+    (paths.lepika_home() / "models.toml").write_bytes(text.encode("utf-8", "surrogateescape"))
+    curated = models.load_curated(sys=FakeSystem())
     assert any(m.ref == "qwen3:8b" for m in curated)
+    assert all(m.ref not in ("good:1b", "cached:1b") for m in curated)
+    logged = (paths.logs_dir() / log.LOG_FILE).read_text(encoding="utf-8")
+    assert logged.count("models.cache_ignored") == 1
+
+
+def _serving(answer: Any) -> FakeSystem:
+    """A system whose request for the published models.toml gets `answer`."""
+    if isinstance(answer, str):
+        answer = FakeResponse(answer.encode("utf-8"))
+    return FakeSystem(urls=routes({models.CURATED_MODELS_URL: answer}))
+
+
+def test_refresh_saves_a_changed_list_for_the_wizard() -> None:
+    step = models.refresh_curated(sys=_serving(_CACHED))
+    assert step.component == "Model list"
+    assert step.outcome == "upgraded"
+    assert models.load_curated(sys=FakeSystem()) == [
+        models.CuratedModel(name="Cached", ref="cached:1b", min_ram_gb=4)
+    ]
+
+
+def test_refresh_of_an_unchanged_list_is_current() -> None:
+    bundled = models._bundled_models_text()
+    step = models.refresh_curated(sys=_serving(bundled))
+    assert (step.component, step.outcome) == ("Model list", "current")
+    assert not (paths.home_path() / "models.toml").exists()
+    _cache(_CACHED)
+    assert models.refresh_curated(sys=_serving(_CACHED)).outcome == "current"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [OSError("no network"), "this is [not valid toml", "schema = 1\n", "schema = 2\n"],
+    ids=["offline", "invalid toml", "no models", "another schema"],
+)
+def test_refresh_failure_is_a_note_not_an_error(answer: Any) -> None:
+    _cache(_CACHED)
+    step = models.refresh_curated(sys=_serving(answer))
+    assert (step.component, step.outcome) == ("Model list", "note")
+    assert step.detail and "\n" not in step.detail
+    # The list LePika already had is still the one offered.
+    assert [m.ref for m in models.load_curated(sys=FakeSystem())] == ["cached:1b"]
+
+
+def test_refresh_asks_only_the_published_list() -> None:
+    machine = _serving(_CACHED)
+    models.refresh_curated(sys=machine)
+    assert [r.full_url for r in machine.requested] == [models.CURATED_MODELS_URL]
 
 
 def test_bundled_list_declares_the_supported_schema() -> None:

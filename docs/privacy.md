@@ -6,6 +6,9 @@ you `lepika connect` to. What does reach the internet is a download you started 
 model, an install, an update — and this page lists each one, and every setting
 LePika forces to keep the rest at home.
 
+The curated model list ships with LePika; only `lepika update` refreshes it, from
+raw.githubusercontent.com.
+
 Every process LePika starts takes its environment from one table,
 [`src/lepika/privacy.py`](https://github.com/MikaelSabuhi/lepika/blob/main/src/lepika/privacy.py).
 This page explains that table. It covers Express mode's Ollama and OpenWebUI for now.

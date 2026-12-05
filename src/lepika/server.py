@@ -136,9 +136,7 @@ def env_values(cfg: Config, existing: dict[str, str], environ: Mapping[str, str]
     # own key. Without an engine key it sets a header nobody reads: the Caddyfile line
     # is always there, and an empty `Bearer ` would be a credential of a sort.
     upstream_auth = (
-        ("Authorization", f"Bearer {cfg.engine_key}")
-        if cfg.engine_key
-        else ("X-Lepika-Unused", "-")
+        ("Authorization", f"Bearer {cfg.engine_key}") if cfg.engine_key else stack_env.UNUSED_AUTH
     )
     # `LEPIKA_HF_TOKEN` is the user's copy, kept above; this is the one compose hands
     # vLLM, and only while it downloads a repo that refused an anonymous request.
@@ -550,7 +548,12 @@ class ServerBackend:
             # minutes looks like a hang. No services named pulls the active set.
             services = _services_using(base, missing, sys=self.sys)
             if self.sys.call([*base, "pull", *services]) != 0:
-                raise _compose_failed("pull")
+                # The registry is all a missing image can come from: offline, or one it
+                # refused. Compose has already printed which, above this line.
+                raise FriendlyError(
+                    "Docker couldn't download images it needs.",
+                    "Connect to the internet and run `lepika up` again.",
+                )
         if self.sys.call([*base, "up", "-d", "--remove-orphans", "--pull", "never"]) != 0:
             raise _compose_failed("up")
         # Compose does not stop services whose profile just went inactive; we do —

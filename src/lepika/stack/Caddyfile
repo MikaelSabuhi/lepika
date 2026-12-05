@@ -11,14 +11,16 @@
 		# `header_up -Authorization` would also remove the engine's key set below.
 		request_header -Authorization
 		reverse_proxy {$LEPIKA_UPSTREAM} {
-			# The engine learns nothing about who asked, or under which address.
+			# The engine never sees LePika's key or the client's forwarded address.
 			header_up -X-Forwarded-For
 			header_up -X-Forwarded-Host
 			header_up -X-Forwarded-Proto
 			# The engine's own key, or a harmless placeholder when it has none. Quoted:
 			# environment values are substituted before the line is split into tokens,
-			# and `Bearer <key>` has a space in it.
-			header_up {$LEPIKA_UPSTREAM_AUTH_HEADER} "{$LEPIKA_UPSTREAM_AUTH}"
+			# and `Bearer <key>` has a space in it. The defaults are that placeholder,
+			# for a container created before these variables existed: this file is
+			# rewritten on every run, the container's environment only by `lepika up`.
+			header_up {$LEPIKA_UPSTREAM_AUTH_HEADER:X-Lepika-Unused} "{$LEPIKA_UPSTREAM_AUTH:-}"
 		}
 	}
 	handle {

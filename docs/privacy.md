@@ -85,7 +85,7 @@ else the process gets, so a value in your shell never overrides them.
 | Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
-| docker compose | Removes every `LEPIKA_*` variable of your shell | Compose would let it override the stack's `.env` | — |
+| docker compose | Removes every `LEPIKA_*` and `COMPOSE_*` variable of your shell | Compose would let it override the stack's `.env`, or run the stack under another project name, file or profile list | — |
 | The containers (Server) | The same settings, fixed in `compose.yml` ([below](#server-mode)) | Neither your shell nor `.env` can change them | — |
 
 When these settings change in a new LePika, the next `lepika up` restarts the Ollama
@@ -274,7 +274,8 @@ off. They are listed so nothing surprises you:
 The stack's privacy settings are quoted values in `~/.lepika/stack/compose.yml`, which
 LePika rewrites on every run, so neither your shell nor `.env` can change them. Every
 name `compose.yml` fills in from `.env` starts with `LEPIKA_`, and compose runs
-without your shell's `LEPIKA_*` variables, so only `.env` fills them in.
+without your shell's `LEPIKA_*` and `COMPOSE_*` variables, so only `.env` fills them
+in.
 
 - **OpenWebUI** gets every setting in the tables [above](#openwebui). The one
   exception is `ENABLE_OPENAI_API`: it is on only while vLLM serves your model, and

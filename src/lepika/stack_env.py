@@ -9,6 +9,21 @@ from lepika import fsio, log
 
 ENV_FILE = ".env"
 
+# What Caddy sends the engine in place of an engine key when there is none: a header
+# nobody reads, so the Caddyfile line is always there and never an empty `Bearer `.
+UNUSED_AUTH = ("X-Lepika-Unused", "-")
+
+# Names compose.yml reads that LePika 0.2.0 never wrote, each with a value that turns
+# nothing on: until the next `lepika up` writes the real ones, compose would warn that
+# each is not set and hand the container an empty value.
+_ADDED = {
+    "LEPIKA_VLLM_OFFLINE": "0",
+    # B105: an empty placeholder, not a credential.
+    "LEPIKA_VLLM_HF_TOKEN": "",  # nosec B105
+    "LEPIKA_UPSTREAM_AUTH_HEADER": UNUSED_AUTH[0],
+    "LEPIKA_UPSTREAM_AUTH": UNUSED_AUTH[1],
+}
+
 # The names compose.yml interpolated before they took the LEPIKA_ prefix, which keeps a
 # shell variable of the same name from overriding this file.
 _UNPREFIXED = frozenset(
@@ -47,15 +62,20 @@ def _migrated(values: dict[str, str]) -> dict[str, str]:
 
 
 def migrate(path: Path) -> None:
-    """Rewrite an older file under the new names, on disk; a current or missing one is
-    left untouched.
+    """Rewrite an older file under the new names, on disk, with the names it never had
+    (`_ADDED`) filled in; a current or missing one is left untouched.
 
     compose reads the file itself, so the names must have moved before its first call:
     under the old ones every `${LEPIKA_*}` is empty and compose refuses the project.
     """
-    if _UNPREFIXED.isdisjoint(_parse(path)):
+    if not path.exists():
         return
-    write_env(path, {})
+    found = _parse(path)
+    present = _migrated(found)
+    absent = {k: v for k, v in _ADDED.items() if k not in present}
+    if _UNPREFIXED.isdisjoint(found) and not absent:
+        return
+    write_env(path, absent)
 
 
 def _parse(path: Path) -> dict[str, str]:
@@ -96,7 +116,8 @@ def _unescape(text: str) -> str:
 def _quote(value: str) -> str:
     """Single quotes keep JSON and `$` literal — but they cannot hold a `'`.
 
-    A value containing one (an API key from `lepika connect --key`) is written
+    A value containing one (a token typed at a prompt, an engine key saved before
+    `lepika connect` refused quotes in one, or a value of the user's own) is written
     double-quoted instead, with the escapes compose's .env parser expects — `$`
     included, because compose interpolates `$VAR` inside double quotes.
     """

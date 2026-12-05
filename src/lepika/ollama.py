@@ -173,10 +173,17 @@ def start_ollama(context_length: int = DEFAULT_CONTEXT_LENGTH, *, sys: System) -
     # context length, and `lepika down` leaves this one running, so the next `up`
     # can only tell a changed setting from this record.
     _context_record().write_text(env["OLLAMA_CONTEXT_LENGTH"])
+    # Likewise its privacy settings: an engine started before they changed keeps the
+    # old environment for as long as it runs.
+    _privacy_record().write_text(privacy.fingerprint("ollama"))
 
 
 def _context_record() -> Path:
     return lepika_home() / "ollama.context"
+
+
+def _privacy_record() -> Path:
+    return lepika_home() / "ollama.privacy"
 
 
 def _is_ollama_process(pid: int, os_name: str, *, sys: System) -> bool:
@@ -254,29 +261,44 @@ def ensure_ollama(
     context_length: int,
     url: str = DEFAULT_ENGINE_URL,
     sys: System,
-) -> None:
-    """Install Ollama if it is missing, and have an engine answering on `url`."""
+) -> bool:
+    """Install Ollama if it is missing, and have an engine answering on `url`.
+
+    True when an engine of ours was restarted because its privacy settings changed,
+    so the caller can say why the engine went away for a moment.
+    """
 
     def answering() -> bool:
         return health.api_up(url, sys=sys)
 
     if sys.which("ollama") is None:
         install_ollama(info, sys=sys)
+    for_privacy = False
     if answering():
         # Only an engine we started is ours to restart; any other keeps its own
         # setting and `context_note` says where it lives. A missing record is an
-        # engine from before LePika set one at all: Ollama's 4096, not the config.
+        # engine from before LePika set one at all: Ollama's 4096, not the config,
+        # and none of the privacy settings.
         wanted = ollama_env(context_length, sys.environ)["OLLAMA_CONTEXT_LENGTH"]
-        if not _ours(info.os, sys=sys) or _launched_context() == wanted:
-            return
-        log.get_logger().info("engine.restart", reason="context_length", wanted=wanted)
+        for_privacy = _launched_privacy() != privacy.fingerprint("ollama")
+        stale = for_privacy or _launched_context() != wanted
+        if not stale or not _ours(info.os, sys=sys):
+            return False
+        reason = "privacy" if for_privacy else "context_length"
+        log.get_logger().info("engine.restart", reason=reason, wanted=wanted)
         stop_ollama(info.os, url, rerun="lepika up", sys=sys)
     start_ollama(context_length=context_length, sys=sys)
     health.wait_for(answering, 30, "Ollama API", sys=sys)
+    return for_privacy
 
 
 def _launched_context() -> str | None:
     record = _context_record()
+    return record.read_text().strip() if record.exists() else None
+
+
+def _launched_privacy() -> str | None:
+    record = _privacy_record()
     return record.read_text().strip() if record.exists() else None
 
 

@@ -8,10 +8,10 @@ import secrets
 from itertools import pairwise
 from pathlib import Path
 
-from lepika import fsio, health, pids, ports, privacy
+from lepika import fsio, health, log, pids, ports, privacy
 from lepika.config import Config, config_path
 from lepika.errors import CommandNotFound, FriendlyError
-from lepika.paths import logs_dir, openwebui_data_dir
+from lepika.paths import lepika_home, logs_dir, openwebui_data_dir
 from lepika.system import System
 
 # The interpreter OpenWebUI is installed on AND run on — both, or `uv tool run`
@@ -98,7 +98,30 @@ def start_openwebui(port: int, engine_url: str, engine_key: str = "", *, sys: Sy
             "Install uv: https://docs.astral.sh/uv/getting-started/installation/",
         ) from exc
     pids.record("openwebui", pid)
+    # What it was started with: `lepika down` may never run between upgrades, and a
+    # healthy UI is otherwise left alone, so the next `up` can only tell a UI started
+    # under older privacy settings from this record.
+    _privacy_record().write_text(privacy.fingerprint("openwebui"))
     return pid
+
+
+def _privacy_record() -> Path:
+    return lepika_home() / "openwebui.privacy"
+
+
+def _stale_and_ours(os_name: str, *, sys: System) -> bool:
+    """Is the running UI one LePika started under privacy settings that have changed?
+
+    The record is read first, so a current UI costs no process-table read. A missing
+    record is a UI from before LePika kept one: started without these settings at all.
+    """
+    record = _privacy_record()
+    launched = record.read_text().strip() if record.exists() else None
+    if launched == privacy.fingerprint("openwebui"):
+        return False
+    pid = pids.recorded("openwebui")
+    # A UI nothing recorded, or a pid that is no OpenWebUI, was never ours to restart.
+    return pid is not None and _is_webui_process(pid, os_name, sys=sys)
 
 
 def _is_webui_process(pid: int, os_name: str, *, sys: System) -> bool:
@@ -204,11 +227,20 @@ def stop_openwebui(os_name: str, port: int | None = None, *, sys: System) -> boo
     return stopped
 
 
-def ensure_openwebui(cfg: Config, *, sys: System) -> None:
+def ensure_openwebui(cfg: Config, *, os_name: str, sys: System) -> bool:
+    """Have OpenWebUI answering on `cfg.webui_port`.
+
+    True when a UI of ours was restarted because its privacy settings changed, so the
+    caller can say why the UI went away for a moment.
+    """
     # Probe first: an already-healthy OpenWebUI must cost nothing — no resolver
     # round-trip, and `lepika` keeps working offline.
     if health.webui_up(cfg.webui_port, sys=sys):
-        return
+        if not _stale_and_ours(os_name, sys=sys):
+            return False
+        log.get_logger().info("webui.restart", reason="privacy")
+        restart_openwebui(cfg, os_name, sys=sys)
+        return True
     # The port is not answering /health, but something else may still own it.
     # Caught here it is one clear sentence; caught later it is a 180s wait that
     # ends in "OpenWebUI did not become ready".
@@ -220,6 +252,7 @@ def ensure_openwebui(cfg: Config, *, sys: System) -> None:
     install_openwebui(sys=sys)
     start_openwebui(cfg.webui_port, cfg.engine_url, engine_key=cfg.engine_key, sys=sys)
     health.wait_for(lambda: health.webui_up(cfg.webui_port, sys=sys), 180, "OpenWebUI", sys=sys)
+    return False
 
 
 def wait_until_down(port: int, attempts: int = 30, *, sys: System) -> None:
@@ -245,7 +278,8 @@ def restart_openwebui(cfg: Config, os_name: str, *, sys: System) -> None:
     """Stop OpenWebUI, wait for it to really be gone, then start it again."""
     stop_openwebui(os_name, port=cfg.webui_port, sys=sys)
     wait_until_down(cfg.webui_port, sys=sys)
-    ensure_openwebui(cfg, sys=sys)
+    # The old UI is gone, so this starts a new one rather than restarting again.
+    ensure_openwebui(cfg, os_name=os_name, sys=sys)
 
 
 def openwebui_version(*, sys: System) -> str | None:

@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, routes
 
-from lepika import health, log, ollama, openwebui, paths, ports, system
+from lepika import health, log, ollama, openwebui, paths, ports, privacy, system
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -233,6 +233,35 @@ def test_start_stack_logs_nothing_when_the_engine_pre_flight_refuses(
     with pytest.raises(FriendlyError):
         ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, Config())
     assert "stack.up" not in _log_events()
+
+
+@pytest.mark.parametrize("restarted", [True, False])
+def test_start_says_when_a_child_restarted_for_privacy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], restarted: bool
+) -> None:
+    """A restart unloads every model and drops the open page for a moment: say why."""
+    info = Machine("linux", "x86_64", "none", 16.0)
+    monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: restarted)
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: restarted)
+    ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, Config())
+    out = capsys.readouterr().out
+    said = [line for line in out.splitlines() if "privacy settings" in line]
+    if restarted:
+        assert said == [
+            "Restarting Ollama to apply privacy settings.",
+            "Restarting OpenWebUI to apply privacy settings.",
+        ]
+    else:
+        assert said == []
+
+
+def test_ensure_engine_says_when_ollama_restarted_for_privacy(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    info = Machine("linux", "x86_64", "none", 16.0)
+    monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: True)
+    ExpressBackend(sys=FakeSystem(), ui=FakeUI()).ensure_engine(info, Config())
+    assert "Restarting Ollama to apply privacy settings." in capsys.readouterr().out
 
 
 def test_stop_writes_a_stack_down_line(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -509,7 +538,7 @@ def test_restart_openwebui_waits_for_the_old_server_to_die_before_starting(
             return FakeResponse()
         raise OSError("connection refused")
 
-    openwebui.restart_openwebui(Config(), "linux", sys=Recorded(events, urls=up))
+    openwebui.restart_openwebui(Config(), os_name="linux", sys=Recorded(events, urls=up))
     kinds = _kinds(events)
     assert "kill" in kinds
     # 4 lingering "yes" answers had to be outwaited, not believed: the staleness
@@ -525,9 +554,80 @@ def test_restart_openwebui_raises_when_the_old_server_never_dies(
     paths.pid_file("openwebui").write_text("4242")
     sys = answering(True, port=3210)
     with pytest.raises(FriendlyError) as exc:
-        openwebui.restart_openwebui(Config(webui_port=3210), "linux", sys=sys)
+        openwebui.restart_openwebui(Config(webui_port=3210), os_name="linux", sys=sys)
     assert "3210" in exc.value.problem or "3210" in exc.value.fix
     # Never a second server next to the one that would not die.
+    assert sys.spawned == []
+
+
+class OurWebUI(Recorded):
+    """An OpenWebUI LePika started: healthy until signalled, healthy again once started."""
+
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(
+            events,
+            urls=self._health,
+            stdout={"ps -o args= -p 4242": _ps_line(4242, 3000)},
+        )
+        self.up = True
+
+    def _health(self, request: urllib.request.Request) -> Response:
+        assert request.full_url == _HEALTH
+        if not self.up:
+            raise OSError("connection refused")
+        return FakeResponse()
+
+    def signal(self, pid: int, sig: int) -> None:
+        super().signal(pid, sig)
+        self.up = False
+
+    def spawn(self, cmd: Sequence[str], *, env: Mapping[str, str], log: Path) -> int:
+        self.up = True
+        return super().spawn(cmd, env=env, log=log)
+
+
+def test_start_openwebui_records_the_privacy_fingerprint(isolated_home: Path) -> None:
+    openwebui.start_openwebui(3000, "http://127.0.0.1:11434", sys=FakeSystem())
+    record = paths.lepika_home() / "openwebui.privacy"
+    assert record.read_text() == privacy.fingerprint("openwebui")
+
+
+@pytest.mark.parametrize("recorded", [None, "0123456789abcdef"])
+def test_owned_webui_restarted_once_on_new_fingerprint(
+    isolated_home: Path, recorded: str | None
+) -> None:
+    """A UI LePika started before its privacy settings changed keeps the old
+    environment until it restarts, and a healthy UI is otherwise left alone."""
+    paths.pid_file("openwebui").write_text("4242")
+    if recorded is not None:
+        (paths.lepika_home() / "openwebui.privacy").write_text(recorded)
+    events: list[str] = []
+    sys = OurWebUI(events)
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is True
+    assert [pid for pid, _ in sys.signals] == [4242]
+    assert len(sys.spawned) == 1
+    assert [e for e in _log_events() if e == "webui.restart"] == ["webui.restart"]
+    # Once: the UI it started carries the current fingerprint.
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert [pid for pid, _ in sys.signals] == [4242]
+    assert len(sys.spawned) == 1
+
+
+def test_adopted_webui_never_restarted(isolated_home: Path) -> None:
+    """No pid file: a UI someone else started is healthy and left exactly as it is."""
+    events: list[str] = []
+    sys = OurWebUI(events)
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert sys.signals == []
+    assert sys.spawned == []
+
+
+def test_webui_with_a_recycled_pid_is_never_restarted(isolated_home: Path) -> None:
+    """A pid file that names some other process is no licence to signal it (rule 7)."""
+    paths.pid_file("openwebui").write_text("4242")
+    sys = answering(True, stdout={"ps -o args= -p 4242": "/usr/bin/python3 other.py\n"})
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert sys.signals == []
     assert sys.spawned == []
 
 
@@ -587,7 +687,7 @@ def test_ensure_openwebui_rejects_a_port_another_app_holds(isolated_home: Path) 
     """A busy port must be named, not hidden behind a 180s 'did not become ready'."""
     sys = answering(False, port=3210, bindable=False)
     with pytest.raises(FriendlyError) as exc:
-        openwebui.ensure_openwebui(Config(webui_port=3210), sys=sys)
+        openwebui.ensure_openwebui(Config(webui_port=3210), os_name="linux", sys=sys)
     assert "3210" in exc.value.problem
     assert "webui_port" in exc.value.fix
     # Neither installed nor started when the port is taken.
@@ -598,7 +698,7 @@ def test_ensure_openwebui_rejects_a_port_another_app_holds(isolated_home: Path) 
 def test_ensure_openwebui_noop_when_healthy(isolated_home: Path) -> None:
     """A healthy OpenWebUI must cost nothing: no install round-trip, no start."""
     sys = answering(True)
-    openwebui.ensure_openwebui(Config(), sys=sys)
+    openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys)
     assert sys.ran == []
     assert sys.spawned == []
 
@@ -614,7 +714,7 @@ def test_ensure_openwebui_installs_then_starts_then_waits(isolated_home: Path) -
             return FakeResponse()
         raise OSError("connection refused")
 
-    openwebui.ensure_openwebui(Config(), sys=Recorded(events, urls=up))
+    openwebui.ensure_openwebui(Config(), os_name="linux", sys=Recorded(events, urls=up))
     assert _kinds(events) == ["probe", "install", "start", "probe"]
     assert "uv tool install --python 3.11 open-webui" in events[1]
     assert "--port 3000" in events[2]

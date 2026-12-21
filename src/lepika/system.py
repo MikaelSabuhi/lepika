@@ -73,6 +73,8 @@ def _spawn_with(
     try:
         child = popen(
             list(cmd),
+            # A child started over SSH would otherwise hold that session's input.
+            stdin=subprocess.DEVNULL,
             stdout=handle,
             stderr=handle,
             env=dict(env),

@@ -163,7 +163,7 @@ def test_spawn_returns_the_pid_and_appends_output_to_the_log(
     assert handle.mode == "ab"
     detach = _current_detach()
     assert {k: kwargs[k] for k in detach} == detach
-    assert set(kwargs) == {"stdout", "stderr", "env", *detach}
+    assert set(kwargs) == {"stdin", "stdout", "stderr", "env", *detach}
     # Appended to, never truncated: the previous run's output is still there.
     assert log.read_bytes() == b"earlier run\n"
 
@@ -182,6 +182,14 @@ def test_spawn_log_is_private(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -
     older.chmod(0o644)
     REAL.spawn(["ollama", "serve"], env={}, log=older)
     assert stat.S_IMODE(older.stat().st_mode) == 0o600
+
+
+def test_a_spawned_child_gets_no_stdin(tmp_path: Path) -> None:
+    """A detached child must not hold the input of the terminal that started it."""
+    popen = FakePopen()
+    system._spawn_with(popen, ["ollama", "serve"], env={}, log=tmp_path / "ollama.log")
+    _, kwargs = popen.calls[0]
+    assert kwargs.get("stdin") is subprocess.DEVNULL
 
 
 def test_spawn_closes_its_own_copy_of_the_log(

@@ -5,6 +5,12 @@ All notable changes to LePika are recorded here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- The servers LePika starts in the background no longer hold on to the terminal's input.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

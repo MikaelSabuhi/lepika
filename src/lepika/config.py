@@ -10,11 +10,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from lepika import fsio
+from lepika import fsio, link
 from lepika.errors import FriendlyError
 from lepika.paths import lepika_home
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 MODES: tuple[str, ...] = ("express", "server")
 
@@ -37,12 +37,17 @@ class Config:
     # Server). False: `lepika connect` pointed us at an engine someone else runs.
     engine_managed: bool = True
     engine_key: str = ""
+    # The machine whose engine this one uses over SSH, as the user typed it; "" for none.
+    # While set, `engine_url` is this end of the tunnel, whatever the file says.
+    engine_host: str = ""
     # Hugging Face token for gated repos (Express imports). Server mode keeps its
     # own copy in stack/.env, the file compose reads. Never logged: `hf_token` is a
     # redacted key name (log.py).
     hf_token: str = ""
     webui_port: int = 3000
     api_port: int = 11435
+    # This machine's end of the SSH tunnel to `engine_host`.
+    link_port: int = 11436
     exposed: bool = False
     # Tokens of context the engine LePika starts gives every model (Express: the
     # `ollama serve` environment; Server: the container's). An engine LePika only
@@ -55,6 +60,24 @@ class Config:
     # The server.json of each Ollama whose owner said no to turning its cloud calls
     # off (`ollama_cloud.offer`), so the question is never asked of it again.
     ollama_cloud_declined: tuple[str, ...] = ()
+
+
+def with_hosted_engine(cfg: Config, host: str) -> Config:
+    """`cfg`, using the engine on `host` through the SSH tunnel."""
+    return dataclasses.replace(
+        cfg,
+        engine_host=host,
+        engine_managed=False,
+        engine_key="",
+        engine_url=f"http://127.0.0.1:{cfg.link_port}",
+    )
+
+
+def with_local_engine(cfg: Config) -> Config:
+    """`cfg`, back on the engine LePika runs on this machine."""
+    return dataclasses.replace(
+        cfg, engine_managed=True, engine_url=DEFAULT_ENGINE_URL, engine_key="", engine_host=""
+    )
 
 
 # Characters an engine key may not hold, beyond spaces and anything outside printable
@@ -200,7 +223,7 @@ _SECRET_KEYS = frozenset({"engine_key", "hf_token"})
 # Settings a development build saved and no release reads: dropped on load, so the
 # next save leaves them out.
 _RETIRED = frozenset({"vllm_needs_token"})
-_PORT_KEYS = frozenset({"webui_port", "api_port"})
+_PORT_KEYS = frozenset({"webui_port", "api_port", "link_port"})
 
 
 def _accepted(key: str, value: object, default: object) -> str | None:
@@ -226,7 +249,26 @@ def _accepted(key: str, value: object, default: object) -> str | None:
         return " or ".join(f'"{m}"' for m in MODES)
     if key == "engine_url" and not value.startswith(("http://", "https://")):
         return "a URL starting with http:// or https://"
+    if key == "engine_host" and value and link.target_kind(value) != "ssh":
+        return 'a machine name SSH accepts, like "gpu-box" or "user@gpu-box"'
     return None
+
+
+def _check_hosted(cfg: Config, path: Path) -> None:
+    """Refuse a file that names an SSH host and also says something only true without one."""
+    if cfg.engine_managed:
+        other = "`engine_managed = true`"
+    elif cfg.engine_key:
+        # The name alone: the value is a secret.
+        other = "`engine_key`"
+    elif cfg.mode == "server":
+        other = '`mode = "server"`'
+    else:
+        return
+    raise FriendlyError(
+        f"Setting `engine_host` = {cfg.engine_host!r} can't be combined with {other}.",
+        f"Remove the `engine_host` line in {path}, then run `lepika connect --local`.",
+    )
 
 
 def _validate(raw: dict[str, object], path: Path) -> Config:
@@ -257,11 +299,14 @@ def _validate(raw: dict[str, object], path: Path) -> Config:
         if accepted is not None:
             # A secret is never echoed: a mistyped value may still be the real key.
             shown = "" if key in _SECRET_KEYS else f" = {value!r}"
-            raise FriendlyError(
-                f"Setting `{key}`{shown} must be {accepted}.",
+            fix = (
                 f"Fix it in {path}, or delete the line to use the default "
-                f"({_dump_toml({key: default}).strip()}).",
+                f"({_dump_toml({key: default}).strip()})."
             )
+            if key == "engine_host":
+                # The other lines still describe the tunnel; `--local` resets them.
+                fix = f"Fix it in {path}, or remove the line and then run `lepika connect --local`."
+            raise FriendlyError(f"Setting `{key}`{shown} must be {accepted}.", fix)
         if key == "schema_version" and isinstance(value, int) and value > SCHEMA_VERSION:
             raise FriendlyError(
                 f"{path} was written by a newer LePika "
@@ -273,7 +318,12 @@ def _validate(raw: dict[str, object], path: Path) -> Config:
     # saying to upgrade. Read at call time, not from the dataclass default.
     # A TOML array arrives as a list; the frozen Config holds it as a tuple.
     values = {k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()}
-    return Config(**{**values, "schema_version": SCHEMA_VERSION})  # type: ignore[arg-type]
+    cfg = Config(**{**values, "schema_version": SCHEMA_VERSION})  # type: ignore[arg-type]
+    if not cfg.engine_host:
+        return cfg
+    _check_hosted(cfg, path)
+    # `link_port` decides the URL, so the two cannot disagree.
+    return with_hosted_engine(cfg, cfg.engine_host)
 
 
 def load() -> Config:

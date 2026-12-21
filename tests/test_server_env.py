@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import os
 import re
 import stat
@@ -321,6 +322,17 @@ def test_engine_label_says_remote_when_the_engine_is_not_ours() -> None:
     assert serving.engine_label(config.Config(mode="express", engine_managed=False)) == (
         "a remote engine"
     )
+
+
+def test_engine_kind() -> None:
+    base = config.Config()
+    assert serving.engine_kind(base) == "managed"
+    remote = dataclasses.replace(base, engine_managed=False, engine_url="http://x:1")
+    assert serving.engine_kind(remote) == "remote"
+    hosted = config.with_hosted_engine(base, "gpu-box")
+    assert serving.engine_kind(hosted) == "hosted"
+    assert serving.engine_label(hosted) == "the engine on gpu-box"
+    assert config.with_local_engine(hosted) == base
 
 
 def test_upstream_keeps_https_for_a_remote_behind_tls() -> None:

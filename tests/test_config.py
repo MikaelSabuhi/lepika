@@ -34,7 +34,7 @@ def test_save_then_load_round_trips(isolated_home: Path) -> None:
     config.save(cfg)
     loaded = config.load()
     assert loaded == cfg
-    assert config.config_path().read_text().startswith("schema_version = 1")
+    assert config.config_path().read_text().startswith("schema_version = 2")
 
 
 def test_saving_always_writes_the_current_schema(
@@ -42,12 +42,32 @@ def test_saving_always_writes_the_current_schema(
 ) -> None:
     """A loaded file is upgraded in memory: saving it back under its old number would
     pair a newer key with a schema an older LePika thinks it can read."""
-    monkeypatch.setattr(config, "SCHEMA_VERSION", 2)
-    config.config_path().write_text('schema_version = 1\nmodel = "qwen3:8b"\n')
+    monkeypatch.setattr(config, "SCHEMA_VERSION", 3)
+    config.config_path().write_text('schema_version = 2\nmodel = "qwen3:8b"\n')
     config.save(config.load())
     lines = config.config_path().read_text().splitlines()
-    assert "schema_version = 2" in lines
+    assert "schema_version = 3" in lines
     assert 'model = "qwen3:8b"' in lines
+
+
+def test_a_schema_1_file_loads_and_is_saved_as_2(isolated_home: Path) -> None:
+    config.config_path().write_text(
+        'schema_version = 1\nmodel = "qwen3:8b"\nengine_url = "http://gpu-box:11435"\n'
+        'engine_managed = false\nengine_key = "abc"\nwebui_port = 3210\n'
+    )
+    cfg = config.load()
+    assert cfg == config.Config(
+        model="qwen3:8b",
+        engine_url="http://gpu-box:11435",
+        engine_managed=False,
+        engine_key="abc",
+        webui_port=3210,
+        engine_host="",
+        link_port=11436,
+    )
+    config.save(cfg)
+    assert "schema_version = 2" in config.config_path().read_text().splitlines()
+    assert config.load() == cfg
 
 
 def test_save_leaves_no_temp_file_behind(isolated_home: Path) -> None:
@@ -123,10 +143,11 @@ def test_a_quoted_port_is_refused(isolated_home: Path) -> None:
     assert "webui_port" in err.problem
 
 
+@pytest.mark.parametrize("key", ["api_port", "link_port"])
 @pytest.mark.parametrize("port", [0, 70000])
-def test_a_port_out_of_range_is_refused(isolated_home: Path, port: int) -> None:
-    err = _load_error(f"api_port = {port}\n")
-    assert "api_port" in err.problem
+def test_a_port_out_of_range_is_refused(isolated_home: Path, key: str, port: int) -> None:
+    err = _load_error(f"{key} = {port}\n")
+    assert key in err.problem
     assert str(port) in err.problem
 
 
@@ -210,6 +231,70 @@ def test_remote_engine_round_trips(isolated_home: Path) -> None:
     )
     config.save(cfg)
     assert config.load() == cfg
+
+
+def test_hosted_engine_round_trips(isolated_home: Path) -> None:
+    remote = config.Config(
+        engine_managed=False, engine_url="http://gpu-box:11435", engine_key="abc", link_port=12000
+    )
+    cfg = config.with_hosted_engine(remote, "me@gpu-box")
+    assert cfg == config.Config(
+        engine_managed=False,
+        engine_url="http://127.0.0.1:12000",
+        engine_host="me@gpu-box",
+        link_port=12000,
+    )
+    config.save(cfg)
+    assert config.load() == cfg
+
+
+def test_hosted_engine_url_follows_link_port(isolated_home: Path) -> None:
+    config.config_path().write_text(
+        'engine_host = "gpu-box"\nengine_managed = false\nlink_port = 12000\n'
+        'engine_url = "http://127.0.0.1:11436"\n'
+    )
+    assert config.load().engine_url == "http://127.0.0.1:12000"
+
+
+def test_link_port_alone_leaves_the_engine_url(isolated_home: Path) -> None:
+    config.config_path().write_text("link_port = 12000\n")
+    assert config.load().engine_url == config.DEFAULT_ENGINE_URL
+
+
+@pytest.mark.parametrize("line", ["engine_managed = true", 'engine_key = "k"', 'mode = "server"'])
+def test_a_hosted_config_that_contradicts_itself_is_refused(isolated_home: Path, line: str) -> None:
+    managed = "" if line.startswith("engine_managed") else "engine_managed = false\n"
+    err = _load_error(f'engine_host = "gpu-box"\n{managed}{line}\n')
+    assert "`engine_host`" in err.problem
+    assert f"`{line.split()[0]}" in err.problem
+    assert err.fix == (
+        f"Remove the `engine_host` line in {config.config_path()}, "
+        "then run `lepika connect --local`."
+    )
+
+
+def test_a_hosted_config_must_say_the_engine_is_not_managed(isolated_home: Path) -> None:
+    """Left out, `engine_managed` means true."""
+    err = _load_error('engine_host = "gpu-box"\n')
+    assert "`engine_managed" in err.problem
+
+
+def test_a_hosted_config_with_a_key_never_echoes_it(isolated_home: Path) -> None:
+    canary = "canary-5b1f"
+    err = _load_error(f'engine_host = "gpu-box"\nengine_managed = false\nengine_key = "{canary}"\n')
+    leaked = canary in err.problem + err.fix
+    assert not leaked, "the engine key is in the error"
+
+
+@pytest.mark.parametrize("host", ["-oProxyCommand=x", "a b", "gpu:11435", "http://x"])
+def test_engine_host_must_be_an_ssh_name(isolated_home: Path, host: str) -> None:
+    err = _load_error(f'engine_host = "{host}"\nengine_managed = false\n')
+    assert "`engine_host`" in err.problem
+    assert 'a machine name SSH accepts, like "gpu-box" or "user@gpu-box"' in err.problem
+    assert err.fix == (
+        f"Fix it in {config.config_path()}, or remove the line and then run "
+        "`lepika connect --local`."
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

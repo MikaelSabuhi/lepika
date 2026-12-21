@@ -152,6 +152,36 @@ def test_connect_local_restores_the_managed_engine(
     assert cfg.engine_key == ""
 
 
+def test_connect_local_leaves_a_hosted_engine_behind(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
+    monkeypatch.setattr(health, "webui_up", lambda port, **k: False)
+    result = runner.invoke(cli.app, ["connect", "--local"], obj=fakes.deps(machine=INFO))
+    assert result.exit_code == 0
+    cfg = config.load()
+    assert cfg.engine_host == ""
+    assert cfg.engine_managed is True
+    assert cfg.engine_url == config.DEFAULT_ENGINE_URL
+
+
+def test_connect_to_a_url_leaves_a_hosted_engine_behind(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
+    monkeypatch.setattr(health, "api_answer", lambda url, **k: "up")
+    monkeypatch.setattr(health, "webui_up", lambda port, **k: False)
+    result = runner.invoke(
+        cli.app, ["connect", "http://gpu-box:11435", "--key", "k"], obj=fakes.deps(machine=INFO)
+    )
+    assert result.exit_code == 0
+    cfg = config.load()
+    assert cfg.engine_host == ""
+    assert cfg.engine_key == "k"
+    assert cfg.engine_managed is False
+    assert cfg.engine_url == "http://gpu-box:11435"
+
+
 def test_connect_without_url_or_local_is_a_usage_error(isolated_home: Path) -> None:
     result = runner.invoke(cli.app, ["connect"], obj=fakes.deps())
     assert result.exit_code != 0

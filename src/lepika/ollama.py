@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path, PurePosixPath
 
 from lepika import engine, health, log, mlx, pids, privacy, ui
-from lepika.config import DEFAULT_CONTEXT_LENGTH, DEFAULT_ENGINE_URL, Config
+from lepika.config import DEFAULT_CONTEXT_LENGTH, DEFAULT_ENGINE_URL, Config, config_path
 from lepika.detect import Machine
 from lepika.errors import ISSUES_URL, CommandNotFound, FriendlyError
 from lepika.paths import lepika_home, logs_dir, ollama_dir
@@ -455,6 +455,15 @@ def install_mlx_bundle(into: Path, *, sys: System) -> None:
         archive.unlink(missing_ok=True)
 
 
+def _loopback_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """`host` as an address, when it is a loopback literal; None for anything else."""
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None  # a name, `localhost` included
+    return ip if ip.is_loopback else None
+
+
 def bind_address(url: str) -> str:
     """The `host:port` an engine LePika starts for `url` listens on: always loopback.
 
@@ -467,15 +476,26 @@ def bind_address(url: str) -> str:
     except ValueError as exc:
         raise FriendlyError(
             "The engine address in config.toml is not a valid URL.",
-            f'Set `engine_url` in {lepika_home() / "config.toml"} to "{DEFAULT_ENGINE_URL}".',
+            f'Set `engine_url` in {config_path()} to "{DEFAULT_ENGINE_URL}".',
         ) from exc
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        ip = None  # a name, `localhost` included
-    if ip is None or not ip.is_loopback:
+    ip = _loopback_ip(host)
+    if ip is None:
         return f"127.0.0.1:{port}"
     return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def _check_startable(url: str) -> None:
+    """Refuse to start an engine for a `url` it could never answer on: it listens on
+    loopback only (`bind_address`), so the wait for it could only time out."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if parts.port and (host == "localhost" or _loopback_ip(host) is not None):
+        return
+    raise FriendlyError(
+        f"engine_url ({url}) must be a loopback address with a port for an engine LePika starts.",
+        f'Set engine_url = "{DEFAULT_ENGINE_URL}" in {config_path()}, or run '
+        f"`lepika connect {url}` if another machine runs that engine.",
+    )
 
 
 def ollama_env(
@@ -503,7 +523,8 @@ def start_ollama(
     url: str = DEFAULT_ENGINE_URL,
     sys: System,
 ) -> None:
-    env = ollama_env(context_length, sys.environ, url)
+    env = ollama_env(context_length, sys.environ, url)  # refuses a malformed `url`
+    _check_startable(url)
     try:
         pid = sys.spawn(
             [mlx.ollama_binary(sys=sys), "serve"], env=env, log=logs_dir() / "ollama.log"
@@ -672,32 +693,33 @@ def ensure_ollama(
 
     if mlx.ollama_path(sys=sys) is None:
         install_ollama(info, sys=sys)
-    for_privacy = False
+    for_privacy_or_bind = False
     if answering():
         # Only an engine we started is ours to restart; any other keeps its own
         # setting and `context_note` says where it lives. A missing record is an
         # engine from before LePika set one at all: Ollama's 4096, not the config,
         # none of the privacy settings, and whatever address the shell gave it.
         env = ollama_env(context_length, sys.environ, url)
-        wanted = env["OLLAMA_CONTEXT_LENGTH"]
         if _launched_privacy() != privacy.fingerprint("ollama"):
-            reason, for_privacy = "privacy", True
+            reason, wanted = "privacy", env["OLLAMA_CONTEXT_LENGTH"]
+            for_privacy_or_bind = True
         elif not _bind_record().exists():
             # Missing only: a record of another address means `engine_url` has moved,
             # and what answers there is not the engine we started.
-            reason, for_privacy = "bind", True
-            wanted = env["OLLAMA_HOST"]
-        elif _launched_context() != wanted:
-            reason = "context_length"
+            reason, wanted = "bind", env["OLLAMA_HOST"]
+            for_privacy_or_bind = True
+        elif _launched_context() != env["OLLAMA_CONTEXT_LENGTH"]:
+            reason, wanted = "context_length", env["OLLAMA_CONTEXT_LENGTH"]
         else:
             return False
         if not _ours(info.os, sys=sys):
             return False
+        _check_startable(url)  # before the stop: never stop what cannot be started again
         log.get_logger().info("engine.restart", reason=reason, wanted=wanted)
         stop_ollama(info.os, url, rerun="lepika up", sys=sys)
     start_ollama(context_length=context_length, url=url, sys=sys)
     health.wait_for(answering, 30, "Ollama API", sys=sys)
-    return for_privacy
+    return for_privacy_or_bind
 
 
 def _launched_context() -> str | None:

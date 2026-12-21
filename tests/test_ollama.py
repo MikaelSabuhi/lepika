@@ -904,6 +904,59 @@ def test_ensure_ollama_starts_the_engine_on_the_configured_port(isolated_home: P
     assert (paths.lepika_home() / "ollama.bind").read_text() == "127.0.0.1:11500"
 
 
+_UNANSWERABLE = ["http://192.168.1.5:11434", "http://gpu-box:11434", "http://127.0.0.1"]
+
+
+@pytest.mark.parametrize("url", _UNANSWERABLE)
+def test_an_engine_is_never_started_for_an_address_it_cannot_answer_on(
+    isolated_home: Path, url: str
+) -> None:
+    """It listens on loopback only, so waiting for it anywhere else can only time out."""
+    machine = answering(False, url=url, which=INSTALLED)
+    with pytest.raises(FriendlyError) as exc:
+        ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    assert exc.value.problem == (
+        f"engine_url ({url}) must be a loopback address with a port for an engine LePika starts."
+    )
+    assert str(paths.lepika_home() / "config.toml") in exc.value.fix
+    assert f"lepika connect {url}" in exc.value.fix
+    assert machine.spawned == []
+    assert _probed(machine) == [f"{url}/api/version"]  # refused at once, nothing waited for
+
+
+@pytest.mark.parametrize("url", ["http://localhost:11434", "http://[::1]:11434"])
+def test_an_engine_is_started_for_every_loopback_address(isolated_home: Path, url: str) -> None:
+    machine = answering(False, True, url=url, which=INSTALLED)
+    ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    assert len(machine.spawned) == 1
+
+
+@pytest.mark.parametrize("url", _UNANSWERABLE)
+def test_an_engine_already_answering_is_adopted_whatever_its_address(
+    isolated_home: Path, url: str
+) -> None:
+    machine = answering(True, url=url, which=INSTALLED)
+    assert not ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    assert machine.spawned == []
+
+
+def test_our_engine_is_not_stopped_when_it_could_not_be_started_again(
+    isolated_home: Path,
+) -> None:
+    """Started before the bind was pinned and reached over the LAN: refused before the
+    stop, so the error does not also cost the user a running engine."""
+    url = "http://192.168.1.5:11434"
+    paths.pid_file("ollama").write_text("4242")
+    machine = answering(
+        True, url=url, which=INSTALLED, stdout={"ps -p 4242": "/usr/local/bin/ollama\n"}
+    )
+    with pytest.raises(FriendlyError) as exc:
+        ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    assert "loopback" in exc.value.problem
+    assert machine.signals == []
+    assert machine.spawned == []
+
+
 def test_context_note_when_someone_elses_engine_was_already_up(isolated_home: Path) -> None:
     """The tray app or brew started it: our env never reached it, so say how to set it."""
     machine = answering(True)

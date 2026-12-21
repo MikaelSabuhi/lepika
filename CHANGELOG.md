@@ -10,13 +10,15 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - The servers LePika starts in the background no longer hold on to the terminal's input.
+- An `engine_url` that an engine LePika starts could never answer on (another host, or no
+  port) is refused at once with a fix hint, not after a 30-second wait.
 
 ### Security
 
 - The engine LePika starts listens on `127.0.0.1` only, whatever `OLLAMA_HOST` your
   shell holds; before, an exported `OLLAMA_HOST=0.0.0.0` opened it to your network. An
-  engine an older LePika started is restarted once by the next `lepika up`. An Ollama
-  you start yourself is adopted as it is.
+  engine an older LePika started, answering on your `engine_url`, is restarted once by
+  the next `lepika up`. An Ollama you start yourself is adopted as it is.
 
 ## [0.3.0] - 2026-12-08
 

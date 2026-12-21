@@ -114,8 +114,9 @@ every other process, so its cloud calls are off from its first start. So does th
 Ollama container in Server mode.
 
 It listens on `127.0.0.1` only, whatever `OLLAMA_HOST` your shell holds (on `[::1]` if
-that is the address in your `engine_url`). One that an older LePika started is restarted
-once by the next `lepika up`. An Ollama you start yourself is adopted as it is.
+that is the address in your `engine_url`). An engine an older LePika started, answering
+on your `engine_url`, is restarted once by the next `lepika up`. An Ollama you start
+yourself is adopted as it is.
 
 **On Linux**, before Ollama's install script runs (on setup and on `lepika update`),
 LePika writes the systemd drop-in

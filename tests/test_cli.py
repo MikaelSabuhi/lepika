@@ -415,7 +415,7 @@ PARAMETERS: dict[tuple[str, ...], list[str]] = {
     (): ["version", "dry_run", "mode"],
     ("up",): [],
     ("down",): [],
-    ("status",): [],
+    ("status",): ["as_json"],
     ("logs",): ["lines"],
     ("doctor",): [],
     ("update",): [],

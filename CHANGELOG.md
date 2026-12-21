@@ -7,6 +7,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
+
 ### Fixed
 
 - The servers LePika starts in the background no longer hold on to the terminal's input.

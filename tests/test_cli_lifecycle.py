@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import importlib.metadata
+import json
+import urllib.error
 from pathlib import Path
 
 import fakes
@@ -7,7 +10,7 @@ import pytest
 from fakes import FakeResponse, FakeSystem, routes
 from typer.testing import CliRunner
 
-from lepika import cli, config, detect, health, ollama, openwebui, paths
+from lepika import cli, config, detect, health, link, ollama, openwebui, paths
 
 runner = CliRunner()
 
@@ -153,6 +156,104 @@ def test_status_probes_a_keyed_engine_with_its_key(
     )
     runner.invoke(cli.app, ["status"], obj=fakes.deps())
     assert seen == ["k"]
+
+
+def status_json(machine: FakeSystem, info: detect.Machine = INFO) -> str:
+    result = runner.invoke(cli.app, ["status", "--json"], obj=fakes.deps(sys=machine, machine=info))
+    assert result.exit_code == 0, result.output
+    return result.stdout
+
+
+def test_status_json_is_the_line_the_reader_accepts(isolated_home: Path) -> None:
+    config.save(config.Config(model="qwen3:8b"))
+    out = status_json(engine_running())
+    assert out.endswith("}\n")
+    assert link.parse_status(out) == link.BoxStatus(
+        lepika=importlib.metadata.version("lepika"),
+        mode="express",
+        configured=True,
+        engine_kind="managed",
+        engine_api="ollama",
+        engine_port=11434,
+        engine_installed=True,
+        engine_up=True,
+        model="qwen3:8b",
+        gpu="nvidia",
+    )
+
+
+@pytest.mark.parametrize(
+    "model", ["hf.co/" + "x" * 300, "[bold]a[/bold]", "two\nlines", "sep\u2028arator"]
+)
+def test_status_json_stays_one_line_whatever_the_model_is(isolated_home: Path, model: str) -> None:
+    """Rich would wrap a long line and read brackets as markup."""
+    config.save(config.Config(model=model))
+    out = status_json(engine_running())
+    assert len(out.splitlines()) == 1
+    assert json.loads(out)["model"] == model
+
+
+def test_status_json_on_an_unconfigured_machine(isolated_home: Path) -> None:
+    refused = routes({f"{config.DEFAULT_ENGINE_URL}/api/version": urllib.error.URLError("refused")})
+    status = link.parse_status(status_json(FakeSystem(urls=refused)))
+    assert (status.configured, status.engine_installed, status.engine_up) == (False, False, False)
+    assert status.model == ""
+    installed = FakeSystem(which={"ollama": "/usr/local/bin/ollama"}, urls=refused)
+    status = link.parse_status(status_json(installed))
+    assert (status.configured, status.engine_installed, status.engine_up) == (False, True, False)
+
+
+def test_status_json_starts_nothing(isolated_home: Path) -> None:
+    machine = engine_running()
+    status_json(machine)
+    assert machine.ran == machine.called == machine.streamed == machine.spawned == []
+    assert machine.signals == machine.browsed == []
+    assert [r.full_url for r in machine.requested] == [f"{config.DEFAULT_ENGINE_URL}/api/version"]
+    assert not (paths.logs_dir() / "lepika.log").exists()
+    assert not config.config_path().exists()
+
+
+@pytest.mark.parametrize("docker", [True, False])
+def test_status_json_reports_vllm_as_openai_on_8000(isolated_home: Path, docker: bool) -> None:
+    config.save(config.Config(mode="server", model="Qwen/Qwen3-8B"))
+    machine = FakeSystem(
+        which={"docker": "/usr/bin/docker"} if docker else {"ollama": "/usr/local/bin/ollama"},
+        urls=routes({"http://127.0.0.1:8000/health": FakeResponse()}),
+    )
+    status = link.parse_status(status_json(machine))
+    assert (status.mode, status.engine_api, status.engine_port) == ("server", "openai", 8000)
+    assert status.engine_installed is docker
+    assert status.engine_up
+
+
+@pytest.mark.parametrize(
+    ("url", "port"),
+    [
+        ("http://gpu-box:11500", 11500),
+        ("http://gpu-box", 11434),
+        ("http://gpu-box:0", 11434),
+        ("http://gpu-box:port", 11434),
+    ],
+)
+def test_status_json_reports_the_port_of_the_engine_url(
+    isolated_home: Path, url: str, port: int
+) -> None:
+    config.save(config.Config(engine_managed=False, engine_url=url))
+    machine = FakeSystem(urls=routes({f"{url}/api/version": FakeResponse()}))
+    status = link.parse_status(status_json(machine))
+    assert (status.engine_kind, status.engine_port) == ("remote", port)
+
+
+def test_status_json_never_prints_a_secret(isolated_home: Path) -> None:
+    url = "http://gpu-box:11435"
+    config.save(
+        config.Config(
+            engine_managed=False, engine_url=url, engine_key="canary-key", hf_token="canary-token"
+        )
+    )
+    out = status_json(FakeSystem(urls=routes({f"{url}/api/version": FakeResponse()})))
+    leaked = "canary" in out
+    assert not leaked, "status --json printed a secret"
 
 
 def test_up_points_the_engine_check_at_the_configured_url(

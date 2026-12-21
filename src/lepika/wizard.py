@@ -151,10 +151,8 @@ def choose_quant(
             f"[dim]{hidden} larger build{plural} hidden — too big for {memory.phrase}.{more}[/dim]"
         )
     if not cfg.engine_managed:
-        ui.say(
-            f"[dim]Sized against this machine — the engine at {escape(cfg.engine_url)} "
-            "is what runs it.[/dim]"
-        )
+        runs_it = cfg.engine_host or f"the engine at {escape(cfg.engine_url)}"
+        ui.say(f"[dim]Sized against this machine — {runs_it} is what runs it.[/dim]")
 
     default = str(shown.index(best) + 1) if best is not None else ""
 
@@ -367,6 +365,14 @@ def run_wizard(
 ) -> tuple[config.Config, str] | None:
     """None after a dry run; otherwise the config as saved and the URL to open."""
     cfg = config.load()
+    if cfg.engine_host:
+        # The SSH link needs Express, and it is not dropped unasked: nothing to choose.
+        if mode == "server":
+            raise FriendlyError(
+                f"This machine uses {cfg.engine_host}'s engine, which needs Express mode here.",
+                "Run `lepika connect --local` first.",
+            )
+        mode = "express"
     previous = cfg.mode
     cfg = dataclasses.replace(
         cfg, mode=mode if mode is not None else choose_mode(cfg.mode, sys=sys, ui=ui)
@@ -390,8 +396,10 @@ def run_wizard(
             env_path = paths.lepika_home() / "stack" / stack_env.ENV_FILE
             ui.say(f"would: write {escape(str(env_path))}")
             ui.say("would: run docker compose up -d")
-        else:
+        elif cfg.engine_managed:
             ui.say("would: ensure Ollama is installed and running")
+        else:
+            ui.say(f"would: check that {serving.engine_label(cfg)} answers")
         if models.uses_vllm(ref.raw) and serving.vllm_allowed(cfg, info):
             ui.say(f"would: start vLLM with {escape(ref.raw)}")
         elif ref.kind == "hf_repo":

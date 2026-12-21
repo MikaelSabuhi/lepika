@@ -9,10 +9,10 @@ import pytest
 from fakes import FakeResponse, FakeSystem, routes
 
 from lepika import hosted, link, log, paths
-from lepika.config import config_path
+from lepika.config import Config, config_path, with_hosted_engine
 from lepika.errors import FriendlyError
 
-HOST = "ailab"
+HOST = "gpu-box"
 PORT = 11436
 _VERSION = f"http://127.0.0.1:{PORT}/api/version"
 # What `ssh` exits with for every failure of its own.
@@ -78,7 +78,7 @@ def test_a_port_that_answers_without_our_socket_is_someone_elses() -> None:
         hosted.ensure_link(HOST, PORT, sys=sys)
     assert err.value.problem == "Port 11436 is in use here."
     assert (
-        err.value.fix == f"Set link_port in {config_path()} and run `lepika connect ailab` again."
+        err.value.fix == f"Set link_port in {config_path()} and run `lepika connect gpu-box` again."
     )
     assert sys.ran == []
     assert sys.spawned == []
@@ -152,19 +152,19 @@ def test_a_refused_forward_over_a_dead_link_says_the_link_is_gone() -> None:
     link_log().write_text("ssh: an older failure\n")
     with pytest.raises(FriendlyError) as err:
         hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
-    assert err.value.problem == "Could not reach ailab over SSH: the connection closed"
+    assert err.value.problem == "Could not reach gpu-box over SSH: the connection closed"
     assert err.value.fix == (
-        "Check `ssh ailab` works without a password prompt, then run this again."
+        "Check `ssh gpu-box` works without a password prompt, then run this again."
     )
 
 
 def test_a_link_that_dies_during_the_forward_is_quoted() -> None:
     def dies(cmd: list[str]) -> None:
         if cmd == forward_cmd():
-            link_log().write_text("Timeout, server ailab not responding.\n")
+            link_log().write_text("Timeout, server gpu-box not responding.\n")
 
     sys = machine(check=_FAILED, forward=_FAILED, while_running=dies)
-    with pytest.raises(FriendlyError, match="over SSH: Timeout, server ailab not responding"):
+    with pytest.raises(FriendlyError, match="over SSH: Timeout, server gpu-box not responding"):
         hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
 
 
@@ -199,7 +199,7 @@ def test_a_link_interrupted_during_its_forward_is_closed() -> None:
     [
         pytest.param(0, "Port 11436 is in use here.", id="link-open"),
         pytest.param(
-            _FAILED, "Could not reach ailab over SSH: the connection closed", id="link-gone"
+            _FAILED, "Could not reach gpu-box over SSH: the connection closed", id="link-gone"
         ),
     ],
 )
@@ -216,7 +216,7 @@ def test_a_link_that_does_not_answer_is_not_replaced() -> None:
     with pytest.raises(FriendlyError) as err:
         hosted.open_link(HOST, sys=sys)
     assert err.value.problem == (
-        "Could not reach ailab over SSH: its SSH connection is not answering"
+        "Could not reach gpu-box over SSH: its SSH connection is not answering"
     )
     assert sys.spawned == []
     assert socket.exists()
@@ -228,7 +228,7 @@ def test_an_ssh_that_will_not_stop_keeps_its_socket_file() -> None:
         check=[_FAILED, _KILLED],
         while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
     )
-    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+    with pytest.raises(FriendlyError, match="Could not reach gpu-box"):
         hosted.open_link(HOST, sys=sys)
     assert sys.signals[-1] == (4242, signal.SIGTERM)
     assert link.socket_path(HOST).exists()
@@ -236,7 +236,7 @@ def test_an_ssh_that_will_not_stop_keeps_its_socket_file() -> None:
 
 def test_an_ssh_that_never_connected_is_stopped() -> None:
     sys = machine(check=_FAILED, while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch())
-    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+    with pytest.raises(FriendlyError, match="Could not reach gpu-box"):
         hosted.open_link(HOST, sys=sys)
     assert sys.signals[-1] == (4242, signal.SIGTERM)
     assert not link.socket_path(HOST).exists()
@@ -266,17 +266,18 @@ def test_ssh_that_cannot_connect_says_why() -> None:
     def fails(_cmd: list[str], log_path: Path) -> None:
         with log_path.open("ab") as handle:
             handle.write(
-                b"a banner\r\nssh: connect to host ailab port 22: Operation timed out\r\n\n"
+                b"a banner\r\nssh: connect to host gpu-box port 22: Operation timed out\r\n\n"
             )
 
     sys = machine(check=_FAILED, while_spawning=fails)
     with pytest.raises(FriendlyError) as err:
         hosted.open_link(HOST, sys=sys)
     assert err.value.problem == (
-        "Could not reach ailab over SSH: ssh: connect to host ailab port 22: Operation timed out"
+        "Could not reach gpu-box over SSH: "
+        "ssh: connect to host gpu-box port 22: Operation timed out"
     )
     assert err.value.fix == (
-        "Check `ssh ailab` works without a password prompt, then run this again."
+        "Check `ssh gpu-box` works without a password prompt, then run this again."
     )
     assert sys.slept == [1] * 15
     [event] = events()
@@ -288,7 +289,7 @@ def test_a_silent_failure_does_not_quote_an_earlier_attempt() -> None:
     link_log().write_text("ssh: an older failure\n")
     with pytest.raises(FriendlyError) as err:
         hosted.open_link(HOST, sys=machine(check=_FAILED))
-    assert err.value.problem == "Could not reach ailab over SSH: no answer"
+    assert err.value.problem == "Could not reach gpu-box over SSH: no answer"
 
 
 def test_what_ssh_printed_is_scrubbed() -> None:
@@ -306,14 +307,14 @@ def test_what_ssh_printed_is_scrubbed() -> None:
 
 def test_a_pid_that_is_someone_elses_now_is_not_signalled() -> None:
     sys = machine(check=_FAILED, signal_errors={4242: PermissionError()})
-    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+    with pytest.raises(FriendlyError, match="Could not reach gpu-box"):
         hosted.open_link(HOST, sys=sys)
     assert sys.signals == [(4242, 0)]
 
 
 def test_an_ssh_that_exited_is_not_waited_for() -> None:
     sys = machine(check=_FAILED, signal_errors={4242: ProcessLookupError()})
-    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+    with pytest.raises(FriendlyError, match="Could not reach gpu-box"):
         hosted.open_link(HOST, sys=sys)
     assert sys.signals == [(4242, 0)]
     assert sys.slept == []
@@ -377,7 +378,7 @@ def test_a_link_that_will_not_close_is_said_so(after: int) -> None:
     sys = machine(check=[0, after], raises={" ".join(exit_cmd()): _TIMED_OUT})
     with pytest.raises(FriendlyError) as err:
         hosted.close_link(HOST, sys=sys)
-    assert err.value.problem == "The SSH link to ailab would not close."
+    assert err.value.problem == "The SSH link to gpu-box would not close."
     assert err.value.fix == (
         f"Stop it yourself: `ssh -S {socket} -O exit lepika-link.invalid`, "
         f"or end the `ssh` process that holds {socket}."
@@ -418,3 +419,33 @@ def test_the_ssh_child_gets_no_token() -> None:
     leaked = "HF_TOKEN" in env or "canary" in env.values()
     assert not leaked, "canary leaked"
     assert env["SSH_AUTH_SOCK"] == "/tmp/agent"
+
+
+def test_ensure_is_quiet_when_the_engine_answers() -> None:
+    leave_socket()
+    sys = machine()
+    hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert sys.ran == []
+
+
+def test_ensure_uses_the_configured_port() -> None:
+    leave_socket()
+    sys = FakeSystem(urls=routes({"http://127.0.0.1:12000/api/version": FakeResponse()}))
+    hosted.ensure(with_hosted_engine(Config(link_port=12000), HOST), sys=sys)
+    assert len(sys.requested) == 1
+
+
+def test_ensure_names_a_silent_engine() -> None:
+    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False,))
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert err.value.problem == "gpu-box's engine isn't answering."
+    assert "`lepika up` again" in err.value.fix
+
+
+def test_ensure_refuses_windows_before_any_ssh() -> None:
+    """A config file copied from another machine: this module's process checks are POSIX's."""
+    sys = machine(platform="win32")
+    with pytest.raises(FriendlyError, match="isn't available on Windows yet"):
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert (sys.ran, sys.spawned, sys.signals) == ([], [], [])

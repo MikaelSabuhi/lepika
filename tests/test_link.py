@@ -18,9 +18,9 @@ ON_PATH = 'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" le
     [
         ("http://gpu-box:11435", "url"),
         ("https://x", "url"),
-        ("ailab", "ssh"),
-        ("me@ailab.local", "ssh"),
-        ("ssh://me@ailab:2222", "ssh"),
+        ("gpu-box", "ssh"),
+        ("me@gpu-box.local", "ssh"),
+        ("ssh://me@gpu-box:2222", "ssh"),
         ("10.0.0.5", "ssh"),
         ("gpu-box:11435", "other"),
         ("a/b", "other"),
@@ -28,13 +28,13 @@ ON_PATH = 'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" le
         ("-v@host", "other"),
         ("a b", "other"),
         ("", "other"),
-        ("ailab;id", "other"),
-        ("ssh://ailab", "ssh"),
-        ("ssh://ailab:65535", "ssh"),
-        ("ssh://ailab:0", "other"),
-        ("ssh://ailab:99999", "other"),
+        ("gpu-box;id", "other"),
+        ("ssh://gpu-box", "ssh"),
+        ("ssh://gpu-box:65535", "ssh"),
+        ("ssh://gpu-box:0", "other"),
+        ("ssh://gpu-box:99999", "other"),
         ("ssh://-oProxyCommand=x", "other"),
-        ("ailab\n", "other"),
+        ("gpu-box\n", "other"),
     ],
 )
 def test_target_kind(target: str, kind: str) -> None:
@@ -42,30 +42,30 @@ def test_target_kind(target: str, kind: str) -> None:
 
 
 def test_a_socket_says_which_host_it_reaches(isolated_home: Path) -> None:
-    path = link.socket_path("ailab")
-    assert path == isolated_home / "link-de7ef085.sock"
-    assert link.socket_path("ailab") == path
+    path = link.socket_path("gpu-box")
+    assert path == isolated_home / "link-24e749a8.sock"
+    assert link.socket_path("gpu-box") == path
     assert link.socket_path("other") != path
 
 
 def test_only_the_opening_call_reads_the_ssh_config() -> None:
-    assert "-F" not in link.open_argv("ailab")
+    assert "-F" not in link.open_argv("gpu-box")
     for argv in (
-        link.control_argv("ailab", "check"),
-        link.forward_argv("ailab", 11436, 11434),
-        link.remote_argv("ailab", link.remote_cmd("status"), tty=False),
+        link.control_argv("gpu-box", "check"),
+        link.forward_argv("gpu-box", 11436, 11434),
+        link.remote_argv("gpu-box", link.remote_cmd("status"), tty=False),
     ):
         assert argv[:3] == ["ssh", "-F", "none"]
-        assert "ailab" not in argv and link.UNDIALABLE in argv
+        assert "gpu-box" not in argv and link.UNDIALABLE in argv
 
 
 def test_no_call_weakens_host_key_checking() -> None:
-    words = " ".join(link.open_argv("ailab") + link.remote_argv("ailab", "x", tty=True))
+    words = " ".join(link.open_argv("gpu-box") + link.remote_argv("gpu-box", "x", tty=True))
     assert "StrictHostKeyChecking" not in words and "UserKnownHostsFile" not in words
 
 
 def test_the_opening_call_clears_what_the_config_would_forward() -> None:
-    argv = link.open_argv("ailab")
+    argv = link.open_argv("gpu-box")
     for option in (
         "ClearAllForwardings=yes",
         "BatchMode=yes",
@@ -76,7 +76,7 @@ def test_the_opening_call_clears_what_the_config_would_forward() -> None:
         "ServerAliveInterval=15",
     ):
         assert option in argv
-    assert argv[-2:] == ["--", "ailab"]
+    assert argv[-2:] == ["--", "gpu-box"]
 
 
 def test_the_opening_call_word_for_word() -> None:
@@ -93,26 +93,26 @@ def test_the_opening_call_word_for_word() -> None:
         "ServerAliveInterval=15",
         "ServerAliveCountMax=3",
     ]
-    assert link.open_argv("ailab") == [
-        *["ssh", "-M", "-S", str(link.socket_path("ailab")), "-N"],
+    assert link.open_argv("gpu-box") == [
+        *["ssh", "-M", "-S", str(link.socket_path("gpu-box")), "-N"],
         *[word for option in options for word in ("-o", option)],
-        *["--", "ailab"],
+        *["--", "gpu-box"],
     ]
 
 
 def test_the_reuse_calls_word_for_word() -> None:
-    reuse = ["ssh", "-F", "none", "-S", str(link.socket_path("ailab"))]
+    reuse = ["ssh", "-F", "none", "-S", str(link.socket_path("gpu-box"))]
     end = ["--", "lepika-link.invalid"]
-    assert link.control_argv("ailab", "check") == [*reuse, "-O", "check", *end]
-    assert link.control_argv("ailab", "exit") == [*reuse, "-O", "exit", *end]
-    assert link.forward_argv("ailab", 11436, 11434) == [
+    assert link.control_argv("gpu-box", "check") == [*reuse, "-O", "check", *end]
+    assert link.control_argv("gpu-box", "exit") == [*reuse, "-O", "exit", *end]
+    assert link.forward_argv("gpu-box", 11436, 11434) == [
         *reuse,
         *["-O", "forward", "-L", "127.0.0.1:11436:127.0.0.1:11434"],
         *end,
     ]
     batch = [*reuse, "-o", "BatchMode=yes"]
-    assert link.remote_argv("ailab", "x", tty=True) == [*batch, "-t", *end, "x"]
-    assert link.remote_argv("ailab", "x", tty=False) == [*batch, "-T", *end, "x"]
+    assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, "-t", *end, "x"]
+    assert link.remote_argv("gpu-box", "x", tty=False) == [*batch, "-T", *end, "x"]
 
 
 @pytest.mark.parametrize("field", ["ref", "quant"])

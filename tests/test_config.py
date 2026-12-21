@@ -237,11 +237,11 @@ def test_hosted_engine_round_trips(isolated_home: Path) -> None:
     remote = config.Config(
         engine_managed=False, engine_url="http://gpu-box:11435", engine_key="abc", link_port=12000
     )
-    cfg = config.with_hosted_engine(remote, "me@ailab")
+    cfg = config.with_hosted_engine(remote, "me@gpu-box")
     assert cfg == config.Config(
         engine_managed=False,
         engine_url="http://127.0.0.1:12000",
-        engine_host="me@ailab",
+        engine_host="me@gpu-box",
         link_port=12000,
     )
     config.save(cfg)
@@ -250,7 +250,7 @@ def test_hosted_engine_round_trips(isolated_home: Path) -> None:
 
 def test_hosted_engine_url_follows_link_port(isolated_home: Path) -> None:
     config.config_path().write_text(
-        'engine_host = "ailab"\nengine_managed = false\nlink_port = 12000\n'
+        'engine_host = "gpu-box"\nengine_managed = false\nlink_port = 12000\n'
         'engine_url = "http://127.0.0.1:11436"\n'
     )
     assert config.load().engine_url == "http://127.0.0.1:12000"
@@ -264,7 +264,7 @@ def test_link_port_alone_leaves_the_engine_url(isolated_home: Path) -> None:
 @pytest.mark.parametrize("line", ["engine_managed = true", 'engine_key = "k"', 'mode = "server"'])
 def test_a_hosted_config_that_contradicts_itself_is_refused(isolated_home: Path, line: str) -> None:
     managed = "" if line.startswith("engine_managed") else "engine_managed = false\n"
-    err = _load_error(f'engine_host = "ailab"\n{managed}{line}\n')
+    err = _load_error(f'engine_host = "gpu-box"\n{managed}{line}\n')
     assert "`engine_host`" in err.problem
     assert f"`{line.split()[0]}" in err.problem
     assert err.fix == (
@@ -275,13 +275,13 @@ def test_a_hosted_config_that_contradicts_itself_is_refused(isolated_home: Path,
 
 def test_a_hosted_config_must_say_the_engine_is_not_managed(isolated_home: Path) -> None:
     """Left out, `engine_managed` means true."""
-    err = _load_error('engine_host = "ailab"\n')
+    err = _load_error('engine_host = "gpu-box"\n')
     assert "`engine_managed" in err.problem
 
 
 def test_a_hosted_config_with_a_key_never_echoes_it(isolated_home: Path) -> None:
     canary = "canary-5b1f"
-    err = _load_error(f'engine_host = "ailab"\nengine_managed = false\nengine_key = "{canary}"\n')
+    err = _load_error(f'engine_host = "gpu-box"\nengine_managed = false\nengine_key = "{canary}"\n')
     leaked = canary in err.problem + err.fix
     assert not leaked, "the engine key is in the error"
 

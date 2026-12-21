@@ -329,9 +329,9 @@ def test_engine_kind() -> None:
     assert serving.engine_kind(base) == "managed"
     remote = dataclasses.replace(base, engine_managed=False, engine_url="http://x:1")
     assert serving.engine_kind(remote) == "remote"
-    hosted = config.with_hosted_engine(base, "ailab")
+    hosted = config.with_hosted_engine(base, "gpu-box")
     assert serving.engine_kind(hosted) == "hosted"
-    assert serving.engine_label(hosted) == "the engine on ailab"
+    assert serving.engine_label(hosted) == "the engine on gpu-box"
     assert config.with_local_engine(hosted) == base
 
 

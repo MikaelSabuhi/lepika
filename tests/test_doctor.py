@@ -6,11 +6,12 @@ from typing import Any
 
 import fakes
 import pytest
-from fakes import FakeResponse, FakeSystem, routes
+from fakes import FakeResponse, FakeSystem, FakeUI, SshSystem, routes
 from typer.testing import CliRunner
 
-from lepika import cli, doctor, paths
+from lepika import cli, config, doctor, engine, health, hosted, link, models, paths
 from lepika.detect import Machine
+from lepika.errors import FriendlyError
 
 runner = CliRunner()
 
@@ -109,8 +110,6 @@ def test_low_ram_is_flagged(isolated_home: Path) -> None:
 
 def test_checks_probe_the_configured_engine_url(isolated_home: Path) -> None:
     """A remote engine must be diagnosed where it actually lives, not on localhost."""
-    from lepika import config
-
     config.save(config.Config(engine_url="http://gpu-box.local:11434"))
     fake = machine(engine_url="http://gpu-box.local:11434")
     doctor.run_checks(info(), sys=fake)
@@ -119,8 +118,6 @@ def test_checks_probe_the_configured_engine_url(isolated_home: Path) -> None:
 
 def test_remote_engine_skips_the_local_install_check_and_uses_the_key(isolated_home: Path) -> None:
     """A remote engine is someone else's to install — only whether it answers is ours."""
-    from lepika import config
-
     config.save(
         config.Config(engine_managed=False, engine_url="http://gpu-box:11435", engine_key="k")
     )
@@ -135,8 +132,6 @@ def test_remote_engine_skips_the_local_install_check_and_uses_the_key(isolated_h
 
 def test_a_remote_engine_hint_offers_reconnecting_with_a_new_key(isolated_home: Path) -> None:
     """A rotated key looks exactly like a dead box; the hint has to cover both."""
-    from lepika import config
-
     config.save(config.Config(engine_managed=False, engine_url="http://gpu-box:11435"))
     results = doctor.run_checks(
         info(), sys=machine(engine=False, engine_url="http://gpu-box:11435")
@@ -191,8 +186,6 @@ def test_doctor_command_ram_warning_does_not_fail(monkeypatch: pytest.MonkeyPatc
 
 def test_server_mode_checks_docker_instead_of_native_ollama(isolated_home: Path) -> None:
     """Server mode's prerequisites are Docker's, so its checks are Docker's too."""
-    from lepika import config
-
     config.save(config.Config(mode="server"))
     results = doctor.run_checks(
         info(),
@@ -210,8 +203,6 @@ def test_server_mode_checks_docker_instead_of_native_ollama(isolated_home: Path)
 
 def test_server_mode_never_probes_docker_when_it_is_not_installed(isolated_home: Path) -> None:
     """`docker info` with no docker binary is a FriendlyError, not a red ✗ with a hint."""
-    from lepika import config
-
     config.save(config.Config(mode="server"))
     fake = machine(which={})
     results = doctor.run_checks(info(), sys=fake)
@@ -260,8 +251,6 @@ def test_a_compose_probe_that_times_out_is_a_red_check_not_an_abort(isolated_hom
 
 def test_the_compose_probe_is_bounded_by_a_timeout(isolated_home: Path) -> None:
     """Unbounded, `run_logged` waits forever on a daemon that accepts and never answers."""
-    from lepika import config
-
     config.save(config.Config(mode="server"))
     fake = machine(
         which={"docker": "/usr/bin/docker"}, stdout={"docker info --format": '{"nvidia": {}}'}
@@ -290,8 +279,6 @@ def test_a_gpu_probe_that_times_out_is_a_red_check_not_an_abort(isolated_home: P
 
 
 def test_the_gpu_probe_is_bounded_by_a_timeout(isolated_home: Path) -> None:
-    from lepika import config
-
     config.save(config.Config(mode="server"))
     fake = machine(
         which={"docker": "/usr/bin/docker"}, stdout={"docker info --format": '{"nvidia": {}}'}
@@ -352,8 +339,6 @@ def test_an_engine_that_is_not_answering_gets_no_cloud_row(isolated_home: Path) 
 
 def test_a_remote_engine_gets_no_cloud_row(isolated_home: Path) -> None:
     """A `lepika connect` engine is the user's other machine, not ours to report on."""
-    from lepika import config
-
     config.save(config.Config(engine_managed=False, engine_url="http://gpu-box:11435"))
     fake = machine(
         engine_url="http://gpu-box:11435", stdout={"ps": "/x/Ollama.app/Contents/MacOS/Ollama"}
@@ -366,8 +351,6 @@ def test_a_remote_engine_gets_no_cloud_row(isolated_home: Path) -> None:
 
 
 def test_server_mode_gets_no_cloud_or_desktop_rows(isolated_home: Path) -> None:
-    from lepika import config
-
     config.save(config.Config(mode="server"))
     fake = machine(which={"docker": "/usr/bin/docker"}, stdout={"docker info --format": "{}"})
     names = {r.name for r in doctor.run_checks(info(os_name="macos"), sys=fake)}
@@ -427,8 +410,6 @@ def test_a_process_list_it_cannot_decode_still_gives_every_row(
 
 
 def test_the_cloud_probe_keeps_an_engine_key_out_of_every_row(isolated_home: Path) -> None:
-    from lepika import config
-
     canary = "canary-key-77ab"
     config.save(config.Config(engine_key=canary))
     fake = machine(cloud=_status_error(401))
@@ -481,8 +462,6 @@ def test_the_cloud_fix_follows_the_service_users_home(isolated_home: Path) -> No
 
 def test_the_cloud_fix_says_when_the_user_said_no(isolated_home: Path) -> None:
     """`lepika` won't ask again, so "run `lepika`" alone would be a fix that does nothing."""
-    from lepika import config
-
     declined = str(Path.home() / ".ollama" / "server.json")
     config.save(config.Config(ollama_cloud_declined=(declined,)))
     rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=CLOUD_ON))}
@@ -495,8 +474,6 @@ def test_the_cloud_fix_says_when_the_user_said_no(isolated_home: Path) -> None:
 
 
 def test_a_no_for_another_ollama_leaves_the_cloud_fix_as_it_was(isolated_home: Path) -> None:
-    from lepika import config
-
     config.save(config.Config(ollama_cloud_declined=("/usr/share/ollama/.ollama/server.json",)))
     rows = {r.name: r for r in doctor.run_checks(info(), sys=machine(cloud=CLOUD_ON))}
     assert rows[CLOUD_ROW].hint == CLOUD_FIX
@@ -506,3 +483,105 @@ def test_an_engine_with_its_cloud_off_asks_nothing_of_systemd(isolated_home: Pat
     fake = machine(which=SYSTEMD)
     doctor.run_checks(info(), sys=fake)
     assert not any(cmd[0] == "systemctl" for cmd in fake.ran)
+
+
+def hosted_checks(sys: FakeSystem) -> dict[str, doctor.CheckResult]:
+    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
+    return {r.name: r for r in doctor.run_checks(info(), sys=sys)}
+
+
+def test_a_hosted_engine_behind_an_open_link_is_all_green(isolated_home: Path) -> None:
+    sys = SshSystem(webui=True)
+    sys.link_up("gpu-box")
+    rows = hosted_checks(sys)
+    assert all(r.ok for r in rows.values())
+    assert {"SSH installed", "Link to gpu-box open"} <= set(rows)
+    assert "Ollama installed" not in rows and CLOUD_ROW not in rows
+
+
+def test_a_closed_link_is_two_red_rows_that_say_lepika_up(isolated_home: Path) -> None:
+    sys = SshSystem(webui=True)
+    rows = hosted_checks(sys)
+    assert [name for name, r in rows.items() if not r.ok] == [
+        "Link to gpu-box open",
+        "Engine responding",
+    ]
+    assert rows["Link to gpu-box open"].hint == "Run `lepika up`"
+    assert rows["Engine responding"].hint == (
+        "Run `lepika up` to reopen the link; if it stays down, `ssh gpu-box lepika doctor`"
+    )
+    assert sys.opened() == [], "a diagnosis opens nothing"
+
+
+def test_no_ssh_is_its_own_red_row(isolated_home: Path) -> None:
+    rows = hosted_checks(SshSystem(which={"uv": "/usr/bin/uv"}))
+    assert not rows["SSH installed"].ok
+    assert "OpenSSH" in rows["SSH installed"].hint
+
+
+@pytest.mark.parametrize("answer", [401, None], ids=["key-refused", "no-answer"])
+def test_no_hosted_hint_points_at_the_tunnel_url(
+    isolated_home: Path, tmp_path: Path, answer: int | None
+) -> None:
+    """`lepika connect http://127.0.0.1:11436` would turn the link into a plain URL remote."""
+    cfg = config.with_hosted_engine(config.Config(), "gpu-box")
+
+    def refuses(request: Any) -> Any:
+        if answer is None:
+            raise DOWN
+        raise urllib.error.HTTPError(request.full_url, answer, "no", {}, None)  # type: ignore[arg-type]
+
+    sys = FakeSystem(urls=refuses)
+    ref = models.parse_model_ref("qwen3:8b")
+    weights = tmp_path / "x.gguf"
+    weights.write_bytes(b"GGUF")
+    url, managed = cfg.engine_url, cfg.engine_managed
+    calls = [
+        lambda: engine.list_models(url, managed=managed, host="gpu-box", sys=sys),
+        lambda: engine.delete_model(url, "m", managed=managed, host="gpu-box", sys=sys),
+        lambda: engine.pull_model(url, ref, managed=managed, host="gpu-box", sys=sys, ui=FakeUI()),
+        lambda: engine.create_from_gguf(
+            url, "m", [weights], managed=managed, host="gpu-box", sys=sys, ui=FakeUI()
+        ),
+    ]
+    errors = [health.engine_unreachable(cfg)]
+    for call in calls:
+        with pytest.raises(FriendlyError) as err:
+            call()
+        errors.append(err.value)
+    lines = [f"{e.problem} {e.fix}" for e in errors]
+    assert all("gpu-box" in line for line in lines), lines
+    assert all("`lepika up`" in e.fix and "`lepika connect --local`" in e.fix for e in errors)
+    lines += [r.hint for r in hosted_checks(SshSystem()).values()]
+    for broken in (
+        SshSystem(silent={"gpu-box"}),
+        SshSystem(unreachable={"gpu-box"}),
+        SshSystem(platform="win32"),
+        SshSystem(which={}),
+    ):
+        with pytest.raises(FriendlyError) as err:
+            hosted.ensure(cfg, sys=broken)
+        lines.append(f"{err.value.problem} {err.value.fix}")
+        if broken.platform_tag == "win32":
+            assert "`lepika connect --local`" in err.value.fix
+    for line in lines:
+        assert "http://127.0.0.1:11436" not in line
+        assert "expose" not in line
+
+
+@pytest.mark.parametrize(
+    "args", [["model", "list"], ["model", "rm", "m"], ["model", "add", "m:1b"]]
+)
+def test_the_model_commands_name_the_box_when_its_link_breaks(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
+    # The link was fine when it was checked, and broke right after.
+    monkeypatch.setattr(health, "api_up", lambda url, **k: True)
+    sys = FakeSystem(urls=lambda request: (_ for _ in ()).throw(DOWN))
+    paths.lepika_home().mkdir(parents=True, exist_ok=True)
+    link.socket_path("gpu-box").touch()
+    result = runner.invoke(cli.app, args, obj=fakes.deps(sys=sys, machine=info()))
+    assert isinstance(result.exception, FriendlyError), result.output
+    assert "gpu-box" in result.exception.problem
+    assert "`lepika up`" in result.exception.fix

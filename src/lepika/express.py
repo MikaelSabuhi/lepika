@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import health, log, offline_models, ollama, ollama_cloud, openwebui
+from lepika import health, hosted, log, offline_models, ollama, ollama_cloud, openwebui
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -38,11 +38,7 @@ class ExpressBackend:
         wizard pulls a model here), then the UI that talks to it. `lepika up` passes no
         hook; the wizard passes its pull.
         """
-        if cfg.engine_managed:
-            self._ensure_ollama(info, cfg)
-        else:
-            # Someone else runs this engine: never install or start anything for it.
-            health.check_remote_engine(cfg, sys=self.sys)
+        self.ensure_engine(info, cfg)
         # Logged once the engine is really up, like Server: a pre-flight that refused
         # started no stack, and a `stack.up` above its own failure line reads as one that did.
         log.get_logger().info("stack.up", mode="express", engine_managed=cfg.engine_managed)
@@ -69,11 +65,16 @@ class ExpressBackend:
             self.ui.say("Restarted Ollama to apply privacy settings.")
 
     def stop(self, info: Machine, cfg: Config) -> bool:
-        """`lepika down` in Express mode: stop OpenWebUI; Ollama stays as a shared service."""
-        # The port is what proves the recorded pid is still our OpenWebUI.
-        stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
-        log.get_logger().info("stack.down", mode="express", stopped=stopped)
-        return stopped
+        """`lepika down` in Express mode: stop OpenWebUI and close the SSH link, if any;
+        the engine stays, here as a shared service and on another machine as its own."""
+        # The link is closed even when the UI will not stop, whose error is then the one shown.
+        with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):
+            # The port is what proves the recorded pid is still our OpenWebUI.
+            stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
+            log.get_logger().info("stack.down", mode="express", stopped=stopped)
+        # Last, as it may raise: the UI is stopped by then.
+        closed = bool(cfg.engine_host) and hosted.close_link(cfg.engine_host, sys=self.sys)
+        return stopped or closed
 
     def update(self, info: Machine, cfg: Config) -> list[UpdateStep]:
         """`lepika update` in Express mode: upgrade the engine (if ours) and OpenWebUI."""
@@ -148,9 +149,12 @@ class ExpressBackend:
         return True
 
     def ensure_engine(self, info: Machine, cfg: Config) -> None:
-        """Have the engine ready to pull a model into: ours started, a remote one checked."""
+        """Have the engine answering: ours started, a hosted one's link opened, a remote
+        one checked."""
         if cfg.engine_managed:
             self._ensure_ollama(info, cfg)
+        elif cfg.engine_host:
+            hosted.ensure(cfg, sys=self.sys)
         else:
             # A remote engine is someone else's to run: check it, never install for it.
             health.check_remote_engine(cfg, sys=self.sys)

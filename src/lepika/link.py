@@ -74,6 +74,25 @@ def socket_path(host: str) -> Path:
     return lepika_home() / f"link-{hashlib.sha256(host.encode()).hexdigest()[:8]}.sock"
 
 
+def engine_unreachable(host: str) -> FriendlyError:
+    """What the engine on `host` is when it does not answer through the link."""
+    # Never the tunnel's URL: `lepika connect` with it would drop the host from the config.
+    return FriendlyError(
+        f"The engine on {host} is not answering through SSH.",
+        "Run `lepika up` to reopen the link, or `lepika connect --local` to go back to a "
+        "local engine.",
+    )
+
+
+def engine_refused(host: str) -> FriendlyError:
+    """What the engine on `host` is when it wants a key: the link has none to give."""
+    return FriendlyError(
+        f"The engine on {host} asks for an API key, which the SSH link doesn't carry.",
+        f"Check what answers on port {ENGINE_PORT} there, then run `lepika up` — or "
+        "`lepika connect --local` to go back to a local engine.",
+    )
+
+
 def open_argv(host: str) -> list[str]:
     """Open the shared connection: the one call that reads the user's SSH config."""
     options = [word for option in _OPEN_OPTIONS for word in ("-o", option)]

@@ -65,6 +65,37 @@ problem? [SECURITY.md](../SECURITY.md) says how to report it privately.
 
 The chat UI runs where you are; the models run where the GPU is.
 
+### Over SSH
+
+If `ssh gpu-box` logs you in without a password prompt (a key or an agent), one command
+on your Mac or Linux laptop is all it takes there:
+
+```sh
+lepika connect gpu-box       # an SSH alias, a host name or user@host; opens the chat
+lepika up                    # later: reopens the link when it is closed
+lepika down                  # stops the UI here and closes the link
+lepika connect --local       # back to this machine
+```
+
+Nothing new is shared with the network: the box needs no `lepika expose`, no key and no
+Docker, and LePika changes nothing about how its engine listens. Your chats travel
+inside the SSH connection, which ends on your laptop at `127.0.0.1:11436`. If another
+program has that port, set `link_port` in `~/.lepika/config.toml` and connect again.
+
+The box's Ollama has to be running already, on its usual port 11434: LePika runs no
+command there, so start it with `lepika up` on the box (`ssh gpu-box lepika up`). A box
+serving a full-weight repo on vLLM can't be used this way yet. The link does not repair
+itself: after your laptop sleeps or the box restarts, run `lepika up`.
+
+This laptop has to be in Express mode, and a Windows laptop can't open the link yet; the
+box can run either mode. What LePika asks of `ssh`, exactly, is in the
+[privacy page](privacy.md#over-ssh).
+
+### Over the network, with a key
+
+For everything else (a Windows or Server-mode laptop, a box you can't SSH to), the box
+can share its engine on your network:
+
 ```sh
 lepika expose                         # on the box: prints the connect line, and the key on its own line
 lepika connect http://gpu-box:11435   # on your laptop: paste the key when asked
@@ -85,10 +116,15 @@ connected to — with that engine's own key, if it has one. It prints the addres
 box would dial out on, plus every other address it answers on when there is more than
 one — the one your laptop can reach is not always the first.
 
+**This way is unencrypted HTTP.** The key and your chats cross the network as plain text,
+so use it only on a network you trust, or use SSH instead.
+
 `--show` reprints the connect line and the key, `--rotate` issues a new key (machines
 that already connected have to run `lepika connect` again and paste it), `--off` goes
 back to localhost only. If the box runs a full-weight repo on vLLM, `lepika expose`
-prints an OpenAI-compatible URL to add in OpenWebUI instead of a `connect` line.
+prints an OpenAI-compatible URL instead of a `connect` line. An OpenAI connection added
+in the admin panel of an OpenWebUI that LePika runs does not survive a restart: every
+start goes back to the one engine LePika set.
 
 LePika never installs or starts anything on an engine it didn't set up — it only
 checks that it answers, and says so plainly when it doesn't. If the chat UI is already

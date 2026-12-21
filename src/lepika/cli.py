@@ -10,7 +10,7 @@ import os
 import sys as _sys
 import traceback
 import webbrowser
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn, TextIO
@@ -28,11 +28,13 @@ from lepika import (
     detect,
     engine,
     health,
+    hosted,
     link,
     log,
     mlx,
     models,
     ollama,
+    openwebui,
     paths,
     server,
     serving,
@@ -229,6 +231,8 @@ def status(
     )
     # Which machine answered matters once the engine can live somewhere else.
     where = cfg.engine_url + ("" if cfg.engine_managed else " (remote)")
+    if cfg.engine_host:
+        where = f"{cfg.engine_host}, through SSH (127.0.0.1:{cfg.link_port})"
     if vllm:
         where = server.VLLM_URL
     table.add_row("Engine URL", escape(where))
@@ -355,10 +359,65 @@ def _engine_key(url: str, given: str, deps: Deps) -> str:
     return key
 
 
+@contextlib.contextmanager
+def _stopping_ui_on_failure(info: Machine, cfg: config.Config, *, sys: System) -> Iterator[None]:
+    """Stop the UI on `cfg`'s port when the block that switches it fails, Ctrl+C included.
+
+    One still starting would come up later on an engine the config does not name, and a
+    UI that answers is left alone by every `lepika up`. A failed stop is only logged.
+    """
+    try:
+        yield
+    except BaseException:
+        try:
+            openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=sys)
+        except Exception as exc:
+            log.get_logger().warning("webui.stop_failed", error=str(exc))
+        raise
+
+
+def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
+    """Use the engine on `host` through the user's own SSH login, and open the chat."""
+    hosted.refuse_windows(sys=deps.sys)
+    if cfg.mode == "server":
+        raise FriendlyError(
+            "The SSH link needs Express mode here.",
+            "Run `lepika --mode express`, or use `lepika expose` there and "
+            "`lepika connect http://…` here.",
+        )
+    info = deps.machine()
+    linked = cfg.engine_host == host
+    if cfg.engine_host and not linked:
+        # Both links would use the same local port. One that stays open stops the switch.
+        hosted.close_link(cfg.engine_host, sys=deps.sys)
+    new = config.with_hosted_engine(cfg, host)
+    chosen = deps.backends(new)
+
+    def switch() -> str:
+        chosen.apply_engine_change(info, new)
+        return chosen.start(info, new)
+
+    # A link must not outlive the config that names its box; one the config named already
+    # is not this command's to close.
+    with hosted.closing_on_failure("" if linked else host, sys=deps.sys):
+        if not hosted.ensure_link(host, cfg.link_port, sys=deps.sys):
+            raise hosted.engine_silent(host, f"lepika connect {host}")
+        with _stopping_ui_on_failure(info, new, sys=deps.sys):
+            url = config.save_after(new, switch)
+    log.get_logger().info("engine.connect", host=host)
+    deps.ui.say(
+        f"[green]✓ Linked to[/green] {host} through SSH. Nothing new listens on your network."
+    )
+    _ready(new, url, ui=deps.ui)
+
+
 @app.command()
 def connect(
     ctx: typer.Context,
-    url: str | None = typer.Argument(None, help="Engine URL, e.g. http://gpu-box:11435"),
+    target: str | None = typer.Argument(
+        None,
+        help="An engine URL (http://gpu-box:11435) or a machine you can SSH to (gpu-box)",
+    ),
     key: str = typer.Option(
         "",
         "--key",
@@ -379,20 +438,35 @@ def connect(
 
         # A withdrawal: saved first, so a failed switch still leaves the next
         # `lepika up` on the local engine.
-        if config.save_before(local_cfg, go_local):
+        with hosted.closing_on_failure(cfg.engine_host, sys=deps.sys):
+            restarted = config.save_before(local_cfg, go_local)
+        if restarted:
             deps.ui.say("[green]✓ Using the local engine again[/green] — OpenWebUI restarted.")
         else:
             deps.ui.say("[green]✓ Using the local engine again.[/green] Run `lepika up`.")
+        if cfg.engine_host:
+            # Last, as it may raise: the switch is done and said by then.
+            hosted.close_link(cfg.engine_host, sys=deps.sys)
         return
-    if url is None:
-        raise typer.BadParameter("Give an engine URL, or --local.")
-    url = url.rstrip("/")
-    if not url.startswith(("http://", "https://")):
-        # `gpu-box:11435` parses as a scheme, so every probe of it fails obscurely.
-        raise FriendlyError(
-            "Engine URLs start with http:// or https://",
-            "Give the whole address, e.g. `lepika connect http://gpu-box:11435`.",
-        )
+    if target is None:
+        raise typer.BadParameter("Give an engine URL, a machine you can SSH to, or --local.")
+    match link.target_kind(target):
+        case "ssh":
+            if key:
+                raise FriendlyError(
+                    "`--key` is for an engine reached by URL; an SSH host needs none.",
+                    f"Run `lepika connect {target}` without `--key`.",
+                )
+            return _connect_host(target, cfg, deps)
+        case "other":
+            # `gpu-box:11435` among them: with no scheme it could be meant either way.
+            raise FriendlyError(
+                "That is neither an engine URL nor a machine name SSH accepts.",
+                "Give a URL like `lepika connect http://gpu-box:11435`, or an SSH name like "
+                "`lepika connect gpu-box`.",
+            )
+        case "url":
+            url = target.rstrip("/")
     key = _engine_key(url, key, deps)
     remote = dataclasses.replace(
         cfg, engine_managed=False, engine_url=url, engine_key=key, engine_host=""
@@ -408,6 +482,8 @@ def connect(
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)} — OpenWebUI restarted.")
     else:
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)}. Run `lepika up`.")
+    if cfg.engine_host:
+        hosted.close_link(cfg.engine_host, sys=deps.sys)
 
 
 # The one line LePika prints its API key on.
@@ -650,7 +726,11 @@ def model_list(ctx: typer.Context) -> None:
     cfg = config.load()
     _refuse_ollama_only(cfg, "there is no Ollama model list to show.")
     installed = engine.list_models(
-        cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=deps.sys
+        cfg.engine_url,
+        key=cfg.engine_key,
+        managed=cfg.engine_managed,
+        host=cfg.engine_host,
+        sys=deps.sys,
     )
     if not installed:
         deps.ui.say("No models yet — run `lepika model add`.", markup=False)
@@ -674,7 +754,12 @@ def model_rm(
     cfg = config.load()
     _refuse_ollama_only(cfg, "there is nothing to remove from Ollama.")
     engine.delete_model(
-        cfg.engine_url, name, key=cfg.engine_key, managed=cfg.engine_managed, sys=deps.sys
+        cfg.engine_url,
+        name,
+        key=cfg.engine_key,
+        managed=cfg.engine_managed,
+        host=cfg.engine_host,
+        sys=deps.sys,
     )
     deps.ui.say(f"[green]✓ Removed:[/green] {escape(name)}")
     if cfg.model and engine.same_model(name, cfg.model):

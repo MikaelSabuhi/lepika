@@ -748,3 +748,34 @@ def test_a_switch_whose_pull_fails_keeps_server_and_the_old_model(
     assert isinstance(result.exception, FriendlyError)
     assert config.load() == config.Config(mode="server", model="previous:model")
     assert switching == ["express"]
+
+
+def test_mode_server_is_refused_while_hosted(
+    switching: list[str], backends: Backends, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hosted = config.with_hosted_engine(config.Config(), "gpu-box")
+    config.save(hosted)
+    monkeypatch.setattr(ui, "REAL", FakeUI())
+    result = runner.invoke(cli.app, ["--mode", "server"])
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == (
+        "This machine uses gpu-box's engine, which needs Express mode here."
+    )
+    assert result.exception.fix == "Run `lepika connect --local` first."
+    assert switching == []
+    assert backends.selected == []
+    assert config.load() == hosted
+
+
+@pytest.mark.parametrize("args", [[], ["--mode", "express"]], ids=["bare", "express"])
+def test_the_mode_question_is_skipped_while_hosted(
+    switching: list[str], backends: Backends, monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
+    face = FakeUI(answers=["1"])  # the model, and nothing else
+    monkeypatch.setattr(ui, "REAL", face)
+    result = runner.invoke(cli.app, args)
+    assert result.exit_code == 0, result.output
+    assert len(face.asked) == 1
+    assert switching == []
+    assert config.load() == config.with_hosted_engine(config.Config(model="llama3.2:3b"), "gpu-box")

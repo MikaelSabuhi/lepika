@@ -11,6 +11,13 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - The servers LePika starts in the background no longer hold on to the terminal's input.
 
+### Security
+
+- The engine LePika starts listens on `127.0.0.1` only, whatever `OLLAMA_HOST` your
+  shell holds; before, an exported `OLLAMA_HOST=0.0.0.0` opened it to your network. An
+  engine an older LePika started is restarted once by the next `lepika up`. An Ollama
+  you start yourself is adopted as it is.
+
 ## [0.3.0] - 2026-12-08
 
 ### Added

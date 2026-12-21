@@ -293,6 +293,7 @@ def test_start_ollama_spawns_serve_with_its_log(isolated_home: Path) -> None:
                 "HOME": "/h",
                 "OLLAMA_NO_CLOUD": "1",
                 "OLLAMA_CONTEXT_LENGTH": str(config.DEFAULT_CONTEXT_LENGTH),
+                "OLLAMA_HOST": "127.0.0.1:11434",
             },
             logs_dir() / "ollama.log",
         )
@@ -844,6 +845,35 @@ def test_ollama_env_lets_the_shell_win() -> None:
     assert env["OLLAMA_CONTEXT_LENGTH"] == "65536"
 
 
+def test_a_shell_ollama_host_never_reaches_the_engine() -> None:
+    env = ollama.ollama_env(16384, {"OLLAMA_HOST": "0.0.0.0"})
+    assert env["OLLAMA_HOST"] == "127.0.0.1:11434"
+
+
+@pytest.mark.parametrize(
+    ("url", "bind"),
+    [
+        ("http://127.0.0.1:11500", "127.0.0.1:11500"),
+        ("http://localhost:11434", "127.0.0.1:11434"),
+        ("http://[::1]:11434", "[::1]:11434"),
+        ("http://192.168.1.5:11434", "127.0.0.1:11434"),  # managed: never network-facing
+        ("http://0.0.0.0:11434", "127.0.0.1:11434"),
+        ("http://[::]:11434", "127.0.0.1:11434"),
+        ("http://127.0.0.1", "127.0.0.1:11434"),
+    ],
+)
+def test_bind_address_is_always_loopback(url: str, bind: str) -> None:
+    assert ollama.bind_address(url) == bind
+
+
+@pytest.mark.parametrize("url", ["http://127.0.0.1:port", "http://127.0.0.1:99999", "http://[::1"])
+def test_bind_address_of_a_malformed_url_is_friendly(url: str) -> None:
+    """config.toml is the user's to edit, and only the scheme is checked on load."""
+    with pytest.raises(FriendlyError) as exc:
+        ollama.bind_address(url)
+    assert "engine_url" in exc.value.fix
+
+
 def test_start_ollama_passes_the_context_length_to_serve() -> None:
     machine = FakeSystem(environ={"HOME": "/h"})
     ollama.start_ollama(context_length=8192, sys=machine)
@@ -861,6 +891,17 @@ def test_ensure_ollama_starts_the_engine_with_the_configured_context_length(
     ollama.ensure_ollama(info_for("linux"), context_length=8192, sys=machine)
     _, env, _log = machine.spawned[0]
     assert env["OLLAMA_CONTEXT_LENGTH"] == "8192"
+
+
+def test_ensure_ollama_starts_the_engine_on_the_configured_port(isolated_home: Path) -> None:
+    url = "http://127.0.0.1:11500"
+    machine = answering(
+        False, True, url=url, which=INSTALLED, environ={"OLLAMA_HOST": "0.0.0.0:11500"}
+    )
+    ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    _, env, _log = machine.spawned[0]
+    assert env["OLLAMA_HOST"] == "127.0.0.1:11500"
+    assert (paths.lepika_home() / "ollama.bind").read_text() == "127.0.0.1:11500"
 
 
 def test_context_note_when_someone_elses_engine_was_already_up(isolated_home: Path) -> None:
@@ -1055,6 +1096,49 @@ def test_owned_ollama_restarted_once_on_new_fingerprint(
 
 def test_adopted_ollama_never_restarted_for_privacy(isolated_home: Path) -> None:
     """brew services, systemd, the tray app: no pid file, so never LePika's to restart."""
+    engine = OurEngine()
+    assert engine.ensure(context_length=16384) is False
+    assert engine.killed == []
+    assert engine.spawned == []
+
+
+def test_an_engine_started_before_the_bind_was_pinned_is_restarted_once(
+    isolated_home: Path,
+) -> None:
+    """Started when a shell OLLAMA_HOST still reached it, it may be listening on every
+    interface; `down` leaves it running, so `up` restarts it."""
+    paths.pid_file("ollama").write_text("4242")
+    (paths.lepika_home() / "ollama.context").write_text("16384")
+    (paths.lepika_home() / "ollama.privacy").write_text(privacy.fingerprint("ollama"))
+    engine = OurEngine(environ={"OLLAMA_HOST": "0.0.0.0"})
+    assert engine.ensure(context_length=16384) is True
+    assert engine.killed == [4242]
+    assert [env["OLLAMA_HOST"] for _, env, _log in engine.spawned] == ["127.0.0.1:11434"]
+    assert _restart_reasons() == ["bind"]
+    assert engine.ensure(context_length=16384) is False
+    assert engine.killed == [4242]
+    assert len(engine.spawned) == 1
+
+
+def test_a_different_bind_record_restarts_nothing(isolated_home: Path) -> None:
+    """`engine_url` moved to a port another Ollama answers on: that one is adopted, and
+    ours, recorded on the old port, is not what answers there."""
+    url = "http://127.0.0.1:11500"
+    machine = answering(
+        True, url=url, which=INSTALLED, stdout={"ps -p 4242": "/usr/local/bin/ollama\n"}
+    )
+    ollama.start_ollama(context_length=16384, sys=machine)
+    assert (paths.lepika_home() / "ollama.bind").read_text() == "127.0.0.1:11434"
+    restarted = ollama.ensure_ollama(info_for("linux"), context_length=16384, url=url, sys=machine)
+    assert restarted is False
+    assert machine.signals == []
+    assert len(machine.spawned) == 1
+
+
+def test_an_adopted_engine_is_never_restarted_for_its_bind(isolated_home: Path) -> None:
+    """Current in everything but the bind record, and no pid file: not LePika's to touch."""
+    (paths.lepika_home() / "ollama.context").write_text("16384")
+    (paths.lepika_home() / "ollama.privacy").write_text(privacy.fingerprint("ollama"))
     engine = OurEngine()
     assert engine.ensure(context_length=16384) is False
     assert engine.killed == []
@@ -1808,3 +1892,12 @@ def test_a_failed_restart_after_a_failed_swap_keeps_the_swaps_error(
     entry = json.loads((logs_dir() / "lepika.log").read_text().splitlines()[-1])
     assert entry["event"] == "ollama.update.restart_failed"
     assert entry["error"] == "PermissionError"
+
+
+def test_a_restart_after_a_failed_swap_listens_on_the_configured_address(
+    isolated_home: Path,
+) -> None:
+    url = "http://127.0.0.1:11500"
+    machine = answering(True, url=url)
+    ollama._restart_after_failed_swap(config.Config(engine_url=url), sys=machine)
+    assert [env["OLLAMA_HOST"] for _, env, _log in machine.spawned] == ["127.0.0.1:11500"]

@@ -88,7 +88,7 @@ else the process gets, so a value in your shell never overrides them.
 | Process | What LePika sets | Why | Upstream |
 | --- | --- | --- | --- |
 | Every process | Removes `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, `OPENAI_API_KEY(S)`, `OPENAI_API_BASE_URL(S)` and `LEPIKA_ENGINE_KEY` | A token in your shell is yours, not the tool's; one that needs a token gets it from LePika, and only when it must | — |
-| Ollama | `OLLAMA_NO_CLOUD=1` | No calls to ollama.com for cloud features ([below](#ollama)) | `envconfig/config.go:443` (Ollama v0.40.21) |
+| Ollama | `OLLAMA_NO_CLOUD=1`; removes your shell's `OLLAMA_HOST`, and an engine LePika starts gets its own, on `127.0.0.1` | No calls to ollama.com for cloud features, and no engine open to your network ([below](#ollama)) | `envconfig/config.go:443` (Ollama v0.40.21) |
 | The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
 | Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
@@ -112,6 +112,10 @@ off.
 **The Ollama LePika starts** runs with `OLLAMA_NO_CLOUD=1`, from the same table as
 every other process, so its cloud calls are off from its first start. So does the
 Ollama container in Server mode.
+
+It listens on `127.0.0.1` only, whatever `OLLAMA_HOST` your shell holds (on `[::1]` if
+that is the address in your `engine_url`). One that an older LePika started is restarted
+once by the next `lepika up`. An Ollama you start yourself is adopted as it is.
 
 **On Linux**, before Ollama's install script runs (on setup and on `lepika update`),
 LePika writes the systemd drop-in

@@ -214,6 +214,18 @@ def test_enforce_keeps_an_explicit_env_otherwise_as_given() -> None:
     assert env == {"HF_TOKEN": "t", "A": "1", "OLLAMA_NO_CLOUD": "1"}
 
 
+def test_an_inherited_ollama_host_is_stripped() -> None:
+    env = privacy.enforce(["ollama", "serve"], None, {"OLLAMA_HOST": "0.0.0.0", "PATH": "/bin"})
+    assert env == {"PATH": "/bin", "OLLAMA_NO_CLOUD": "1"}
+
+
+def test_the_ollama_cli_still_reaches_the_configured_engine() -> None:
+    """Only the shell's OLLAMA_HOST is dropped: `ollama create` names its engine itself."""
+    url = "http://127.0.0.1:11500"
+    env = privacy.enforce(["ollama", "create"], {"OLLAMA_HOST": url}, {"OLLAMA_HOST": "0.0.0.0"})
+    assert env["OLLAMA_HOST"] == url
+
+
 def test_enforce_none_env_uses_base_env() -> None:
     environ = {"PATH": "/bin", "HF_TOKEN": "c", "HOMEBREW_NO_ANALYTICS": "0"}
     assert privacy.enforce(["brew", "install", "ollama"], None, environ) == privacy.base_env(

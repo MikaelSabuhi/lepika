@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import http.client
+import ipaddress
 import re
 import shutil
 import stat
@@ -105,6 +106,7 @@ _TAGGED_DOWNLOAD = re.compile(
     r"https://github\.com/ollama/ollama/releases/download/v([^/?#]+)/[^/?#]+"
 )
 _PROBE_TIMEOUT = 5.0
+_OLLAMA_PORT = 11434  # where `ollama serve` listens unless told otherwise
 
 # Ollama's standalone Windows build, one zip per platform (Windows names x64 "AMD64").
 # It carries NVIDIA's CUDA runtime; AMD's ROCm runtime and the MLX engine are zips of
@@ -453,22 +455,55 @@ def install_mlx_bundle(into: Path, *, sys: System) -> None:
         archive.unlink(missing_ok=True)
 
 
-def ollama_env(context_length: int, environ: Mapping[str, str]) -> dict[str, str]:
+def bind_address(url: str) -> str:
+    """The `host:port` an engine LePika starts for `url` listens on: always loopback.
+
+    Ollama checks no key of its own, so one that LePika starts is never reachable from
+    the network, whatever host `engine_url` names.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname or "", parts.port or _OLLAMA_PORT
+    except ValueError as exc:
+        raise FriendlyError(
+            "The engine address in config.toml is not a valid URL.",
+            f'Set `engine_url` in {lepika_home() / "config.toml"} to "{DEFAULT_ENGINE_URL}".',
+        ) from exc
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None  # a name, `localhost` included
+    if ip is None or not ip.is_loopback:
+        return f"127.0.0.1:{port}"
+    return f"[{ip}]:{port}" if ip.version == 6 else f"{ip}:{port}"
+
+
+def ollama_env(
+    context_length: int, environ: Mapping[str, str], url: str = DEFAULT_ENGINE_URL
+) -> dict[str, str]:
     """The environment `ollama serve` starts with: its privacy profile, plus the context
-    length.
+    length and the loopback address it listens on.
 
     Ollama has no config file; `OLLAMA_CONTEXT_LENGTH` is how its default context is
     set, and it defaults to 4096 — one pasted document over the limit on any model.
     A value already in the shell wins over config.toml, as `HF_TOKEN` does in Server
     mode: what the user just exported is the freshest intent they have.
+    `OLLAMA_HOST` is the exception: a shell's `0.0.0.0` would open the engine to the
+    network, so it always comes from `url`.
     """
     env = privacy.base_env("ollama", environ)
     env.setdefault("OLLAMA_CONTEXT_LENGTH", str(context_length))
+    env["OLLAMA_HOST"] = bind_address(url)
     return env
 
 
-def start_ollama(context_length: int = DEFAULT_CONTEXT_LENGTH, *, sys: System) -> None:
-    env = ollama_env(context_length, sys.environ)
+def start_ollama(
+    context_length: int = DEFAULT_CONTEXT_LENGTH,
+    *,
+    url: str = DEFAULT_ENGINE_URL,
+    sys: System,
+) -> None:
+    env = ollama_env(context_length, sys.environ, url)
     try:
         pid = sys.spawn(
             [mlx.ollama_binary(sys=sys), "serve"], env=env, log=logs_dir() / "ollama.log"
@@ -488,6 +523,9 @@ def start_ollama(context_length: int = DEFAULT_CONTEXT_LENGTH, *, sys: System) -
     # Likewise its privacy settings: an engine started before they changed keeps the
     # old environment for as long as it runs.
     _privacy_record().write_text(privacy.fingerprint("ollama"))
+    # And the address it listens on: an engine from before this record may have taken a
+    # shell's OLLAMA_HOST, and be open to the network.
+    _bind_record().write_text(env["OLLAMA_HOST"])
 
 
 def _context_record() -> Path:
@@ -496,6 +534,10 @@ def _context_record() -> Path:
 
 def _privacy_record() -> Path:
     return lepika_home() / "ollama.privacy"
+
+
+def _bind_record() -> Path:
+    return lepika_home() / "ollama.bind"
 
 
 def _process_listing(cmd: list[str], *, sys: System, timeout: float | None = None) -> str:
@@ -620,8 +662,9 @@ def ensure_ollama(
 ) -> bool:
     """Install Ollama if it is missing, and have an engine answering on `url`.
 
-    True when an engine of ours was restarted because its privacy settings changed,
-    so the caller can say why the engine went away for a moment.
+    True when an engine of ours was restarted because its privacy settings changed or
+    it predates the loopback-only address, so the caller can say why the engine went
+    away for a moment.
     """
 
     def answering() -> bool:
@@ -634,16 +677,25 @@ def ensure_ollama(
         # Only an engine we started is ours to restart; any other keeps its own
         # setting and `context_note` says where it lives. A missing record is an
         # engine from before LePika set one at all: Ollama's 4096, not the config,
-        # and none of the privacy settings.
-        wanted = ollama_env(context_length, sys.environ)["OLLAMA_CONTEXT_LENGTH"]
-        for_privacy = _launched_privacy() != privacy.fingerprint("ollama")
-        stale = for_privacy or _launched_context() != wanted
-        if not stale or not _ours(info.os, sys=sys):
+        # none of the privacy settings, and whatever address the shell gave it.
+        env = ollama_env(context_length, sys.environ, url)
+        wanted = env["OLLAMA_CONTEXT_LENGTH"]
+        if _launched_privacy() != privacy.fingerprint("ollama"):
+            reason, for_privacy = "privacy", True
+        elif not _bind_record().exists():
+            # Missing only: a record of another address means `engine_url` has moved,
+            # and what answers there is not the engine we started.
+            reason, for_privacy = "bind", True
+            wanted = env["OLLAMA_HOST"]
+        elif _launched_context() != wanted:
+            reason = "context_length"
+        else:
             return False
-        reason = "privacy" if for_privacy else "context_length"
+        if not _ours(info.os, sys=sys):
+            return False
         log.get_logger().info("engine.restart", reason=reason, wanted=wanted)
         stop_ollama(info.os, url, rerun="lepika up", sys=sys)
-    start_ollama(context_length=context_length, sys=sys)
+    start_ollama(context_length=context_length, url=url, sys=sys)
     health.wait_for(answering, 30, "Ollama API", sys=sys)
     return for_privacy
 
@@ -1000,7 +1052,7 @@ def _restart_after_failed_swap(cfg: Config, *, sys: System) -> None:
     failure: a refused file is an OSError, not a FriendlyError. Its type only, as its
     text can name a path under the user's home."""
     try:
-        start_ollama(context_length=cfg.context_length, sys=sys)
+        start_ollama(context_length=cfg.context_length, url=cfg.engine_url, sys=sys)
         health.wait_for(lambda: health.api_up(cfg.engine_url, sys=sys), 30, "Ollama API", sys=sys)
     except Exception as exc:
         log.get_logger().warning("ollama.update.restart_failed", error=type(exc).__name__)
@@ -1109,7 +1161,7 @@ def _update_ollama(
                     sys=sys,
                 )
         if start:
-            start_ollama(context_length=cfg.context_length, sys=sys)
+            start_ollama(context_length=cfg.context_length, url=cfg.engine_url, sys=sys)
             health.wait_for(answering, 30, "Ollama API", sys=sys)
     serving = running()
     if serving and after and serving != after:

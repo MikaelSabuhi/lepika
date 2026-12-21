@@ -16,6 +16,7 @@ from lepika import (
     gguf,
     health,
     hf,
+    hosted,
     models,
     paths,
     server,
@@ -151,8 +152,10 @@ def choose_quant(
             f"[dim]{hidden} larger build{plural} hidden — too big for {memory.phrase}.{more}[/dim]"
         )
     if not cfg.engine_managed:
-        runs_it = cfg.engine_host or f"the engine at {escape(cfg.engine_url)}"
-        ui.say(f"[dim]Sized against this machine — {runs_it} is what runs it.[/dim]")
+        ui.say(
+            f"[dim]Sized against this machine — the engine at {escape(cfg.engine_url)} "
+            "is what runs it.[/dim]"
+        )
 
     default = str(shown.index(best) + 1) if best is not None else ""
 
@@ -242,13 +245,7 @@ def choose_model(
         try:
             return ui.ask(prompt).strip()
         except NoTerminal as exc:
-            # There is no default model to fall back on — a guess would download
-            # gigabytes nobody asked for.
-            raise FriendlyError(
-                "Choosing a model needs an answer, and there is no terminal to ask.",
-                "Run `lepika` from an interactive terminal, or name the model: "
-                "`lepika model add <model>`.",
-            ) from exc
+            raise models.no_terminal_to_choose() from exc
 
     answer = ask_model()
     chosen = picked(answer)
@@ -354,6 +351,35 @@ def leave_mode(
             ui.say(freed)
 
 
+def _run_hosted(
+    info: Machine,
+    cfg: config.Config,
+    dry_run: bool,
+    *,
+    sys: System,
+    ui: UI,
+    backends: Callable[[config.Config], Backend],
+) -> tuple[config.Config, str] | None:
+    """`run_wizard` on another machine's engine: that machine's own picker, sized for it,
+    then the UI here. With no terminal there is nobody to pick, and the UI just starts."""
+    ui.say(detect.plan_sentence(info, cfg.mode, engine=serving.engine_label(cfg)))
+    if dry_run:
+        ui.say(f"would: run `lepika model add` on {cfg.engine_host}")
+        _say_ui_plan(cfg, ui=ui)
+        return None
+    if ui.interactive():
+        cfg = hosted.run_model(cfg, "model-add", sys=sys, ui=ui)
+    url = backends(cfg).start(info, cfg)
+    # Read again: a start that reopens the link saves the model the other machine reports.
+    return config.load(), url
+
+
+def _say_ui_plan(cfg: config.Config, *, ui: UI) -> None:
+    """How every dry run ends."""
+    ui.say(f"would: start OpenWebUI on port {cfg.webui_port}")
+    ui.say(f"would: open {health.webui_url(cfg.webui_port)}")
+
+
 def run_wizard(
     info: Machine,
     dry_run: bool = False,
@@ -372,7 +398,7 @@ def run_wizard(
                 f"This machine uses {cfg.engine_host}'s engine, which needs Express mode here.",
                 "Run `lepika connect --local` first.",
             )
-        mode = "express"
+        return _run_hosted(info, cfg, dry_run, sys=sys, ui=ui, backends=backends)
     previous = cfg.mode
     cfg = dataclasses.replace(
         cfg, mode=mode if mode is not None else choose_mode(cfg.mode, sys=sys, ui=ui)
@@ -406,8 +432,7 @@ def run_wizard(
             ui.say(f"would: import {escape(ref.raw)} into Ollama ({engine.IMPORT_QUANT})")
         else:
             ui.say(f"would: pull model {escape(ref.raw)}")
-        ui.say(f"would: start OpenWebUI on port {cfg.webui_port}")
-        ui.say(f"would: open {health.webui_url(cfg.webui_port)}")
+        _say_ui_plan(cfg, ui=ui)
         return None
     vllm = models.uses_vllm(ref.raw) and serving.vllm_allowed(cfg, info)
     if vllm:

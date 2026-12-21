@@ -71,6 +71,30 @@ imports safetensors weights you already downloaded into Ollama and makes them th
 default (`--name` to pick the name, `--quant` to pick the quantization). The folder is
 only read, never modified or deleted.
 
+## On a machine you linked over SSH
+
+After [`lepika connect <ssh-host>`](server-mode.md#over-ssh), `lepika model add`, `list`
+and `rm` run on that machine, in your terminal:
+
+```sh
+lepika model add             # its picker: the models and builds that fit its GPU and RAM
+lepika model add qwen3:14b   # downloaded there, and the default on both machines
+lepika model rm qwen3:14b    # deleted there
+```
+
+That machine's own LePika does the work. It sizes models for its own hardware, downloads
+them over its own network, asks for a Hugging Face token there when a repo needs one, and
+keeps that token in its own config. A full-weight repo can also bring Ollama's MLX engine
+(~1 GB, and perhaps a `sudo` prompt), as it would at that machine's keyboard. Plain
+`lepika` opens the same picker, then the chat.
+
+- **With no terminal** (a script), name the model: there is nobody to answer the picker.
+- **Names** can use letters, digits and `. _ : / @ = + -` only.
+- **A Server-mode machine** takes Ollama tags and GGUF builds this way, not full-weight
+  repos: it would serve them on vLLM, which the link can't carry yet.
+- **`lepika model import`** is refused, as the folder has to be on that machine: copy it
+  there and import it there.
+
 ## Gated and private repos
 
 Gated Hugging Face repos need two things: the licence accepted on the repo's page
@@ -87,7 +111,7 @@ The token is stored in `~/.lepika/config.toml` (mode `0600`); Server mode keeps 
 
 Ollama cannot pull a gated or private GGUF repo itself, so LePika downloads the build
 with your token into `~/.lepika/hf` and loads it into Ollama under the name you typed —
-on a remote engine (`lepika connect`) too:
+on a remote engine (`lepika connect <url>`) too:
 
 ```sh
 lepika model add hf.co/<org>/<repo>:Q4_K_M

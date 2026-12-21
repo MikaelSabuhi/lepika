@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import Any
 
+import fakes
 import pytest
-from fakes import FakeSystem, FakeUI, offline_models_present
+from fakes import BOX, FakeSystem, FakeUI, SshSystem, offline_models_present
 from typer.testing import CliRunner
 
 from lepika import (
@@ -17,6 +19,7 @@ from lepika import (
     gguf,
     health,
     hf,
+    link,
     mlx,
     models,
     ollama,
@@ -587,16 +590,6 @@ def test_choose_quant_says_a_remote_engine_is_sized_against_this_machine(
     assert ref.raw.endswith(":UD-IQ4_XS")
 
 
-def test_choose_quant_names_the_box_a_hosted_engine_is_on(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    monkeypatch.setattr(gguf, "list_builds", _listing(BUILDS))
-    cfg = config.with_hosted_engine(config.Config(), "gpu-box")
-    wizard.choose_quant(GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem())
-    out = " ".join(capsys.readouterr().out.split())
-    assert "Sized against this machine — gpu-box is what runs it." in out
-
-
 def test_choose_quant_never_probes_the_gpu_when_the_listing_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -811,23 +804,85 @@ def test_the_cli_announces_the_wizards_stack_once_it_is_up_then_opens_it(
     assert len(after_ui) == (2 if served else 3)
 
 
-@pytest.mark.parametrize(
-    ("cfg", "named"),
-    [
-        (config.with_hosted_engine(config.Config(), "gpu-box"), "the engine on gpu-box"),
-        (config.Config(engine_managed=False, engine_url="http://box:11435"), "a remote engine"),
-    ],
-    ids=["hosted", "url"],
-)
 def test_dry_run_never_says_it_would_install_ollama_for_someone_elses_engine(
-    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, cfg: config.Config, named: str
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
 ) -> None:
-    config.save(cfg)
+    config.save(config.Config(engine_managed=False, engine_url="http://box:11435"))
     monkeypatch.setattr(detect, "detect", lambda **k: INFO)
     monkeypatch.setattr(system, "REAL", FakeSystem())
     monkeypatch.setattr(models, "load_curated", lambda **k: CURATED)
     monkeypatch.setattr(ui, "REAL", FakeUI(answers=["1"]))
     result = runner.invoke(cli.app, ["--dry-run"])
     assert result.exit_code == 0, result.output
-    assert f"would: check that {named} answers" in result.output
+    assert "would: check that a remote engine answers" in result.output
     assert "would: ensure Ollama" not in result.output
+
+
+HOSTED = config.with_hosted_engine(config.Config(), "gpu-box")
+PICKER = link.remote_cmd("model-add")
+
+
+@pytest.fixture()
+def hosted_run(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> list[str]:
+    """Bare `lepika` on a laptop using `gpu-box`; the model each UI start was given."""
+    config.save(HOSTED)
+    started: list[str] = []
+    monkeypatch.setattr(
+        openwebui, "ensure_openwebui", lambda cfg, **k: started.append(cfg.model) or False
+    )
+    monkeypatch.setattr(cli, "_open_browser", lambda url: started.append(url))
+    return started
+
+
+def _bare(sys: SshSystem, *args: str, face: FakeUI | None = None) -> Any:
+    # `FakeUI` has no answers: a question asked here would fail the test.
+    return runner.invoke(cli.app, list(args), obj=fakes.deps(sys=sys, ui=face, machine=INFO))
+
+
+@pytest.mark.parametrize("args", [[], ["--mode", "express"]], ids=["bare", "express"])
+def test_bare_lepika_while_hosted_opens_the_boxes_picker(
+    hosted_run: list[str], args: list[str]
+) -> None:
+    """With Docker here too: the mode is not asked, as the link needs Express."""
+    programs = {"ssh": "/usr/bin/ssh", "docker": "/usr/bin/docker"}
+    sys = SshSystem(which=programs, picks={"gpu-box": "qwen3:14b"})
+    result = _bare(sys, *args)
+    assert result.exit_code == 0, result.output
+    assert sys.called == [link.remote_argv("gpu-box", PICKER, tty=True)]
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b")
+    assert hosted_run == ["qwen3:14b", "http://localhost:3000"]
+    assert "✓ Ready: http://localhost:3000" in result.output
+
+
+def test_a_failed_picker_ends_bare_lepika_and_keeps_the_link(hosted_run: list[str]) -> None:
+    sys = SshSystem(model_exits={"gpu-box": 1})
+    assert _bare(sys).exit_code == 1
+    assert hosted_run == []
+    assert config.load() == HOSTED
+    assert sys.open == {"gpu-box": True}
+
+
+@pytest.mark.parametrize("model", ["", "qwen3:14b"], ids=["no-model", "model"])
+def test_bare_lepika_while_hosted_without_a_terminal_only_starts(
+    hosted_run: list[str], model: str
+) -> None:
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model=model)})
+    result = _bare(sys, face=FakeUI(no_terminal=True))
+    assert result.exit_code == 0, result.output
+    assert sys.called == []
+    assert config.load().model == model
+    hint = "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
+    assert (hint in result.output) == (not model)
+
+
+def test_dry_run_while_hosted_runs_nothing(hosted_run: list[str]) -> None:
+    sys = SshSystem()
+    result = _bare(sys, "--dry-run")
+    assert result.exit_code == 0, result.output
+    assert [line for line in result.output.splitlines() if line.startswith("would:")] == [
+        "would: run `lepika model add` on gpu-box",
+        "would: start OpenWebUI on port 3000",
+        "would: open http://localhost:3000",
+    ]
+    assert (sys.ssh(), sys.requested, hosted_run) == ([], [], [])
+    assert config.load() == HOSTED

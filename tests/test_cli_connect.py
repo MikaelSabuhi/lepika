@@ -611,7 +611,7 @@ def test_connect_ssh_host_links_saves_and_opens_the_chat(browsed: list[str]) -> 
 
 
 def test_connect_starts_a_stopped_engine_on_the_box(browsed: list[str]) -> None:
-    sys = SshSystem(boxes={"gpu-box": STOPPED})
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(STOPPED, model="qwen3:14b")})
     result = _run(sys, "connect", "gpu-box")
     assert result.exit_code == 0, result.output
     assert [cmd[-1] for cmd in sys.called] == [link.remote_cmd("up")]
@@ -632,10 +632,52 @@ def test_connect_mirrors_the_boxes_model(browsed: list[str]) -> None:
     assert "No model" not in result.output
 
 
-def test_connect_to_a_box_with_no_model_says_how_to_add_one(browsed: list[str]) -> None:
+def test_connect_to_a_box_without_a_model_opens_its_picker(browsed: list[str]) -> None:
     config.save(config.Config(model="local:1b"))
-    result = _run(SshSystem(), "connect", "gpu-box")
+    sys = SshSystem(picks={"gpu-box": "qwen3:14b"})
+    result = _run(sys, "connect", "gpu-box")
     assert result.exit_code == 0, result.output
+    assert sys.called == [link.remote_argv("gpu-box", link.remote_cmd("model-add"), tty=True)]
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b")
+    assert "No model" not in result.output
+    assert browsed == ["http://localhost:3000"]
+
+
+@pytest.mark.parametrize("code", [1, 130], ids=["failed", "cancelled"])
+def test_a_picker_that_fails_does_not_undo_the_connect(browsed: list[str], code: int) -> None:
+    sys = SshSystem(model_exits={"gpu-box": code})
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == code
+    assert "✓ Linked to gpu-box" in result.output
+    assert config.load() == HOSTED
+    assert sys.open == {"gpu-box": True}
+
+
+def test_reconnecting_asks_a_box_that_had_no_model_before_opening_its_picker(
+    browsed: list[str],
+) -> None:
+    """One may have been added at its own keyboard since."""
+    config.save(HOSTED)
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert sys.called == []
+    assert config.load().model == "qwen3:14b"
+
+
+def test_connect_to_a_box_with_no_model_and_no_terminal_says_how_to_add_one(
+    browsed: list[str],
+) -> None:
+    config.save(config.Config(model="local:1b"))
+    sys = SshSystem()
+    result = runner.invoke(
+        cli.app,
+        ["connect", "gpu-box"],
+        obj=fakes.deps(sys=sys, ui=FakeUI(no_terminal=True), machine=INFO),
+    )
+    assert result.exit_code == 0, result.output
+    assert sys.called == []
     assert (
         "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
         in result.output
@@ -675,7 +717,7 @@ def test_a_box_that_cannot_serve_changes_nothing_here(browsed: list[str]) -> Non
 
 
 def test_connect_twice_opens_one_connection(browsed: list[str]) -> None:
-    sys = SshSystem()
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
     assert _run(sys, "connect", "gpu-box").exit_code == 0
     before = len(sys.ssh())
     result = _run(sys, "connect", "gpu-box")
@@ -876,14 +918,32 @@ def test_no_config_secret_reaches_an_ssh_argv(browsed: list[str]) -> None:
 
 
 def test_only_the_three_commands_ever_reach_the_box(browsed: list[str]) -> None:
-    """Every other `ssh` opens the link or is a control command for LePika's own socket.
-    The third, `model`, is not run there yet."""
-    sys = SshSystem(boxes={"gpu-box": STOPPED})
-    for args in (["connect", "gpu-box"], ["down"], ["up"], ["status"], ["connect", "--local"]):
-        assert _run(sys, *args).exit_code == 0
+    """Every other `ssh` opens the link or is a control command for LePika's own socket."""
+    sys = SshSystem(boxes={"gpu-box": STOPPED}, picks={"gpu-box": "qwen3:14b"})
+    for args in (
+        ["connect", "gpu-box"],
+        ["down"],
+        ["up"],
+        ["status"],
+        [],
+        ["model", "add", "qwen3:8b", "--quant", "int4"],
+        ["model", "list"],
+        ["model", "rm", "qwen3:8b"],
+        ["connect", "--local"],
+    ):
+        result = _run(sys, *args)
+        assert result.exit_code == 0, result.output
     status = link.remote_argv("gpu-box", link.remote_cmd("status"), tty=False)
-    start = link.remote_argv("gpu-box", link.remote_cmd("up"), tty=True)
-    assert sorted(sys.on_box()) == sorted([status, start, status])
+    typed = [
+        link.remote_cmd("up"),
+        link.remote_cmd("model-add"),  # by `connect`, as the box had no model
+        link.remote_cmd("model-add"),  # by bare `lepika`
+        link.remote_cmd("model-add", ref="qwen3:8b", quant="int4"),
+        link.remote_cmd("model-list"),
+        link.remote_cmd("model-rm", ref="qwen3:8b"),
+    ]
+    assert sys.called == [link.remote_argv("gpu-box", command, tty=True) for command in typed]
+    assert [cmd for cmd in sys.on_box() if cmd != status] == sys.called
     control = [cmd for cmd in sys.ssh() if "-O" in cmd]
     assert control
     assert all(cmd[-2:] == ["--", link.UNDIALABLE] for cmd in control)

@@ -579,7 +579,7 @@ def test_the_model_commands_name_the_box_when_its_link_breaks(
     config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
     # The link was fine when it was checked, and broke right after.
     monkeypatch.setattr(health, "api_up", lambda url, **k: True)
-    sys = FakeSystem(urls=lambda request: (_ for _ in ()).throw(DOWN))
+    sys = FakeSystem(codes={"ssh": 255})
     paths.lepika_home().mkdir(parents=True, exist_ok=True)
     link.socket_path("gpu-box").touch()
     result = runner.invoke(cli.app, args, obj=fakes.deps(sys=sys, machine=info()))

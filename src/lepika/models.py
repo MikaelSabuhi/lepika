@@ -66,6 +66,15 @@ _REF_EXAMPLES = (
 )
 
 
+def no_terminal_to_choose() -> FriendlyError:
+    """What choosing a model is with nobody to ask. There is no default to fall back on: a
+    guess would download gigabytes nobody asked for."""
+    return FriendlyError(
+        "Choosing a model needs an answer, and there is no terminal to ask.",
+        "Run `lepika` from an interactive terminal, or name the model: `lepika model add <model>`.",
+    )
+
+
 def parse_model_ref(raw: str) -> ModelRef:
     ref = raw.strip()
     if not ref:

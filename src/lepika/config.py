@@ -267,7 +267,7 @@ def _check_hosted(cfg: Config, path: Path) -> None:
         return
     raise FriendlyError(
         f"Setting `engine_host` = {cfg.engine_host!r} can't be combined with {other}.",
-        f"Run `lepika connect --local`, or fix it in {path}.",
+        f"Remove the `engine_host` line in {path}, then run `lepika connect --local`.",
     )
 
 

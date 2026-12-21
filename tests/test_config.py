@@ -267,7 +267,10 @@ def test_a_hosted_config_that_contradicts_itself_is_refused(isolated_home: Path,
     err = _load_error(f'engine_host = "ailab"\n{managed}{line}\n')
     assert "`engine_host`" in err.problem
     assert f"`{line.split()[0]}" in err.problem
-    assert err.fix == f"Run `lepika connect --local`, or fix it in {config.config_path()}."
+    assert err.fix == (
+        f"Remove the `engine_host` line in {config.config_path()}, "
+        "then run `lepika connect --local`."
+    )
 
 
 def test_a_hosted_config_must_say_the_engine_is_not_managed(isolated_home: Path) -> None:

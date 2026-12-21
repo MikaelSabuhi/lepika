@@ -32,7 +32,8 @@ yourself and chose to leave as it is still makes its own calls; see
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
-| `lepika connect <url>` | The engine at that URL | Your chats, from then on |
+| `lepika connect <url>` | The engine at that URL | Your chats, from then on; in plain text if the URL is `http://`, as `lepika expose`'s is |
+| `lepika connect <ssh-host>`, and any later command that finds the link closed (`lepika up`) | That machine, through your SSH client, and whatever your SSH config puts on the way (a jump host) | Your chats, inside the SSH connection ([below](#over-ssh)) |
 
 A network check names more hosts than the table, because most downloads are served
 from the host's CDN: Hugging Face's files from cas-bridge.xethub.hf.co (and
@@ -92,7 +93,7 @@ else the process gets, so a value in your shell never overrides them.
 | The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
 | Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
-| ssh | Removes the tokens, forces nothing | It reads your `~/.ssh/config` and uses your SSH agent | — |
+| ssh | Removes the tokens, forces nothing | It reads your `~/.ssh/config` and uses your SSH agent ([what it is asked to do](#over-ssh)) | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
 | docker compose | Removes every `LEPIKA_*` and `COMPOSE_*` variable of your shell | Compose would let it override the stack's `.env`, or run the stack under another project name, file or profile list | — |
 | The containers (Server) | The same settings, fixed in `compose.yml` ([below](#server-mode)) | Neither your shell nor `.env` can change them | — |
@@ -346,6 +347,41 @@ that engine, and what it does with them is up to whoever runs it. LePika never
 installs, starts, stops or changes a remote engine, and never asks about its cloud
 calls: if that is another Ollama, its owner turns them off on their machine.
 
+`lepika expose` serves plain HTTP, so with the URL it prints, your chats and the engine's
+key cross the network unencrypted.
+
+### Over SSH
+
+`lepika connect <ssh-host>` reaches the other machine's engine through your own SSH
+client and login. There is no LePika key on this path, and your chats are encrypted by
+SSH. The engine there is under that machine's own settings, as above.
+
+LePika starts `ssh` for four things:
+
+| When | What `ssh` is asked to do |
+| --- | --- |
+| `lepika connect <ssh-host>`, or a later command that needs the engine and finds the link closed (`lepika up`, `lepika`, `lepika model add`) | Open one background connection to the machine. This is the only call that reads your `~/.ssh/config` and the only one that logs in |
+| Right after | Add one forward to it: `127.0.0.1:11436` on this computer (`link_port`) to `127.0.0.1:11434` on the other |
+| Before the connection is used or closed, and on `lepika doctor` | Ask whether the connection is still open |
+| `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
+
+- **It runs no command on the other machine**, opens no port there, and turns off
+  whatever your SSH config would add for that host: its port forwards, agent and X11
+  forwarding, a remote or local command.
+- **It never prompts and never loosens SSH's checks.** An unknown or changed host key ends
+  in an error unless your own SSH config accepts it, and so does a key whose passphrase no
+  agent holds, so log in with `ssh` yourself once first.
+- **LePika puts no token or key in the command line**, and removes the tokens and keys in
+  the first row of [the table above](#one-table-for-every-process) from its environment;
+  the rest of your shell's environment is passed on.
+- **What is logged stays on this computer.** LePika's log, `~/.lepika/logs/lepika.log`,
+  records the machine's name when a link opens, closes or fails, the command that adds the
+  forward, and the output of a check, forward or close that fails. What the background
+  connection prints goes to `~/.lepika/logs/link.log`.
+- **This end has no key.** While the link is open, any program on this computer can use
+  the engine at `127.0.0.1:11436`, as it could a local Ollama.
+- The connection stays open until `lepika down`, and sends a small keep-alive when idle.
+
 ## Your browser
 
 The chat UI runs in your browser, which makes its own choices:
@@ -397,6 +433,8 @@ While it runs:
 Then stop the capture and open it in Wireshark, or list the destinations with
 `tcpdump -nr lepika.pcap`. **It passes when nothing went to a non-local address
 outside an action that needs one** — and none of the steps above needs one, unless
-your engine is a remote one you connected to. The capture sees the whole machine, so
+your engine is a remote one you connected to. Over SSH, that one is the machine's SSH port
+(22, unless your SSH config says otherwise), keep-alives while idle included, and the DNS
+lookup of its name. The capture sees the whole machine, so
 the operating system's and other apps' traffic shows up too; the DNS queries
 (`tcpdump -nr lepika.pcap port 53`) name what each connection was for.

@@ -9,7 +9,7 @@ import pytest
 from fakes import FakeResponse, FakeSystem, routes
 
 from lepika import hosted, link, log, paths
-from lepika.config import config_path
+from lepika.config import Config, config_path, with_hosted_engine
 from lepika.errors import FriendlyError
 
 HOST = "gpu-box"
@@ -273,7 +273,8 @@ def test_ssh_that_cannot_connect_says_why() -> None:
     with pytest.raises(FriendlyError) as err:
         hosted.open_link(HOST, sys=sys)
     assert err.value.problem == (
-        "Could not reach gpu-box over SSH: ssh: connect to host gpu-box port 22: Operation timed out"
+        "Could not reach gpu-box over SSH: "
+        "ssh: connect to host gpu-box port 22: Operation timed out"
     )
     assert err.value.fix == (
         "Check `ssh gpu-box` works without a password prompt, then run this again."
@@ -418,3 +419,33 @@ def test_the_ssh_child_gets_no_token() -> None:
     leaked = "HF_TOKEN" in env or "canary" in env.values()
     assert not leaked, "canary leaked"
     assert env["SSH_AUTH_SOCK"] == "/tmp/agent"
+
+
+def test_ensure_is_quiet_when_the_engine_answers() -> None:
+    leave_socket()
+    sys = machine()
+    hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert sys.ran == []
+
+
+def test_ensure_uses_the_configured_port() -> None:
+    leave_socket()
+    sys = FakeSystem(urls=routes({"http://127.0.0.1:12000/api/version": FakeResponse()}))
+    hosted.ensure(with_hosted_engine(Config(link_port=12000), HOST), sys=sys)
+    assert len(sys.requested) == 1
+
+
+def test_ensure_names_a_silent_engine() -> None:
+    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False,))
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert err.value.problem == "gpu-box's engine isn't answering."
+    assert "`lepika up` again" in err.value.fix
+
+
+def test_ensure_refuses_windows_before_any_ssh() -> None:
+    """A config file copied from another machine: this module's process checks are POSIX's."""
+    sys = machine(platform="win32")
+    with pytest.raises(FriendlyError, match="isn't available on Windows yet"):
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    assert (sys.ran, sys.spawned, sys.signals) == ([], [], [])

@@ -148,9 +148,9 @@ class ExpressBackend:
         openwebui.restart_openwebui(cfg, info.os, sys=self.sys)
         return True
 
-    def ensure_engine(self, info: Machine, cfg: Config) -> None:
+    def ensure_engine(self, info: Machine, cfg: Config, *, engine_only: bool = False) -> None:
         """Have the engine answering: ours started, a hosted one's link opened, a remote
-        one checked."""
+        one checked. Never more than the engine here, so `engine_only` changes nothing."""
         if cfg.engine_managed:
             self._ensure_ollama(info, cfg)
         elif cfg.engine_host:

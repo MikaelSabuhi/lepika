@@ -28,6 +28,7 @@ LePika CLI (Python: Typer + Rich, structlog for the log)
  ├─ ollama_cloud.py asking once to turn off a reused Ollama's cloud calls (server.json)
  ├─ offline_models.py the models OpenWebUI reads offline: fetched anonymously, checked on `up`
  ├─ link.py     the words of the SSH link: target grammar, `ssh` argvs, the status line one LePika writes and another reads (pure; imports only errors and paths)
+ ├─ hosted.py   the SSH link itself: open, check, forward one loopback port, close (runs what link.py words)
  ├─ backend.py  the Backend contract, and backend_for: the one mode → backend choice
  ├─ updates.py  what an update reports: one UpdateStep (upgraded · current · stale · note) per component
  ├─ stack/      compose.yml · compose.nvidia.yml · Caddyfile (copied into ~/.lepika/stack)

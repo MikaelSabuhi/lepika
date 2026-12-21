@@ -26,6 +26,23 @@ def _leading(table: Mapping[str, Any], cmd: Sequence[str], default: Any) -> Any:
     return next((v for k, v in table.items() if line.startswith(k)), default)
 
 
+def _successive(
+    table: Mapping[str, Any], cmd: Sequence[str], default: Any, served: dict[str, int]
+) -> Any:
+    """`_leading`, where a list answers successive commands in order and its last item
+    repeats. `served` counts how often each key has answered."""
+    line = " ".join(cmd)
+    key = next((k for k in table if line.startswith(k)), None)
+    if key is None:
+        return default
+    found = table[key]
+    if not isinstance(found, list):
+        return found
+    index = served.get(key, 0)
+    served[key] = index + 1
+    return found[min(index, len(found) - 1)]
+
+
 class UnansweredURL(BaseException):
     """A test let code open a URL it gave `FakeSystem` no answer for.
 
@@ -129,13 +146,15 @@ class FakeSystem:
 
     `stdout`, `stderr`, `codes` and `raises` answer by the leading words of the argv: a
     matching `run`, `call` or `stream` is recorded, then raises (a timeout, say).
-    A `stdout` list answers that command's successive runs in order, its last item
-    repeating: the same question asked before and after an upgrade.
+    A `stdout` or `codes` list answers that command's successive runs in order, its last
+    item repeating: the same question asked before and after an upgrade.
     A program named in `missing` is not installed for every launcher alike.
     `while_streaming` is handed the argv and cwd of each `stream` while it "runs":
     a working directory the caller stages is often gone once the call returns.
     `while_running` is handed the argv of each `run` the same way, before it returns:
     a test can leave behind what the real command would have written.
+    `while_spawning` is handed the argv and log path of each `spawn`, before its pid is
+    returned: a test can write what the child would have printed.
     `bindable` answers every port probe alike, or, as a callable, per address and
     port. `writable` answers every `can_write` alike, or, as a callable, per path.
     `signal_errors` is raised, after recording, for a signal sent to that pid.
@@ -153,7 +172,7 @@ class FakeSystem:
         *,
         stdout: dict[str, str | list[str]] | None = None,
         stderr: dict[str, str] | None = None,
-        codes: dict[str, int] | None = None,
+        codes: Mapping[str, int | list[int]] | None = None,
         which: dict[str, str] | None = None,
         environ: dict[str, str] | None = None,
         urls: Callable[[urllib.request.Request], Response] = _no_url,
@@ -169,6 +188,7 @@ class FakeSystem:
         raises: dict[str, BaseException] | None = None,
         while_streaming: Callable[[list[str], Path | None], None] | None = None,
         while_running: Callable[[list[str]], None] | None = None,
+        while_spawning: Callable[[list[str], Path], None] | None = None,
         route_address: str | None = None,
         host_addresses: Sequence[str] = (),
         platform: str = "linux",
@@ -184,8 +204,10 @@ class FakeSystem:
         self.stdout = stdout or {}
         self.stderr = stderr or {}
         self._outputs_served: dict[str, int] = {}
+        self._codes_served: dict[str, int] = {}
         self.while_streaming = while_streaming
         self.while_running = while_running
+        self.while_spawning = while_spawning
         self.codes = codes or {}
         self.paths = which or {}
         self.environ: Mapping[str, str] = environ if environ is not None else {}
@@ -250,7 +272,7 @@ class FakeSystem:
         self._start(cmd)
         if self.while_running is not None:
             self.while_running(list(cmd))
-        code = _leading(self.codes, cmd, 0)
+        code = self._code(cmd)
         if check and code not in ok:
             # The same error `proc.run_logged` raises for an unexpected exit code.
             raise FriendlyError(
@@ -261,23 +283,18 @@ class FakeSystem:
         return subprocess.CompletedProcess(list(cmd), code, stdout=self._output(cmd), stderr=stderr)
 
     def _output(self, cmd: Sequence[str]) -> str:
-        line = " ".join(cmd)
-        key = next((k for k in self.stdout if line.startswith(k)), None)
-        if key is None:
-            return ""
-        found = self.stdout[key]
-        if isinstance(found, str):
-            return found
-        index = self._outputs_served.get(key, 0)
-        self._outputs_served[key] = index + 1
-        return found[min(index, len(found) - 1)]
+        found: str = _successive(self.stdout, cmd, "", self._outputs_served)
+        return found
+
+    def _code(self, cmd: Sequence[str]) -> int:
+        found: int = _successive(self.codes, cmd, 0, self._codes_served)
+        return found
 
     def call(self, cmd: Sequence[str], *, env: Mapping[str, str] | None = None) -> int:
         self.called.append(list(cmd))
         self.called_env.append(dict(env) if env is not None else None)
         self._start(cmd)
-        code: int = _leading(self.codes, cmd, 0)
-        return code
+        return self._code(cmd)
 
     def stream(
         self,
@@ -297,6 +314,8 @@ class FakeSystem:
     def spawn(self, cmd: Sequence[str], *, env: Mapping[str, str], log: Path) -> int:
         self.spawned.append((list(cmd), dict(env), log))
         self._launch(cmd)
+        if self.while_spawning is not None:
+            self.while_spawning(list(cmd), log)
         return self.spawn_pid
 
     def which(self, name: str) -> str | None:

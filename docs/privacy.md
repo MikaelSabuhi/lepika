@@ -92,6 +92,7 @@ else the process gets, so a value in your shell never overrides them.
 | The `hf` CLI | `HF_HUB_DISABLE_TELEMETRY=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_UPDATE_CHECK=1`; and with no token to send, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` | No usage reports, no check for a newer release, and no token picked up from `hf auth login` | `huggingface_hub/constants.py:244`, `:247`, `:237`, `:288` (huggingface_hub 2.6.0) |
 | Homebrew | `HOMEBREW_NO_ANALYTICS=1`, `HOMEBREW_NO_AUTO_UPDATE=1`, `HOMEBREW_NO_ENV_HINTS=1`; `brew install ollama` and the update check also get `HOMEBREW_FORCE_API_AUTO_UPDATE=1` | No analytics, no index update on every call, no hints; installing or updating Ollama reads Homebrew's current formula list, so it gets the latest Ollama | `man brew`, "Environment" |
 | uv (installs and upgrades) | Nothing more | They need your proxy and package-index settings | — |
+| ssh | Removes the tokens, forces nothing | It reads your `~/.ssh/config` and uses your SSH agent | — |
 | OpenWebUI (Express) | Starts from an allowlist, then the settings [below](#openwebui); `uv tool run` gets `UV_OFFLINE=1` | It reads hundreds of variables, many of which send data out | uv's `UV_OFFLINE` |
 | docker compose | Removes every `LEPIKA_*` and `COMPOSE_*` variable of your shell | Compose would let it override the stack's `.env`, or run the stack under another project name, file or profile list | — |
 | The containers (Server) | The same settings, fixed in `compose.yml` ([below](#server-mode)) | Neither your shell nor `.env` can change them | — |

@@ -117,7 +117,10 @@ def test_the_reuse_calls_word_for_word() -> None:
         *end,
     ]
     batch = [*reuse, "-o", "BatchMode=yes"]
-    assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, "-t", *end, "x"]
+    # Quieter with a terminal: `ssh` would end each command with "Shared connection to
+    # lepika-link.invalid closed."
+    quiet = ["-t", "-o", "LogLevel=ERROR"]
+    assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, *quiet, *end, "x"]
     # `-n`: without it `ssh` reads the caller's input, a script's next lines among it.
     assert link.remote_argv("gpu-box", "x", tty=False) == [*batch, "-n", "-T", *end, "x"]
 

@@ -161,7 +161,9 @@ def remote_argv(host: str, command: str, *, tty: bool) -> list[str]:
     answers on their own terminal."""
     # `-n`: or `ssh` would send the box whatever is waiting on this command's input, such
     # as the rest of the script that runs `lepika`.
-    terminal = ["-t"] if tty else ["-n", "-T"]
+    # LogLevel: with a terminal, `ssh` otherwise ends every command with "Shared connection
+    # to lepika-link.invalid closed." Its errors still show.
+    terminal = ["-t", "-o", "LogLevel=ERROR"] if tty else ["-n", "-T"]
     return [*_reuse(socket_path(host), "-o", "BatchMode=yes", *terminal), command]
 
 

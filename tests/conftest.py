@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from lepika import detect, system
+from lepika import detect, hosted, system
 from lepika.system import System
 
 # Saved before any fixture patches it, so the guard's own test can tell the two apart.
@@ -72,6 +72,13 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("HOME", str(tmp_path / "user-home"))
     monkeypatch.setenv("USERPROFILE", str(tmp_path / "user-home"))
     return home
+
+
+@pytest.fixture(autouse=True)
+def deep_sockets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pytest's temp folders are deeper than an SSH link's socket may be. No test binds
+    one, so the limit goes; the test of the limit puts it back."""
+    monkeypatch.setattr(hosted, "LONGEST_SOCKET_PATH", 10_000)
 
 
 def guard_network(node: pytest.Item, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1161,3 +1161,42 @@ def test_down_closes_strays_even_when_the_ui_will_not_stop(
     sys.link_up("tower")
     assert "timed out" in _refused(_run(sys, "down")).problem
     assert sys.open == {}
+
+
+class _RunningUI(SshSystem):
+    """OpenWebUI is LePika's own: a signal stops it, a start brings it up."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        served = "uv tool run open-webui serve --port 3000"
+        listed = {"uv tool list": "open-webui v0.13.3", "ps -o args=": served}
+        super().__init__(stdout=listed, **kwargs)
+
+    def ui_starts(self) -> list[str]:
+        """The engine URL of every OpenWebUI started, in order."""
+        return [env["OLLAMA_BASE_URL"] for cmd, env, _ in self.spawned if "open-webui" in cmd]
+
+    def spawn(self, cmd: Any, **kwargs: Any) -> int:
+        self.webui = self.webui or "open-webui" in cmd
+        return super().spawn(cmd, **kwargs)
+
+    def signal(self, pid: int, sig: int) -> None:
+        super().signal(pid, sig)
+        if sig == signal.SIGTERM:
+            self.webui = False
+
+
+def test_up_after_a_link_port_edit_moves_the_ui_once(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_open_browser", lambda url: None)
+    sys = _RunningUI(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    assert _run(sys, "connect", "gpu-box").exit_code == 0
+    assert _run(sys, "up").exit_code == 0
+    assert sys.ui_starts() == ["http://127.0.0.1:11436"]
+    config.save(dataclasses.replace(config.load(), link_port=12000))
+    sys.port = 12000
+    result = _run(sys, "up")
+    assert result.exit_code == 0, result.output
+    assert "Restarted OpenWebUI to use the configured engine." in result.output
+    assert _run(sys, "up").exit_code == 0
+    assert sys.ui_starts() == ["http://127.0.0.1:11436", "http://127.0.0.1:12000"]

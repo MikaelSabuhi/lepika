@@ -48,8 +48,11 @@ class ExpressBackend:
             # After the hook, which is where the wizard saves the config a "no" is
             # remembered in; before the UI, so the question is not lost behind its start.
             ollama_cloud.offer(info, cfg, sys=self.sys, ui=self.ui)
-        if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
+        restarted_for = openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys)
+        if restarted_for == "privacy":
             self.ui.say("Restarted OpenWebUI to apply privacy settings.")
+        elif restarted_for == "engine":
+            self.ui.say("Restarted OpenWebUI to use the configured engine.")
         # Never downloaded here: a start must work with the network off, and chat
         # does without these models.
         if offline_models.missing(openwebui_data_dir()):
@@ -68,7 +71,6 @@ class ExpressBackend:
         """`lepika down` in Express mode: stop OpenWebUI and close every SSH link, also one
         the config no longer names; the engine stays, here as a shared service and on
         another machine as its own."""
-        strays = 0
         try:
             # The link is closed even when the UI will not stop, whose error is then the one shown.
             with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):

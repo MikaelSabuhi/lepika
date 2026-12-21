@@ -314,7 +314,9 @@ def test_start_says_when_a_child_restarted_for_privacy(
     info = Machine("linux", "x86_64", "none", 16.0)
     monkeypatch.setattr(ollama, "ensure_ollama", lambda info, **k: restarted)
     monkeypatch.setattr(ollama_cloud, "offer", lambda info, cfg, **k: cfg)
-    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: restarted)
+    monkeypatch.setattr(
+        openwebui, "ensure_openwebui", lambda cfg, **k: "privacy" if restarted else None
+    )
     ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, Config())
     out = capsys.readouterr().out
     said = [line for line in out.splitlines() if "privacy settings" in line]
@@ -325,6 +327,17 @@ def test_start_says_when_a_child_restarted_for_privacy(
         ]
     else:
         assert said == []
+
+
+def test_start_says_when_the_ui_restarted_for_another_engine(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    info = Machine("linux", "x86_64", "none", 16.0)
+    monkeypatch.setattr(health, "check_remote_engine", lambda cfg, **k: None)
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: "engine")
+    cfg = Config(engine_managed=False, engine_url="http://gpu-box:11435")
+    ExpressBackend(sys=FakeSystem(), ui=FakeUI()).start(info, cfg)
+    assert "Restarted OpenWebUI to use the configured engine." in capsys.readouterr().out
 
 
 def test_ensure_engine_says_when_ollama_restarted_for_privacy(
@@ -675,21 +688,67 @@ def test_owned_webui_restarted_once_on_new_fingerprint(
         (paths.lepika_home() / "openwebui.privacy").write_text(recorded)
     events: list[str] = []
     sys = OurWebUI(events)
-    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is True
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) == "privacy"
     assert [pid for pid, _ in sys.signals] == [4242]
     assert len(sys.spawned) == 1
     assert [e for e in _log_events() if e == "webui.restart"] == ["webui.restart"]
     # Once: the UI it started carries the current fingerprint.
-    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is None
     assert [pid for pid, _ in sys.signals] == [4242]
     assert len(sys.spawned) == 1
+
+
+def test_start_openwebui_records_the_engine_it_talks_to(isolated_home: Path) -> None:
+    openwebui.start_openwebui(3000, "http://gpu-box:11435", engine_key="CANARY", sys=FakeSystem())
+    record = (paths.lepika_home() / "openwebui.engine").read_text()
+    assert record == "http://gpu-box:11435"
+
+
+def _engine_at(url: str) -> Config:
+    return Config(engine_managed=False, engine_url=url)
+
+
+@pytest.mark.parametrize("recorded", [None, "http://gpu-box:11435"])
+def test_owned_webui_restarted_once_for_another_engine(
+    isolated_home: Path, recorded: str | None
+) -> None:
+    """The engine URL is read at startup, so a hand-edited one needs a restart."""
+    openwebui.start_openwebui(3000, "http://gpu-box:11435", sys=FakeSystem())
+    record = paths.lepika_home() / "openwebui.engine"
+    if recorded is None:
+        record.unlink()
+    sys = OurWebUI([])
+    moved = _engine_at("http://gpu-box:12000")
+    assert openwebui.ensure_openwebui(moved, os_name="linux", sys=sys) == "engine"
+    assert [pid for pid, _ in sys.signals] == [4242]
+    [(_, env, _)] = sys.spawned
+    assert env["OLLAMA_BASE_URL"] == "http://gpu-box:12000"
+    assert openwebui.ensure_openwebui(moved, os_name="linux", sys=sys) is None
+    assert len(sys.spawned) == 1
+
+
+def test_a_webui_on_the_configured_engine_is_left_alone(isolated_home: Path) -> None:
+    openwebui.start_openwebui(3000, "http://gpu-box:11435", sys=FakeSystem())
+    sys = OurWebUI([])
+    cfg = _engine_at("http://gpu-box:11435")
+    assert openwebui.ensure_openwebui(cfg, os_name="linux", sys=sys) is None
+    assert (sys.ran, sys.signals, sys.spawned) == ([], [], [])
+
+
+def test_a_webui_that_is_not_ours_is_not_moved_to_another_engine(isolated_home: Path) -> None:
+    openwebui.start_openwebui(3000, "http://gpu-box:11435", sys=FakeSystem())
+    paths.pid_file("openwebui").unlink()
+    sys = OurWebUI([])
+    moved = _engine_at("http://gpu-box:12000")
+    assert openwebui.ensure_openwebui(moved, os_name="linux", sys=sys) is None
+    assert (sys.signals, sys.spawned) == ([], [])
 
 
 def test_adopted_webui_never_restarted(isolated_home: Path) -> None:
     """No pid file: a UI someone else started is healthy and left exactly as it is."""
     events: list[str] = []
     sys = OurWebUI(events)
-    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is None
     assert sys.signals == []
     assert sys.spawned == []
 
@@ -698,7 +757,7 @@ def test_webui_with_a_recycled_pid_is_never_restarted(isolated_home: Path) -> No
     """A pid file that names some other process is no licence to signal it (rule 7)."""
     paths.pid_file("openwebui").write_text("4242")
     sys = answering(True, stdout={"ps -o args= -p 4242": "/usr/bin/python3 other.py\n"})
-    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is False
+    assert openwebui.ensure_openwebui(Config(), os_name="linux", sys=sys) is None
     assert sys.signals == []
     assert sys.spawned == []
 

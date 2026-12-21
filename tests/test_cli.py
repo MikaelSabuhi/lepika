@@ -413,7 +413,7 @@ def test_run_hands_the_app_its_deps_and_reports_through_their_ui(
 # command now receives must not add to it. Help wording is deliberately not pinned.
 PARAMETERS: dict[tuple[str, ...], list[str]] = {
     (): ["version", "dry_run", "mode"],
-    ("up",): [],
+    ("up",): ["engine_only"],
     ("down",): [],
     ("status",): ["as_json"],
     ("logs",): ["lines"],

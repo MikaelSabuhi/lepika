@@ -658,7 +658,7 @@ class FakeBackend:
             return self.on_apply_engine_change(info, cfg)
         return True
 
-    def ensure_engine(self, info: Machine, cfg: Config) -> None:
+    def ensure_engine(self, info: Machine, cfg: Config, *, engine_only: bool = False) -> None:
         self.engines_ensured.append((info, cfg))
         if self.on_ensure_engine is not None:
             self.on_ensure_engine(info, cfg)

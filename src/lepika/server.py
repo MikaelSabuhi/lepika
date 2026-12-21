@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from lepika import config, health, hf, log, offline_models, serving, stack_env
+from lepika import config, health, hf, hosted, log, offline_models, serving, stack_env
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -703,10 +703,19 @@ class ServerBackend:
             ) from exc
 
     def stop(self, info: Machine, cfg: Config) -> bool:
-        """`lepika down` in Server mode: stop and remove the containers; volumes stay.
+        """`lepika down` in Server mode: stop and remove the containers; volumes stay. An
+        SSH link left from an Express config closes too, as no Server config can name it.
 
-        True iff the stack had containers and they are gone; a failed `down` raises.
+        True iff there was something to stop and it is gone; a failed `down` raises.
         """
+        try:
+            stopped = self._stop_stack()
+        finally:
+            strays = hosted.close_strays(sys=self.sys)
+        return stopped or strays > 0
+
+    def _stop_stack(self) -> bool:
+        """Did the stack have containers? They are gone now."""
         ensure_docker(retry="lepika down", sys=self.sys)
         stack = install_stack()
         every = list(INACTIVE)  # every profile, so nothing is left behind

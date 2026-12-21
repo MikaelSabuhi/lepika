@@ -261,6 +261,8 @@ def close_strays(*, keep: str = "", sys: System) -> int:
     or deleted leaves a link no config names, which holds the port a new one needs.
 
     Never raises for a link that will not close: the command has its own outcome."""
+    if sys.platform() == "win32":
+        return 0  # `refuse_windows`: no link was ever opened here
     kept = link.socket_path(keep) if keep else None
     closed = 0
     for socket in link.open_sockets():

@@ -542,6 +542,14 @@ def test_no_strays_runs_no_ssh() -> None:
     assert sys.ran == []
 
 
+def test_windows_has_no_strays_to_look_for() -> None:
+    socket = leave_socket()
+    sys = machine(platform="win32")
+    assert hosted.close_strays(sys=sys) == 0
+    assert (sys.ran, sys.looked_up) == ([], [])
+    assert socket.exists()
+
+
 def test_a_dead_strays_socket_file_is_cleared_and_not_counted() -> None:
     socket = leave_socket()
     assert hosted.close_strays(sys=machine(check=_FAILED)) == 0

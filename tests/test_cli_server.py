@@ -5,7 +5,7 @@ from typing import Any
 
 import fakes
 import pytest
-from fakes import Backends, FakeBackend, FakeSystem, FakeUI
+from fakes import Backends, FakeBackend, FakeSystem, FakeUI, SshSystem
 from typer.testing import CliRunner, Result
 
 from lepika import (
@@ -330,3 +330,39 @@ def test_up_engine_starts_vllm_offline_from_its_downloaded_copy(
     assert [" ".join(cmd) for cmd in machine.called] == [_compose(*up, active=("vllm",), gpu=True)]
     env = stack_env.read_env(paths.stack_dir() / stack_env.ENV_FILE)
     assert env["LEPIKA_VLLM_OFFLINE"] == "1"
+
+
+def _with_a_stray(**kwargs: Any) -> SshSystem:
+    """Server mode, and a link from when the config named `gpu-box`."""
+    config.save(config.Config(mode="server"))
+    sys = SshSystem(which={"docker": "/usr/bin/docker", "ssh": "/usr/bin/ssh"}, **kwargs)
+    sys.link_up("gpu-box")
+    return sys
+
+
+def _down(sys: FakeSystem) -> Result:
+    return runner.invoke(cli.app, ["down"], obj=fakes.deps(sys=sys, machine=DOCKER))
+
+
+def test_down_in_server_mode_closes_a_link_no_config_names(isolated_home: Path) -> None:
+    sys = _with_a_stray()
+    result = _down(sys)
+    assert result.exit_code == 0, result.output
+    assert "Stopped." in result.output
+    assert sys.open == {}
+    assert "Nothing was running." in _down(sys).output
+
+
+def test_a_stray_that_will_not_close_does_not_change_a_server_down(isolated_home: Path) -> None:
+    sys = _with_a_stray(stuck={"gpu-box"})
+    result = _down(sys)
+    assert result.exit_code == 0, result.output
+    assert "Nothing was running." in result.output
+
+
+def test_a_server_down_that_fails_closes_strays_and_keeps_its_error(isolated_home: Path) -> None:
+    sys = _with_a_stray(codes={"docker info": 1})
+    result = _down(sys)
+    assert isinstance(result.exception, FriendlyError)
+    assert "Docker" in result.exception.problem
+    assert sys.open == {}

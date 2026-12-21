@@ -138,12 +138,14 @@ def _ready(cfg: config.Config, url: str, *, ui: UI) -> None:
     if not cfg.model:
         # A chat UI with no model behind it looks broken; say what's missing.
         host = cfg.engine_host
-        ui.say(
-            f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
-            if host
-            else "No model yet — run `lepika` or `lepika model add`.",
-            soft_wrap=True,
-        )
+        if not host:
+            hint = "No model yet — run `lepika` or `lepika model add`."
+        elif ui.interactive():
+            hint = f"No model on {host} yet — run `lepika model add`."
+        else:
+            # Its picker needs a terminal, which there is none of here.
+            hint = f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
+        ui.say(hint, soft_wrap=True)
     _open_browser(url)
 
 
@@ -294,7 +296,8 @@ def status(
             "Exposed",
             f"[yellow]yes[/yellow] — API on port {cfg.api_port}" if cfg.exposed else "no",
         )
-    table.add_row("Model", cfg.model or "[dim]not set[/dim]")
+    # Over SSH, another machine's text.
+    table.add_row("Model", escape(cfg.model) or "[dim]not set[/dim]")
     deps.ui.say(table)
 
 
@@ -446,6 +449,9 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
         hosted.close_link(host, sys=deps.sys)
     # Outside the block below: a link it opened, it closes itself when it fails.
     box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
+    if box is None and not cfg.model:
+        # Over a healthy link the box was not asked, and may have been given a model since.
+        box = hosted.usable_box(host, sys=deps.sys)
     new = config.with_hosted_engine(cfg, host)
     if box is not None:
         new = dataclasses.replace(new, model=box.model)
@@ -466,6 +472,9 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
     deps.ui.say(
         f"[green]✓ Linked to[/green] {host} through SSH. Nothing new listens on your network."
     )
+    # Last, so a picker that fails or is cancelled leaves the link and the config as saved.
+    if not new.model and deps.ui.interactive():
+        new = hosted.run_model(new, "model-add", sys=deps.sys, ui=deps.ui)
     _ready(new, url, ui=deps.ui)
 
 
@@ -703,8 +712,21 @@ def model_add(
     # there — it is simply ignored when the pull succeeds.
     quant = _checked_quant(quant)
     deps = _deps(ctx)
-    info = deps.machine()
     cfg = config.load()
+    if serving.engine_kind(cfg) == "hosted":
+        source = ctx.get_parameter_source("quant")
+        hosted.run_model(
+            cfg,
+            "model-add",
+            # Parsed for what it refuses: an empty ref would open the picker there.
+            ref="" if ref is None else models.parse_model_ref(ref).raw,
+            # Only one that was typed: the default is the other machine's to choose.
+            quant="" if source is None or source.name == "DEFAULT" else quant,
+            sys=deps.sys,
+            ui=deps.ui,
+        )
+        return
+    info = deps.machine()
     if ref is None:
         model_ref = wizard.choose_model(info, cfg, sys=deps.sys, ui=deps.ui)
     else:
@@ -751,8 +773,14 @@ def model_import(
     """Import safetensors weights already on disk into Ollama."""
     quant = _checked_quant(quant)
     deps = _deps(ctx)
-    info = deps.machine()
     cfg = config.load()
+    if serving.engine_kind(cfg) == "hosted":
+        there = link.on_box(cfg.engine_host, "lepika model import")
+        raise FriendlyError(
+            "Importing needs the weights on the engine's machine.",
+            f"Copy the folder to {cfg.engine_host}, {there}.",
+        )
+    info = deps.machine()
     if not serving.import_allowed(cfg, info):
         # Before any engine call: a Server-mode config must not have an Ollama
         # installed or started for a model this machine could never build.
@@ -782,13 +810,12 @@ def model_list(ctx: typer.Context) -> None:
     """List downloaded models."""
     deps = _deps(ctx)
     cfg = config.load()
+    if serving.engine_kind(cfg) == "hosted":
+        hosted.run_model(cfg, "model-list", sys=deps.sys, ui=deps.ui)
+        return
     _refuse_ollama_only(cfg, "there is no Ollama model list to show.")
     installed = engine.list_models(
-        cfg.engine_url,
-        key=cfg.engine_key,
-        managed=cfg.engine_managed,
-        host=cfg.engine_host,
-        sys=deps.sys,
+        cfg.engine_url, key=cfg.engine_key, managed=cfg.engine_managed, sys=deps.sys
     )
     if not installed:
         deps.ui.say("No models yet — run `lepika model add`.", markup=False)
@@ -810,14 +837,13 @@ def model_rm(
     """Remove a downloaded model."""
     deps = _deps(ctx)
     cfg = config.load()
+    if serving.engine_kind(cfg) == "hosted":
+        ref = models.parse_model_ref(name).raw
+        hosted.run_model(cfg, "model-rm", ref=ref, sys=deps.sys, ui=deps.ui)
+        return
     _refuse_ollama_only(cfg, "there is nothing to remove from Ollama.")
     engine.delete_model(
-        cfg.engine_url,
-        name,
-        key=cfg.engine_key,
-        managed=cfg.engine_managed,
-        host=cfg.engine_host,
-        sys=deps.sys,
+        cfg.engine_url, name, key=cfg.engine_key, managed=cfg.engine_managed, sys=deps.sys
     )
     deps.ui.say(f"[green]✓ Removed:[/green] {escape(name)}")
     if cfg.model and engine.same_model(name, cfg.model):

@@ -26,14 +26,14 @@ yourself and chose to leave as it is still makes its own calls; see
 | Setup in Express mode, and `lepika update` | huggingface.co, anonymously | The three models behind document uploads and voice input ([below](#models-for-documents-and-voice)) |
 | Any Server-mode `lepika up` (or other start of the stack) that finds an image missing: the first one, a profile you just turned on, an image you removed or pinned anew | ghcr.io (OpenWebUI), Docker Hub (Ollama, vLLM, Caddy), unless `.env` pins images from elsewhere | Only the container images not on the machine yet |
 | Any Server-mode `lepika up` (or `lepika update`) whose OpenWebUI container lacks the models behind document uploads and voice input | huggingface.co, anonymously, from inside the container | Those three models ([below](#server-mode)) |
-| Adding a model | Ollama's registry (an Ollama tag), or huggingface.co (an `hf.co/…` or `<org>/<repo>` ref) | The model you picked; for an `hf.co/…` repo without a tag, first its list of builds |
+| Adding a model (after `lepika connect <ssh-host>`, the other machine makes these requests, not this one: [below](#over-ssh)) | Ollama's registry (an Ollama tag), or huggingface.co (an `hf.co/…` or `<org>/<repo>` ref) | The model you picked; for an `hf.co/…` repo without a tag, first its list of builds |
 | The first full-weight import on Linux or Windows | ollama.com; for LePika's own Windows build, github.com (Ollama's releases) | Ollama's MLX engine bundle; for LePika's own build, the one of the release it runs, checked against that release's SHA-256 sums |
 | Running the `hf` CLI (downloads from Hugging Face) | PyPI, through uv, which may ask about huggingface_hub on any run; uv's own Python download if it has no Python 3.12 yet | huggingface_hub |
 | Server mode: vLLM's first start with a model, a model switch, `lepika update` | huggingface.co | The model's full weights ([below](#vllm)) |
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on; in plain text if the URL is `http://`, as `lepika expose`'s is |
-| `lepika connect <ssh-host>`, and any later command that finds the link closed (`lepika up`) | That machine, through your SSH client, and whatever your SSH config puts on the way (a jump host) | A question about its LePika, a request to start its engine if that is down, and your chats, all inside the SSH connection ([below](#over-ssh)) |
+| `lepika connect <ssh-host>`, and any later command that finds the link closed (`lepika up`) or runs over it (`lepika model add`) | That machine, through your SSH client, and whatever your SSH config puts on the way (a jump host) | A question about its LePika, a request to start its engine if that is down, the model commands you run, and your chats, all inside the SSH connection ([below](#over-ssh)) |
 
 A network check names more hosts than the table, because most downloads are served
 from the host's CDN: Hugging Face's files from cas-bridge.xethub.hf.co (and
@@ -360,35 +360,46 @@ client and login. There is no LePika key on this path, and your chats are encryp
 SSH. The engine there is under that machine's own settings, as above; when it is down,
 that machine's own LePika starts it, under its own config and privacy settings.
 
-LePika starts `ssh` for six things:
+**`lepika model add` makes the other machine download the model**, and what that model
+needs there (for a full-weight repo, Ollama's MLX engine too). Its own LePika does that,
+with that machine's network connection, settings and Hugging Face token, so the model's
+host sees that machine's IP address, not this one's. If it has to ask for a token, what
+you type goes through the SSH connection and is saved on that machine only; a token saved
+on this computer is never sent.
+
+LePika starts `ssh` for seven things:
 
 | When | What `ssh` is asked to do |
 | --- | --- |
-| `lepika connect <ssh-host>`, or a later command that needs the engine and finds the link closed (`lepika up`, `lepika`, `lepika model add`) | Open one background connection to the machine. This is the only call that reads your `~/.ssh/config` and the only one that logs in |
-| Right after | Run `lepika status --json` there: its LePika version, mode, engine, default model and kind of GPU |
+| `lepika connect <ssh-host>`, or a later command that needs the engine and finds the link closed (`lepika up`, `lepika`, `lepika model add`, `list` or `rm`) | Open one background connection to the machine. This is the only call that reads your `~/.ssh/config` and the only one that logs in |
+| Right after; after every model command, failed ones included; before a full-weight repo is sent, unless it was just asked (a Server-mode machine can't take one over the link); and on `lepika connect` over a link already open, when no model is known yet | Run `lepika status --json` there: its LePika version, mode, engine, default model and kind of GPU |
 | Then, only if the engine there is down | Run `lepika up --engine` there, on your terminal |
 | Then | Add one forward: `127.0.0.1:11436` on this computer (`link_port`) to the engine's port on the other's `127.0.0.1` (normally 11434) |
+| `lepika model add`, `list` or `rm`; also `lepika`, and a `lepika connect` to a machine with no model, which open its model picker when you are at a terminal | Run that `lepika model` command there, on your terminal |
 | Before the connection is used or closed, and on `lepika doctor` | Ask whether the connection is still open |
 | `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
 
-- **Those two commands are the only ones it runs on the other machine**, always word for
-  word the same. It installs, updates and stops nothing there, and turns off whatever your
-  SSH config would add for that host: its port forwards, agent and X11 forwarding, a
+- **Those three commands are the only ones it runs on the other machine**, in fixed words.
+  Only the model name and `--quant` you typed are added, and a name with anything but
+  letters, digits and `. _ : / @ = + -` is refused before `ssh` starts. Apart from what a
+  model you add needs, it installs, updates and stops nothing there. It turns off whatever
+  your SSH config would add for that host: its port forwards, agent and X11 forwarding, a
   remote or local command.
 - **It puts nothing new on the other machine's network**, with one exception: if that
   machine is in Server mode and its owner had already shared it with `lepika expose`,
   starting its engine starts its whole stack, and it is shared again as before.
-- **It never prompts and never loosens SSH's checks.** An unknown or changed host key ends
-  in an error unless your own SSH config accepts it, and so does a key whose passphrase no
-  agent holds, so log in with `ssh` yourself once first.
+- **`ssh` never prompts, and LePika never loosens its checks.** An unknown or changed
+  host key ends in an error unless your own SSH config accepts it, and so does a key
+  whose passphrase no agent holds, so log in with `ssh` yourself once first.
 - **LePika puts no token or key in the command line**, and removes the tokens and keys in
   the first row of [the table above](#one-table-for-every-process) from its environment;
   the rest of your shell's environment is passed on.
 - **What is logged stays on this computer.** LePika's log, `~/.lepika/logs/lepika.log`,
-  records the machine's name when a link opens, closes or fails, the commands that add the
-  forward and start the engine, and the output of a check, status question, forward or
-  close that fails. What the background connection prints goes to
-  `~/.lepika/logs/link.log`. The other machine's LePika keeps its own log there.
+  records the machine's name when a link opens, closes or fails, the commands that add
+  the forward, start the engine and manage models (with the model's name), and the
+  output of a check, status question, forward or close that fails. What the background
+  connection prints goes to `~/.lepika/logs/link.log`. The other machine's LePika keeps
+  its own log there.
 - **This end has no key.** While the link is open, any program on this computer can use
   the engine at `127.0.0.1:11436`, as it could a local Ollama.
 - The connection stays open until `lepika down`, and sends a small keep-alive when idle.

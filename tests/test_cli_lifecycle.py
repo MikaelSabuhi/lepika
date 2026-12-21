@@ -454,12 +454,20 @@ def test_up_after_a_reopen_saves_the_boxes_model(hosted_ui: None) -> None:
     assert "No model" not in result.output
 
 
-def test_a_hosted_up_with_no_model_points_at_the_box(hosted_ui: None) -> None:
-    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=SshSystem(), machine=INFO))
-    assert (
-        "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
-        in result.output
-    )
+@pytest.mark.parametrize(
+    ("no_terminal", "way"),
+    [
+        (False, "run `lepika model add`."),
+        (True, "log in with `ssh gpu-box`, then run `lepika model add`."),
+    ],
+    ids=["terminal", "no-terminal"],
+)
+def test_a_hosted_up_with_no_model_says_how_to_add_one(
+    hosted_ui: None, no_terminal: bool, way: str
+) -> None:
+    face = FakeUI(no_terminal=no_terminal)
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=SshSystem(), ui=face, machine=INFO))
+    assert f"No model on gpu-box yet — {way}" in result.output
 
 
 def test_an_up_that_cannot_use_the_box_closes_the_link(hosted_ui: None) -> None:
@@ -688,3 +696,12 @@ def test_plain_up_is_unchanged(quiet_stack: Counts, isolated_home: Path) -> None
     assert dict(quiet_stack) == {"ensure_ollama": 1, "ensure_openwebui": 1, "browser": 1, "stop": 0}
     assert "✓ Ready:" in result.output
     assert "Engine is up" not in result.output
+
+
+@pytest.mark.parametrize("model", ["[/x]", "[link=http://evil]qwen3:8b[/link]"])
+def test_status_shows_the_boxes_model_name_as_plain_text(hosted_ui: None, model: str) -> None:
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model=model)})
+    assert runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO)).exit_code == 0
+    result = runner.invoke(cli.app, ["status"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert model in result.output

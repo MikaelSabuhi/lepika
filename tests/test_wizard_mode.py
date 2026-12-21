@@ -765,17 +765,3 @@ def test_mode_server_is_refused_while_hosted(
     assert switching == []
     assert backends.selected == []
     assert config.load() == hosted
-
-
-@pytest.mark.parametrize("args", [[], ["--mode", "express"]], ids=["bare", "express"])
-def test_the_mode_question_is_skipped_while_hosted(
-    switching: list[str], backends: Backends, monkeypatch: pytest.MonkeyPatch, args: list[str]
-) -> None:
-    config.save(config.with_hosted_engine(config.Config(), "gpu-box"))
-    face = FakeUI(answers=["1"])  # the model, and nothing else
-    monkeypatch.setattr(ui, "REAL", face)
-    result = runner.invoke(cli.app, args)
-    assert result.exit_code == 0, result.output
-    assert len(face.asked) == 1
-    assert switching == []
-    assert config.load() == config.with_hosted_engine(config.Config(model="llama3.2:3b"), "gpu-box")

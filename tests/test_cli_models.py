@@ -8,8 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import fakes
 import pytest
-from fakes import FakeResponse, FakeSystem, FakeUI, routes
+from fakes import BOX, FakeResponse, FakeSystem, FakeUI, SshSystem, routes
 from typer.testing import CliRunner
 
 from lepika import (
@@ -21,6 +22,7 @@ from lepika import (
     gguf,
     health,
     hf,
+    link,
     mlx,
     ollama,
     paths,
@@ -1286,3 +1288,139 @@ def test_model_import_starts_the_engine_with_the_configured_context_length(
     result = runner.invoke(cli.app, ["model", "import", str(weights)])
     assert result.exit_code == 0, result.output
     assert seen == [8192]
+
+
+HOSTED = config.with_hosted_engine(config.Config(), "gpu-box")
+
+
+@pytest.fixture()
+def box(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> SshSystem:
+    """A laptop linked to `gpu-box`, where nothing may touch an engine's models from here."""
+    config.save(HOSTED)
+    for name in ("pull_model", "list_models", "delete_model", "create_from_gguf", "import_model"):
+        monkeypatch.setattr(engine, name, lambda *a, **k: pytest.fail("not from this machine"))
+    monkeypatch.setattr(ollama, "ensure_ollama", lambda *a, **k: pytest.fail("no local engine"))
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    return sys
+
+
+def _model(sys: SshSystem, *args: str, face: FakeUI | None = None) -> Any:
+    # No machine: this laptop's hardware must not be asked about a model for the box.
+    return runner.invoke(cli.app, ["model", *args], obj=fakes.deps(sys=sys, ui=face))
+
+
+def _sent(sys: SshSystem) -> list[str]:
+    """The commands run on the box, its status questions aside; and proof that all this
+    machine asked the tunnel was whether an engine answers."""
+    assert {r.full_url for r in sys.requested} <= {"http://127.0.0.1:11436/api/version"}
+    return [cmd[-1] for cmd in sys.on_box() if cmd[-1] != link.remote_cmd("status")]
+
+
+def test_hosted_model_add_runs_on_the_box(box: SshSystem) -> None:
+    result = _model(box, "add", "qwen3:8b")
+    assert result.exit_code == 0, result.output
+    assert _sent(box) == [link.remote_cmd("model-add", ref="qwen3:8b")]
+    assert result.output == "On gpu-box:\n"
+
+
+def test_hosted_model_add_mirrors_the_default(box: SshSystem) -> None:
+    config.save(dataclasses.replace(HOSTED, model="old:1b", context_length=8192))
+    assert _model(box, "add", "qwen3:8b").exit_code == 0
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:8b", context_length=8192)
+
+
+def test_hosted_model_add_with_no_ref_opens_the_boxes_picker(box: SshSystem) -> None:
+    box.picks["gpu-box"] = "qwen3:14b"
+    assert _model(box, "add").exit_code == 0
+    assert _sent(box) == [link.remote_cmd("model-add")]
+    assert config.load().model == "qwen3:14b"
+
+
+def test_hosted_model_rm_and_list(box: SshSystem) -> None:
+    box.boxes["gpu-box"] = dataclasses.replace(BOX, model="qwen3:8b")
+    assert _model(box, "list").exit_code == 0
+    assert config.load().model == "qwen3:8b"
+    assert _model(box, "rm", "qwen3:8b").exit_code == 0
+    assert config.load().model == ""
+    assert _sent(box) == [
+        link.remote_cmd("model-list"),
+        link.remote_cmd("model-rm", ref="qwen3:8b"),
+    ]
+
+
+def test_quant_is_passed_through(box: SshSystem) -> None:
+    for quant in ("int4", "nvfp4"):
+        assert _model(box, "add", "org/repo", "--quant", quant).exit_code == 0
+    assert _sent(box) == [
+        link.remote_cmd("model-add", ref="org/repo", quant="int4"),
+        link.remote_cmd("model-add", ref="org/repo", quant="nvfp4"),
+    ]
+
+
+def test_a_pasted_hugging_face_link_is_sent_as_a_ref(box: SshSystem) -> None:
+    assert _model(box, "add", "https://huggingface.co/org/repo-GGUF").exit_code == 0
+    assert _sent(box) == [link.remote_cmd("model-add", ref="hf.co/org/repo-GGUF")]
+
+
+@pytest.mark.parametrize("command", ["add", "rm"])
+@pytest.mark.parametrize("ref", ["x;touch /tmp/x", "$(id)", "a b", "", " ", "=ls"])
+def test_a_ref_with_shell_characters_never_reaches_ssh(
+    box: SshSystem, command: str, ref: str
+) -> None:
+    """Nor does an empty one, which would open the picker nobody asked for."""
+    result = _model(box, command, ref)
+    assert isinstance(result.exception, FriendlyError), result.output
+    assert box.ssh() == []
+
+
+def test_org_repo_for_a_server_box_is_refused(box: SshSystem) -> None:
+    box.boxes["gpu-box"] = dataclasses.replace(BOX, mode="server")
+    result = _model(box, "add", "org/repo")
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == (
+        "gpu-box would serve org/repo on vLLM, which the link can't carry yet."
+    )
+    assert _sent(box) == []
+
+
+def test_a_failed_box_command_keeps_its_exit_code_and_adds_no_line(box: SshSystem) -> None:
+    box.model_exits["gpu-box"] = 3
+    result = _model(box, "add", "qwen3:8b")
+    assert result.exit_code == 3
+    assert result.output == "On gpu-box:\n"
+    assert config.load() == HOSTED
+    assert box.open == {"gpu-box": True}
+
+
+def test_model_import_is_refused_while_hosted(box: SshSystem, weights: Path) -> None:
+    result = _model(box, "import", str(weights))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "Importing needs the weights on the engine's machine."
+    assert result.exception.fix == (
+        "Copy the folder to gpu-box, log in with `ssh gpu-box`, then run `lepika model import`."
+    )
+    assert box.ssh() == []
+
+
+def test_hosted_model_add_without_a_terminal_uses_no_pty(box: SshSystem) -> None:
+    face = FakeUI(no_terminal=True)
+    assert _model(box, "add", "qwen3:8b", face=face).exit_code == 0
+    add = link.remote_cmd("model-add", ref="qwen3:8b")
+    assert box.called == [link.remote_argv("gpu-box", add, tty=False)]
+    assert face.asked == []
+
+
+def test_hosted_model_add_with_no_ref_and_no_terminal_fails_as_it_does_locally(
+    box: SshSystem,
+) -> None:
+    hosted_error = _model(box, "add", face=FakeUI(no_terminal=True)).exception
+    config.save(config.Config())
+    local = runner.invoke(
+        cli.app,
+        ["model", "add"],
+        obj=fakes.deps(ui=FakeUI(no_terminal=True), machine=INFO),
+    ).exception
+    assert isinstance(hosted_error, FriendlyError) and isinstance(local, FriendlyError)
+    assert (hosted_error.problem, hosted_error.fix) == (local.problem, local.fix)
+    assert box.ssh() == []

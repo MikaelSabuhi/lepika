@@ -1,5 +1,5 @@
 """The SSH link to another machine's engine: opened, checked, forwarded through, closed,
-and used to ask that machine's own LePika for its status and to start its engine.
+and used to run that machine's own LePika: its status, its engine's start, its models.
 
 `link` words every `ssh` command; this module runs them.
 """
@@ -7,6 +7,7 @@ and used to ask that machine's own LePika for its status and to start its engine
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import signal
 from collections.abc import Iterator
 from pathlib import Path
@@ -14,8 +15,8 @@ from typing import Literal
 
 from rich.markup import escape
 
-from lepika import health, link, privacy
-from lepika.config import Config, config_path
+from lepika import health, link, models, privacy
+from lepika.config import Config, config_path, record_hosted_model
 from lepika.errors import FriendlyError
 from lepika.log import get_logger, scrub
 from lepika.paths import logs_dir
@@ -235,6 +236,13 @@ def _link_died(host: str, before: int) -> LinkUnreachable:
     return _unreachable(host, _last_line(before) or "the connection closed")
 
 
+def _not_installed(host: str) -> FriendlyError:
+    return FriendlyError(
+        f"LePika isn't installed on {host}.",
+        f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
+    )
+
+
 def box_status(host: str, *, sys: System) -> link.BoxStatus:
     """What the LePika on `host` says it has, asked over the open link."""
     before = _log_size()
@@ -257,10 +265,7 @@ def box_status(host: str, *, sys: System) -> link.BoxStatus:
     if result.returncode == _NO_LINK:
         raise _link_died(host, before)
     if result.returncode == _NOT_FOUND:
-        raise FriendlyError(
-            f"LePika isn't installed on {host}.",
-            f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
-        )
+        raise _not_installed(host)
     if result.returncode == _USAGE:
         raise other_version
     if result.returncode != 0:
@@ -290,6 +295,10 @@ def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
         raise FriendlyError(
             f"{host} uses another machine's engine.", "Connect to that machine instead."
         )
+    _refuse_vllm(host, box)
+
+
+def _refuse_vllm(host: str, box: link.BoxStatus) -> None:
     if box.engine_api == "openai":
         raise FriendlyError(
             f"{host} serves {box.model} on vLLM, which the link can't carry yet.",
@@ -297,18 +306,29 @@ def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
         )
 
 
-def _start_engine(host: str, *, sys: System, ui: UI) -> None:
-    """Have the box's own LePika start its engine, its output on the user's terminal."""
-    ui.say(f"Starting the engine on {host}…")
-    argv = link.remote_argv(host, link.remote_cmd("up"), tty=ui.interactive())
+def usable_box(host: str, *, sys: System) -> link.BoxStatus:
+    """`box_status`, refused when it says the link can no longer use that machine's engine."""
+    box = box_status(host, sys=sys)
+    _refuse_unusable(host, box)
+    return box
+
+
+def _call_on_box(host: str, command: str, *, sys: System, ui: UI) -> int:
+    """Run `command` on the box, on the user's terminal; the box's own exit code."""
     before = _log_size()
-    code = sys.call(argv)
+    code = sys.call(link.remote_argv(host, command, tty=ui.interactive()))
     if code == _INTERRUPTED:
         # The user's Ctrl+C, which a pseudo-terminal hands to the box instead of to us.
         raise KeyboardInterrupt
     if code == _NO_LINK:
         raise _link_died(host, before)
-    if code != 0:
+    return code
+
+
+def _start_engine(host: str, *, sys: System, ui: UI) -> None:
+    """Have the box's own LePika start its engine."""
+    ui.say(f"Starting the engine on {host}…")
+    if _call_on_box(host, link.remote_cmd("up"), sys=sys, ui=ui) != 0:
         raise FriendlyError(
             f"{host} could not start its engine.",
             f"See its message above, or {link.on_box(host, 'lepika doctor')}.",
@@ -361,13 +381,71 @@ def refuse_windows(
         raise FriendlyError("The SSH link isn't available on Windows yet.", fix)
 
 
-def ensure(cfg: Config, *, sys: System, ui: UI) -> link.BoxStatus | None:
-    """`ensure_link` for the machine `cfg` already names."""
-    # Out of reach, the fix must offer a way back to an engine here.
-    refuse_windows("Run `lepika connect --local` to go back to a local engine.", sys=sys)
+@contextlib.contextmanager
+def _offering_the_way_back() -> Iterator[None]:
+    """For a config that names its box: with the box out of reach, the fix must offer a way
+    back to an engine here."""
     try:
-        return ensure_link(cfg.engine_host, cfg.link_port, sys=sys, ui=ui)
+        yield
     except LinkUnreachable as exc:
         raise FriendlyError(
             exc.problem, "Turn it on and run `lepika up` again, or `lepika connect --local`."
         ) from exc
+
+
+def ensure(cfg: Config, *, sys: System, ui: UI) -> link.BoxStatus | None:
+    """`ensure_link` for the machine `cfg` already names, its default model saved when the
+    box was asked."""
+    refuse_windows("Run `lepika connect --local` to go back to a local engine.", sys=sys)
+    with _offering_the_way_back():
+        box = ensure_link(cfg.engine_host, cfg.link_port, sys=sys, ui=ui)
+    if box is not None:
+        record_hosted_model(cfg.engine_host, box.model)
+    return box
+
+
+def _mirror_after_failure(host: str, *, sys: System) -> None:
+    """Save the default model `host` has now, if it will say: a command can have changed it
+    before it failed. That failure is what the user must see, so one here is dropped."""
+    with contextlib.suppress(FriendlyError, OSError):
+        record_hosted_model(host, box_status(host, sys=sys).model)
+
+
+def run_model(
+    cfg: Config, action: link.Action, *, ref: str = "", quant: str = "", sys: System, ui: UI
+) -> Config:
+    """Run one of the box's own model commands on the user's terminal: `cfg` with the
+    default model the box has afterwards, which is saved too, also when the command fails.
+
+    `model-add` with no `ref` opens the box's picker. A command that fails there has said
+    why, so it only ends this one, with the same exit code; the link stays open.
+    """
+    host = cfg.engine_host
+    # First: it refuses a name that can't be passed on, before any `ssh` runs.
+    command = link.remote_cmd(action, ref=ref, quant=quant)
+    if action == "model-add" and not ref and not ui.interactive():
+        raise models.no_terminal_to_choose()
+    box = ensure(cfg, sys=sys, ui=ui)
+    with _offering_the_way_back():
+        full_weights = action == "model-add" and models.uses_vllm(ref)
+        if full_weights and (box or box_status(host, sys=sys)).mode == "server":
+            raise FriendlyError(
+                f"{host} would serve {ref} on vLLM, which the link can't carry yet.",
+                "Use a GGUF build: `lepika model add hf.co/<org>/<repo>-GGUF`.",
+            )
+        ui.say(f"On {host}:")
+        try:
+            code = _call_on_box(host, command, sys=sys, ui=ui)
+        except KeyboardInterrupt:
+            _mirror_after_failure(host, sys=sys)
+            raise
+        if code == _NOT_FOUND:
+            raise _not_installed(host)
+        if code != 0:
+            _mirror_after_failure(host, sys=sys)
+            raise SystemExit(code)
+        after = box_status(host, sys=sys)
+    record_hosted_model(host, after.model)
+    # A full-weight repo picked there moves a Server-mode box to vLLM.
+    _refuse_vllm(host, after)
+    return dataclasses.replace(cfg, model=after.model)

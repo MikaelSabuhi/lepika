@@ -287,6 +287,20 @@ def test_update_restarts_the_engine_lepika_started_onto_the_new_binary(
     assert steps[0] == UpdateStep("Ollama", "upgraded", "0.33.2 → 0.34.0")
 
 
+def test_update_restarts_its_engine_on_the_configured_address(
+    restarts: list[str], isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = "http://127.0.0.1:11500"
+    _pid_file()
+    machine = _linux_run(0, 0, ["0.33.2", "0.34.0"])
+    machine.stdout["ps -p 4242"] = "ollama\n"
+    machine.urls = routes({f"{url}/api/version": _RESTARTED})
+    started: list[str] = []
+    monkeypatch.setattr(ollama, "start_ollama", lambda **k: started.append(k["url"]))
+    ExpressBackend(sys=machine, ui=FakeUI()).update(_info("linux"), config.Config(engine_url=url))
+    assert started == [url]
+
+
 def test_update_does_not_start_a_second_engine_when_the_stop_was_refused(
     restarts: list[str], isolated_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

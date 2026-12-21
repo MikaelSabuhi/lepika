@@ -106,8 +106,12 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
     {
         # Anything without a profile of its own still never sees the shell's tokens.
         "default": Profile(force={}, strip=_TOKENS, allow=None),
-        # Ollama offers cloud models through the local server unless told not to.
-        "ollama": Profile(force={"OLLAMA_NO_CLOUD": "1"}, strip=_TOKENS, allow=None),
+        # Ollama offers cloud models through the local server unless told not to. The
+        # shell's OLLAMA_HOST would decide which interfaces an engine listens on, so a
+        # site that needs one sets it itself.
+        "ollama": Profile(
+            force={"OLLAMA_NO_CLOUD": "1"}, strip=_TOKENS | {"OLLAMA_HOST"}, allow=None
+        ),
         # huggingface_hub reports usage and checks for a newer release on every run.
         "hf": Profile(
             force={

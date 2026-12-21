@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn, TextIO
+from urllib.parse import urlsplit
 
 import typer
 from rich.markup import escape
@@ -27,7 +28,9 @@ from lepika import (
     detect,
     engine,
     health,
+    link,
     log,
+    mlx,
     models,
     ollama,
     paths,
@@ -163,8 +166,44 @@ def down(ctx: typer.Context) -> None:
         deps.ui.say("Nothing was running.")
 
 
+def _port(url: str) -> int:
+    """The port `url` names, or Ollama's own when it names none that can be used."""
+    try:
+        return urlsplit(url).port or link.ENGINE_PORT
+    except ValueError:
+        return link.ENGINE_PORT
+
+
+def _box_status(deps: Deps, cfg: config.Config, *, engine_up: bool) -> link.BoxStatus:
+    """What another machine's LePika asks this one over SSH. Only looks things up."""
+    vllm = serving.vllm_active(cfg)
+    engine_program = (
+        deps.sys.which("docker") if cfg.mode == "server" else mlx.ollama_path(sys=deps.sys)
+    )
+    try:
+        gpu: str = deps.machine().gpu
+    except FriendlyError:
+        # Optional in the line, so it never costs the rest of it.
+        gpu = ""
+    return link.BoxStatus(
+        lepika=importlib.metadata.version("lepika"),
+        mode=cfg.mode,
+        configured=config.config_path().exists(),
+        engine_kind=serving.engine_kind(cfg),
+        engine_api="openai" if vllm else "ollama",
+        engine_port=_port(server.VLLM_URL if vllm else cfg.engine_url),
+        engine_installed=engine_program is not None,
+        engine_up=engine_up,
+        model=cfg.model,
+        gpu=gpu,
+    )
+
+
 @app.command()
-def status(ctx: typer.Context) -> None:
+def status(
+    ctx: typer.Context,
+    as_json: bool = typer.Option(False, "--json", help="Print one line of JSON, for scripts."),
+) -> None:
     """Show what's running."""
     deps = _deps(ctx)
     cfg = config.load()
@@ -179,6 +218,10 @@ def status(ctx: typer.Context) -> None:
         if vllm
         else health.api_up(cfg.engine_url, key=cfg.engine_key, sys=deps.sys)
     )
+    if as_json:
+        # Not through Rich, which would wrap the line and read brackets as markup.
+        typer.echo(link.describe(_box_status(deps, cfg, engine_up=engine_ok)))
+        return
     webui_ok = health.webui_up(cfg.webui_port, sys=deps.sys)
     table.add_row(
         "Engine (vLLM)" if vllm else "Engine",

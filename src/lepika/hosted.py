@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import contextlib
 import signal
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
 from lepika import health, link, privacy
-from lepika.config import config_path
+from lepika.config import Config, config_path
 from lepika.errors import FriendlyError
 from lepika.log import get_logger, scrub
 from lepika.paths import logs_dir
@@ -24,6 +25,13 @@ _ANSWER_SECONDS = 5
 _CLOSE_SECONDS = 5
 # A control command only talks to a local socket; one that takes longer is stuck.
 _CONTROL_TIMEOUT = 5.0
+
+
+class LinkUnreachable(FriendlyError):
+    """The shared connection to a host could not be opened, or broke while in use.
+
+    Its own class because the way out depends on the command, which only the caller knows.
+    """
 
 
 def _ask(host: str, *, sys: System) -> Literal["open", "closed", "unknown"]:
@@ -104,8 +112,8 @@ def _open_failed(host: str, detail: str) -> FriendlyError:
     return _unreachable(host, detail)
 
 
-def _unreachable(host: str, detail: str) -> FriendlyError:
-    return FriendlyError(
+def _unreachable(host: str, detail: str) -> LinkUnreachable:
+    return LinkUnreachable(
         f"Could not reach {host} over SSH: {detail}",
         f"Check `ssh {host}` works without a password prompt, then run this again.",
     )
@@ -187,6 +195,23 @@ def close_link(host: str, *, sys: System) -> bool:
     return True
 
 
+@contextlib.contextmanager
+def closing_on_failure(host: str, *, sys: System) -> Iterator[None]:
+    """Close the link to `host` ("" for none) when the block fails, Ctrl+C included.
+
+    The block's own error is what the user sees: a link that will not close is only logged.
+    """
+    try:
+        yield
+    except BaseException:
+        if host:
+            try:
+                close_link(host, sys=sys)
+            except FriendlyError:
+                get_logger().warning("link.close_failed", host=host)
+        raise
+
+
 def ensure_link(
     host: str, local_port: int, *, remote_port: int = link.ENGINE_PORT, sys: System
 ) -> bool:
@@ -218,3 +243,37 @@ def ensure_link(
         close_link(host, sys=sys)
         raise
     return health.wait_until(answering, _ANSWER_SECONDS, sys=sys)
+
+
+def refuse_windows(
+    fix: str = "Use `lepika expose` on that machine and `lepika connect http://…` here.",
+    *,
+    sys: System,
+) -> None:
+    """Refuse a Windows machine before anything here runs: the checks on `ssh`'s process,
+    and sharing its connection, need POSIX."""
+    if sys.platform() == "win32":
+        raise FriendlyError("The SSH link isn't available on Windows yet.", fix)
+
+
+def engine_silent(host: str, again: str) -> FriendlyError:
+    """What to say when the link is up and nothing answers behind it; `again` is the
+    command to repeat."""
+    return FriendlyError(
+        f"{host}'s engine isn't answering.",
+        f"Start LePika there (`ssh {host} lepika up`), then run `{again}` again.",
+    )
+
+
+def ensure(cfg: Config, *, sys: System) -> None:
+    """Have the engine `cfg` reaches over SSH answering, its link reopened if need be."""
+    # The config names the box already, so out of reach the fix must offer a way back.
+    refuse_windows("Run `lepika connect --local` to go back to a local engine.", sys=sys)
+    try:
+        answers = ensure_link(cfg.engine_host, cfg.link_port, sys=sys)
+    except LinkUnreachable as exc:
+        raise FriendlyError(
+            exc.problem, "Turn it on and run `lepika up` again, or `lepika connect --local`."
+        ) from exc
+    if not answers:
+        raise engine_silent(cfg.engine_host, "lepika up")

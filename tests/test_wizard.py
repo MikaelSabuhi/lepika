@@ -587,6 +587,16 @@ def test_choose_quant_says_a_remote_engine_is_sized_against_this_machine(
     assert ref.raw.endswith(":UD-IQ4_XS")
 
 
+def test_choose_quant_names_the_box_a_hosted_engine_is_on(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(gguf, "list_builds", _listing(BUILDS))
+    cfg = config.with_hosted_engine(config.Config(), "gpu-box")
+    wizard.choose_quant(GGUF_REF, cfg, INFO, ui=FakeUI(reader=lambda *a, **k: ""), sys=FakeSystem())
+    out = " ".join(capsys.readouterr().out.split())
+    assert "Sized against this machine — gpu-box is what runs it." in out
+
+
 def test_choose_quant_never_probes_the_gpu_when_the_listing_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -799,3 +809,25 @@ def test_the_cli_announces_the_wizards_stack_once_it_is_up_then_opens_it(
     assert said_last in after_ui[-2]
     assert after_ui[-1] == "browser:http://localhost:3000"
     assert len(after_ui) == (2 if served else 3)
+
+
+@pytest.mark.parametrize(
+    ("cfg", "named"),
+    [
+        (config.with_hosted_engine(config.Config(), "gpu-box"), "the engine on gpu-box"),
+        (config.Config(engine_managed=False, engine_url="http://box:11435"), "a remote engine"),
+    ],
+    ids=["hosted", "url"],
+)
+def test_dry_run_never_says_it_would_install_ollama_for_someone_elses_engine(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path, cfg: config.Config, named: str
+) -> None:
+    config.save(cfg)
+    monkeypatch.setattr(detect, "detect", lambda **k: INFO)
+    monkeypatch.setattr(system, "REAL", FakeSystem())
+    monkeypatch.setattr(models, "load_curated", lambda **k: CURATED)
+    monkeypatch.setattr(ui, "REAL", FakeUI(answers=["1"]))
+    result = runner.invoke(cli.app, ["--dry-run"])
+    assert result.exit_code == 0, result.output
+    assert f"would: check that {named} answers" in result.output
+    assert "would: ensure Ollama" not in result.output

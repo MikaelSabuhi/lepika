@@ -316,6 +316,7 @@ def fetch_gguf(
         [dest / file for file in build.files],
         key=cfg.engine_key,
         managed=cfg.engine_managed,
+        host=cfg.engine_host,
         sys=sys,
         ui=ui,
     )
@@ -450,6 +451,7 @@ def acquire(
         ref,
         key=cfg.engine_key,
         managed=cfg.engine_managed,
+        host=cfg.engine_host,
         sys=sys,
         ui=ui,
     )
@@ -481,6 +483,7 @@ def _pull_gguf(
             ref,
             key=cfg.engine_key,
             managed=cfg.engine_managed,
+            host=cfg.engine_host,
             sys=sys,
             ui=ui,
         )

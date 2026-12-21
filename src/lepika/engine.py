@@ -14,7 +14,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
-from lepika import log, mlx, privacy
+from lepika import link, log, mlx, privacy
 from lepika.errors import FriendlyError
 from lepika.models import ModelRef
 from lepika.system import Response, System
@@ -86,7 +86,10 @@ def _request(
     return request
 
 
-def _unreachable(url: str, managed: bool = True) -> FriendlyError:
+def _unreachable(url: str, managed: bool = True, host: str = "") -> FriendlyError:
+    """`host`: the machine behind an SSH link, whose `url` is only this end of the tunnel."""
+    if host:
+        return link.engine_unreachable(host)
     if managed:
         fix = "Run `lepika up` to start it, or `lepika doctor` to see what's wrong."
     else:
@@ -99,8 +102,10 @@ def _unreachable(url: str, managed: bool = True) -> FriendlyError:
     return FriendlyError(f"Could not reach the engine at {url}.", fix)
 
 
-def _rejected(url: str) -> FriendlyError:
+def _rejected(url: str, host: str = "") -> FriendlyError:
     """A 401/403 is a key the engine refuses — `lepika up` cannot fix someone else's box."""
+    if host:
+        return link.engine_refused(host)
     return FriendlyError(
         f"The engine at {url} rejected the API key.",
         "Run `lepika expose --show` on that machine, then "
@@ -139,7 +144,7 @@ def same_model(a: str, b: str) -> bool:
 
 
 def list_models(
-    url: str, key: str = "", managed: bool = True, *, sys: System
+    url: str, key: str = "", managed: bool = True, *, host: str = "", sys: System
 ) -> list[tuple[str, int]]:
     """Every installed model as `(name, size_bytes)`, from `GET /api/tags`."""
     # Parsing sits inside the guard on purpose: something that answers on the port
@@ -150,13 +155,15 @@ def list_models(
         return [(str(m["name"]), int(m.get("size", 0))) for m in payload["models"]]
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            raise _rejected(url) from exc
-        raise _unreachable(url, managed) from exc
+            raise _rejected(url, host) from exc
+        raise _unreachable(url, managed, host) from exc
     except Exception as exc:
-        raise _unreachable(url, managed) from exc
+        raise _unreachable(url, managed, host) from exc
 
 
-def delete_model(url: str, name: str, key: str = "", managed: bool = True, *, sys: System) -> None:
+def delete_model(
+    url: str, name: str, key: str = "", managed: bool = True, *, host: str = "", sys: System
+) -> None:
     """Remove one model from the engine via `DELETE /api/delete`."""
     request = _request(url, "/api/delete", key, "DELETE", {"model": name})
     try:
@@ -168,10 +175,10 @@ def delete_model(url: str, name: str, key: str = "", managed: bool = True, *, sy
                 f"Model '{name}' is not installed.", "See `lepika model list` for what is."
             ) from exc
         if exc.code in (401, 403):
-            raise _rejected(url) from exc
-        raise _unreachable(url, managed) from exc
+            raise _rejected(url, host) from exc
+        raise _unreachable(url, managed, host) from exc
     except Exception as exc:
-        raise _unreachable(url, managed) from exc
+        raise _unreachable(url, managed, host) from exc
     log.get_logger().info("engine.delete", model=name, url=url)
 
 
@@ -224,6 +231,7 @@ def pull_model(
     key: str = "",
     managed: bool = True,
     *,
+    host: str = "",
     sys: System,
     ui: UI,
 ) -> None:
@@ -235,10 +243,10 @@ def pull_model(
         response = sys.open_url(request, timeout=_PULL_IDLE_TIMEOUT)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            raise _rejected(url) from exc
-        raise _unreachable(url, managed) from exc
+            raise _rejected(url, host) from exc
+        raise _unreachable(url, managed, host) from exc
     except Exception as exc:
-        raise _unreachable(url, managed) from exc
+        raise _unreachable(url, managed, host) from exc
     finished = False
     # The whole stream is guarded, not just the opener: the timeout above governs
     # every subsequent read, so a stall, a dropped connection or a truncated JSON
@@ -284,6 +292,7 @@ def _open(
     url: str,
     lost: FriendlyError,
     *,
+    host: str = "",
     sys: System,
     timeout: float = _PULL_IDLE_TIMEOUT,
 ) -> Response:
@@ -296,7 +305,7 @@ def _open(
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             exc.close()
-            raise _rejected(url) from exc
+            raise _rejected(url, host) from exc
         raise
     except Exception as exc:
         raise lost from exc
@@ -325,7 +334,15 @@ def _sha256(file: Path, *, ui: UI) -> str:
 
 
 def _ensure_blob(
-    url: str, name: str, file: Path, key: str, lost: FriendlyError, *, sys: System, ui: UI
+    url: str,
+    name: str,
+    file: Path,
+    key: str,
+    lost: FriendlyError,
+    *,
+    host: str,
+    sys: System,
+    ui: UI,
 ) -> str:
     """Hash `file`, then upload it as blob `sha256:<hex>` unless the engine holds it.
 
@@ -336,7 +353,7 @@ def _ensure_blob(
     path = f"/api/blobs/sha256:{digest}"
     try:
         head = _request(url, path, key, "HEAD")
-        with _open(head, url, lost, sys=sys, timeout=_PROBE_TIMEOUT):
+        with _open(head, url, lost, host=host, sys=sys, timeout=_PROBE_TIMEOUT):
             return digest  # already there: a rerun never sends gigabytes twice
     except urllib.error.HTTPError as exc:
         with exc:
@@ -348,7 +365,7 @@ def _ensure_blob(
     with ui.progress(f"Uploading {file.name}") as report, file.open("rb") as f:
         request = _request(url, path, key, "POST", upload=_Upload(f, size, report))
         try:
-            with _open(request, url, cut, sys=sys) as response:
+            with _open(request, url, cut, host=host, sys=sys) as response:
                 status = response.status
         except urllib.error.HTTPError as exc:
             with exc:
@@ -365,6 +382,7 @@ def create_from_gguf(
     key: str = "",
     managed: bool = True,
     *,
+    host: str = "",
     sys: System,
     ui: UI,
 ) -> None:
@@ -377,16 +395,18 @@ def create_from_gguf(
         # has answered, a lost connection is an interrupted build.
         for i, file in enumerate(files):
             lost = (
-                _unreachable(url, managed)
+                _unreachable(url, managed, host)
                 if i == 0
                 else _create_failed(name, f"the check of {file.name} was interrupted")
             )
-            digest = _ensure_blob(url, name, file, key, lost, sys=sys, ui=ui)
+            digest = _ensure_blob(url, name, file, key, lost, host=host, sys=sys, ui=ui)
             blobs[file.name] = f"sha256:{digest}"
         body = {"model": name, "files": blobs, "stream": True}
         cut = _create_failed(name, "the build was interrupted")
         try:
-            response = _open(_request(url, "/api/create", key, "POST", body), url, cut, sys=sys)
+            response = _open(
+                _request(url, "/api/create", key, "POST", body), url, cut, host=host, sys=sys
+            )
         except urllib.error.HTTPError as exc:
             # Ollama refuses a bad name or files map with a 400 and a JSON reason.
             raise _create_failed(name, _http_detail(exc)) from exc

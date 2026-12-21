@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import config, engine, health, mlx, ollama, ollama_cloud, server, serving
+from lepika import config, engine, health, hosted, mlx, ollama, ollama_cloud, server, serving
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -95,6 +95,25 @@ def _ollama_privacy(
     return rows
 
 
+def _engine_fix(cfg: config.Config) -> str:
+    """The fix for an engine that does not answer, by whose engine it is."""
+    match serving.engine_kind(cfg):
+        case "managed":
+            return "Run `lepika up` to start it; logs: `lepika logs`"
+        case "hosted":
+            return (
+                "Run `lepika up` to reopen the link; if it stays down, "
+                f"`ssh {cfg.engine_host} lepika doctor`"
+            )
+        case "remote":
+            # A rotated key and a dead box look identical from here, so name both.
+            return (
+                f"{cfg.engine_url} is not answering — check that machine, or the key "
+                f"changed: `lepika connect {cfg.engine_url}` asks for it — or "
+                "`lepika connect --local`"
+            )
+
+
 def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
     cfg = config.load()
     checks: list[CheckResult] = []
@@ -144,6 +163,19 @@ def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
                     "Run `lepika` to install it, or see https://ollama.com/download",
                 )
             )
+        elif cfg.engine_host:
+            checks += [
+                CheckResult(
+                    "SSH installed",
+                    sys.which("ssh") is not None,
+                    "Install the OpenSSH client, then run `lepika up`",
+                ),
+                CheckResult(
+                    f"Link to {cfg.engine_host} open",
+                    hosted.link_open(cfg.engine_host, sys=sys),
+                    "Run `lepika up`",
+                ),
+            ]
     vllm = serving.vllm_active(cfg)
     engine_ok = (
         health.vllm_up(server.VLLM_URL, sys=sys)
@@ -154,12 +186,7 @@ def run_checks(info: Machine, *, sys: System) -> list[CheckResult]:
         CheckResult(
             "Engine (vLLM) responding" if vllm else "Engine responding",
             engine_ok,
-            "Run `lepika up` to start it; logs: `lepika logs`"
-            if cfg.engine_managed
-            # A rotated key and a dead box look identical from here, so name both.
-            else f"{cfg.engine_url} is not answering — check that machine, or the key "
-            f"changed: `lepika connect {cfg.engine_url}` asks for it — or "
-            "`lepika connect --local`",
+            _engine_fix(cfg),
         )
     )
     if cfg.mode == "express" and cfg.engine_managed:

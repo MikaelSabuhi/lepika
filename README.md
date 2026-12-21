@@ -93,7 +93,9 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |
 | `lepika expose` | Share engine + UI on your network behind a generated key (Server mode); prints the key on its own line |
-| `lepika connect <url>` | Use an engine on another machine, asking for its key if it has one (`--local` to go back) |
+| `lepika connect <ssh-host>` | Use the GPU of a machine you can SSH to: chat here, models there, nothing new on the network (from Mac or Linux) |
+| `lepika connect <url>` | Use an engine another machine shares with `lepika expose`, asking for its key if it has one |
+| `lepika connect --local` | Back to the engine on this machine |
 
 Global flags: `--version`, `--mode express|server` (the wizard's, not a per-command
 switch), `--dry-run`, and `--help` on every command.

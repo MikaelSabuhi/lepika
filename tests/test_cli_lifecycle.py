@@ -8,7 +8,7 @@ from pathlib import Path
 
 import fakes
 import pytest
-from fakes import FakeResponse, FakeSystem, routes
+from fakes import FakeResponse, FakeSystem, SshSystem, routes
 from typer.testing import CliRunner
 
 from lepika import cli, config, detect, health, link, ollama, openwebui, paths
@@ -403,3 +403,118 @@ def test_up_notes_the_context_length_of_the_engine_the_config_names(
         "http://127.0.0.1:11500/api/status",
     ]
     assert len(order) == 1 and "11500" in order[0]
+
+
+HOSTED = config.with_hosted_engine(config.Config(), "gpu-box")
+
+
+@pytest.fixture()
+def hosted_ui(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> None:
+    """A config on `gpu-box`'s engine, and an OpenWebUI that starts silently."""
+    config.save(HOSTED)
+    monkeypatch.setattr(ollama, "ensure_ollama", lambda *a, **k: pytest.fail("not ours to run"))
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda cfg, **k: False)
+    monkeypatch.setattr(openwebui, "stop_openwebui", lambda os_name, **k: False)
+    monkeypatch.setattr(cli, "_open_browser", lambda url: None)
+
+
+def test_up_reopens_a_dead_link(hosted_ui: None) -> None:
+    sys = SshSystem()
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert sys.opened() == ["gpu-box"]
+    assert sys.open == {"gpu-box": True}
+
+
+def test_a_healthy_hosted_up_runs_no_ssh(hosted_ui: None) -> None:
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert sys.ssh() == []
+
+
+def test_up_with_a_silent_box_says_to_start_it_there(hosted_ui: None) -> None:
+    sys = SshSystem(silent={"gpu-box"})
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "gpu-box's engine isn't answering."
+    assert result.exception.fix == (
+        "Start LePika there (`ssh gpu-box lepika up`), then run `lepika up` again."
+    )
+
+
+def test_down_closes_the_link_and_leaves_the_box_alone(hosted_ui: None) -> None:
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = runner.invoke(cli.app, ["down"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert "Stopped." in result.output
+    assert sys.open == {}
+    control = [link.control_argv("gpu-box", "check"), link.control_argv("gpu-box", "exit")]
+    assert sys.ssh() and all(cmd in control for cmd in sys.ssh())
+
+
+def test_down_with_no_link_and_no_ui_says_nothing_was_running(hosted_ui: None) -> None:
+    result = runner.invoke(cli.app, ["down"], obj=fakes.deps(sys=SshSystem(), machine=INFO))
+    assert "Nothing was running." in result.output
+
+
+def test_down_says_when_the_link_will_not_close_after_stopping_the_ui(
+    hosted_ui: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stops: list[str] = []
+    monkeypatch.setattr(openwebui, "stop_openwebui", lambda os_name, **k: not stops.append(os_name))
+    sys = SshSystem(stuck={"gpu-box"})
+    sys.link_up("gpu-box")
+    result = runner.invoke(cli.app, ["down"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert "would not close" in result.exception.problem
+    assert stops == ["linux"]
+
+
+def test_status_names_the_box_behind_the_link(hosted_ui: None) -> None:
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = runner.invoke(cli.app, ["status"], obj=fakes.deps(sys=sys))
+    assert result.exit_code == 0, result.output
+    assert "gpu-box, through SSH (127.0.0.1:11436)" in result.output
+    assert "remote" not in result.output
+    assert sys.ssh() == []
+
+
+def test_status_json_while_hosted_is_one_line_and_runs_no_ssh(hosted_ui: None) -> None:
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    out = status_json(sys)
+    assert len(out.splitlines()) == 1
+    status = link.parse_status(out)
+    assert (status.engine_kind, status.engine_port, status.engine_up) == ("hosted", 11436, True)
+    assert sys.ssh() == []
+
+
+def test_up_with_the_box_off_offers_the_way_back(hosted_ui: None) -> None:
+    sys = SshSystem(unreachable={"gpu-box"})
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem.startswith("Could not reach gpu-box over SSH")
+    assert result.exception.fix == (
+        "Turn it on and run `lepika up` again, or `lepika connect --local`."
+    )
+
+
+@pytest.mark.parametrize("stuck", [(), ("gpu-box",)], ids=["closes", "will-not-close"])
+def test_down_closes_the_link_even_when_the_ui_will_not_stop(
+    hosted_ui: None, monkeypatch: pytest.MonkeyPatch, stuck: tuple[str, ...]
+) -> None:
+    def broken(os_name: str, **k: object) -> bool:
+        raise FriendlyError("Command timed out after 20s: ps", "Try again.")
+
+    monkeypatch.setattr(openwebui, "stop_openwebui", broken)
+    sys = SshSystem(stuck=stuck)
+    sys.link_up("gpu-box")
+    result = runner.invoke(cli.app, ["down"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "Command timed out after 20s: ps"
+    assert link.control_argv("gpu-box", "exit") in sys.ssh()
+    assert list(sys.open) == list(stuck)

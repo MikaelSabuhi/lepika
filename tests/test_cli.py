@@ -419,7 +419,7 @@ PARAMETERS: dict[tuple[str, ...], list[str]] = {
     ("logs",): ["lines"],
     ("doctor",): [],
     ("update",): [],
-    ("connect",): ["url", "key", "local"],
+    ("connect",): ["target", "key", "local"],
     ("expose",): ["off", "show", "rotate"],
     ("model",): [],
     ("model", "add"): ["ref", "quant"],

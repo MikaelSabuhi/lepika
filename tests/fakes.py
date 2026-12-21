@@ -11,7 +11,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from lepika import backend, cli, offline_models, openwebui, proc, ui
+from lepika import backend, cli, link, offline_models, openwebui, proc, ui
 from lepika.backend import Backend
 from lepika.config import Config
 from lepika.detect import Machine
@@ -380,6 +380,87 @@ class FakeSystem:
         if isinstance(found, BaseException):
             raise found
         return found
+
+
+class SshSystem(FakeSystem):
+    """A `FakeSystem` whose `ssh` works: it keeps each shared connection it was asked to
+    open, with its forward, until it is closed.
+
+    The engine behind a forwarded link answers on `port`, unless its host is in `silent`.
+    A link to a host in `stuck` never closes; one to a host in `unreachable` never opens,
+    because its `ssh` exits at once. `webui` is whether OpenWebUI answers.
+    """
+
+    def __init__(
+        self,
+        *,
+        silent: Collection[str] = (),
+        stuck: Collection[str] = (),
+        unreachable: Collection[str] = (),
+        webui: bool = False,
+        port: int = 11436,
+        **kwargs: Any,
+    ) -> None:
+        kwargs.setdefault("which", {"ssh": "/usr/bin/ssh", "uv": "/usr/bin/uv"})
+        super().__init__(**kwargs)
+        self.silent = silent
+        self.stuck = stuck
+        self.unreachable = unreachable
+        self.webui = webui
+        self.port = port
+        self.open: dict[str, bool] = {}  # host → does it forward the engine's port
+        self.urls = self._answer
+
+    def link_up(self, host: str) -> None:
+        """A link to `host` an earlier command left open and forwarding."""
+        link.socket_path(host).touch()
+        self.open[host] = True
+
+    def ssh(self) -> list[list[str]]:
+        """Every `ssh` started, whichever way."""
+        started = self.ran + self.called + [cmd for cmd, *_ in self.streamed + self.spawned]
+        return [cmd for cmd in started if cmd[0] == "ssh"]
+
+    def opened(self) -> list[str]:
+        """The host of every connection opened, in order."""
+        return [cmd[-1] for cmd, _, _ in self.spawned if "-M" in cmd]
+
+    def spawn(self, cmd: Sequence[str], *, env: Mapping[str, str], log: Path) -> int:
+        pid = super().spawn(cmd, env=env, log=log)
+        if cmd[0] == "ssh":
+            host = cmd[-1]
+            if host in self.unreachable:
+                self.signal_errors[pid] = ProcessLookupError()
+                return pid
+            link.socket_path(host).touch()
+            self.open[host] = False
+        return pid
+
+    def _code(self, cmd: Sequence[str]) -> int:
+        if cmd[0] != "ssh":
+            return super()._code(cmd)
+        socket = cmd[cmd.index("-S") + 1]
+        host = next((h for h in self.open if str(link.socket_path(h)) == socket), None)
+        if host is None:
+            return 255
+        if "forward" in cmd:
+            self.open[host] = True
+        elif "exit" in cmd and host not in self.stuck:
+            del self.open[host]
+            link.socket_path(host).unlink()
+        return 0
+
+    def _answer(self, request: urllib.request.Request) -> Response:
+        url = request.full_url
+        if url == f"http://127.0.0.1:{self.port}/api/version":
+            up = any(there and host not in self.silent for host, there in self.open.items())
+        elif url == "http://127.0.0.1:3000/health":
+            up = self.webui
+        else:
+            _no_url(request)
+        if not up:
+            raise OSError("connection refused")
+        return FakeResponse()
 
 
 class UnansweredQuestion(BaseException):

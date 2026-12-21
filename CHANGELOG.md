@@ -10,11 +10,18 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 
 - `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
+- `lepika connect <ssh-host>` uses the engine on a machine you can SSH to, through your
+  own SSH login: the chat UI stays here, the models run there, and nothing new listens on
+  the network. The other machine needs LePika (or Ollama) already running, and no Docker
+  or key. `lepika up` reopens the link, `lepika down` and `lepika connect --local` close
+  it, and `lepika status` and `lepika doctor` show it. From macOS and Linux.
 
 ### Fixed
 
 - `lepika status` reports the engine as down, instead of crashing, when `engine_url` is
   not a valid URL.
+- `lepika --dry-run` no longer says it would install Ollama when you use another machine's
+  engine.
 - The servers LePika starts in the background no longer hold on to the terminal's input.
 - An `engine_url` that an engine LePika starts could never answer on (another host, or no
   port) is refused at once with a fix hint, not after a 30-second wait.

@@ -195,6 +195,18 @@ def record_ollama_cloud_declined(path: str) -> None:
         )
 
 
+def record_hosted_model(host: str, model: str) -> None:
+    """Note the default model `host`'s own LePika reports, while the file names that host.
+
+    `lepika connect` starts the UI before it saves, when the file may still name another
+    engine whose model this is not."""
+    if not config_path().exists():
+        return
+    saved = load()
+    if saved.engine_host == host and saved.model != model:
+        _write(dataclasses.replace(saved, model=model))
+
+
 T = TypeVar("T")
 
 

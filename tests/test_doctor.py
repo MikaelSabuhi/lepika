@@ -508,7 +508,8 @@ def test_a_closed_link_is_two_red_rows_that_say_lepika_up(isolated_home: Path) -
     ]
     assert rows["Link to gpu-box open"].hint == "Run `lepika up`"
     assert rows["Engine responding"].hint == (
-        "Run `lepika up` to reopen the link; if it stays down, `ssh gpu-box lepika doctor`"
+        "Run `lepika up` to reopen the link; if it stays down, "
+        "log in with `ssh gpu-box`, then run `lepika doctor`"
     )
     assert sys.opened() == [], "a diagnosis opens nothing"
 
@@ -560,7 +561,7 @@ def test_no_hosted_hint_points_at_the_tunnel_url(
         SshSystem(which={}),
     ):
         with pytest.raises(FriendlyError) as err:
-            hosted.ensure(cfg, sys=broken)
+            hosted.ensure(cfg, sys=broken, ui=FakeUI())
         lines.append(f"{err.value.problem} {err.value.fix}")
         if broken.platform_tag == "win32":
             assert "`lepika connect --local`" in err.value.fix

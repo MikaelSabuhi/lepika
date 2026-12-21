@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -10,7 +11,7 @@ from typing import Any
 
 import fakes
 import pytest
-from fakes import FakeSystem, FakeUI, SshSystem
+from fakes import BOX, FakeSystem, FakeUI, SshSystem
 from typer.testing import CliRunner
 
 from lepika import cli, config, detect, health, link, log, ollama, openwebui, paths
@@ -593,6 +594,7 @@ def _refused(result: Any) -> FriendlyError:
 
 
 HOSTED = config.with_hosted_engine(config.Config(), "gpu-box")
+STOPPED = dataclasses.replace(BOX, engine_up=False)
 
 
 def test_connect_ssh_host_links_saves_and_opens_the_chat(browsed: list[str]) -> None:
@@ -606,6 +608,70 @@ def test_connect_ssh_host_links_saves_and_opens_the_chat(browsed: list[str]) -> 
     assert sys.opened() == ["gpu-box"]
     [event] = [e for e in _events() if e["event"] == "engine.connect"]
     assert event["host"] == "gpu-box"
+
+
+def test_connect_starts_a_stopped_engine_on_the_box(browsed: list[str]) -> None:
+    sys = SshSystem(boxes={"gpu-box": STOPPED})
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert [cmd[-1] for cmd in sys.called] == [link.remote_cmd("up")]
+    lines = result.output.splitlines()
+    assert lines[:2] == [
+        "Checking gpu-box over SSH… LePika 0.4.0 · Express · NVIDIA",
+        "Starting the engine on gpu-box…",
+    ]
+    assert browsed == ["http://localhost:3000"]
+
+
+def test_connect_mirrors_the_boxes_model(browsed: list[str]) -> None:
+    config.save(config.Config(model="local:1b"))
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b")
+    assert "No model" not in result.output
+
+
+def test_connect_to_a_box_with_no_model_says_how_to_add_one(browsed: list[str]) -> None:
+    config.save(config.Config(model="local:1b"))
+    result = _run(SshSystem(), "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert (
+        "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
+        in result.output
+    )
+    assert config.load().model == ""
+
+
+def test_reconnecting_over_a_healthy_link_keeps_the_model(browsed: list[str]) -> None:
+    """The box is not asked then, so there is nothing newer to save."""
+    config.save(dataclasses.replace(HOSTED, model="qwen3:14b"))
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    assert _run(sys, "connect", "gpu-box").exit_code == 0
+    assert config.load().model == "qwen3:14b"
+
+
+def test_a_new_connect_asks_the_box_even_over_a_leftover_link(browsed: list[str]) -> None:
+    """Healthy, but the config names another engine: its refusals and model still count."""
+    config.save(config.Config(model="local:1b"))
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert [cmd[-1] for cmd in sys.on_box()] == [link.remote_cmd("status")]
+    assert sys.opened() == ["gpu-box"]
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b")
+
+
+def test_a_box_that_cannot_serve_changes_nothing_here(browsed: list[str]) -> None:
+    config.save(config.Config(model="local:1b"))
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, configured=False)})
+    error = _refused(_run(sys, "connect", "gpu-box"))
+    assert error.problem == "LePika isn't set up on gpu-box yet."
+    assert config.load() == config.Config(model="local:1b")
+    assert sys.open == {}
+    assert browsed == []
 
 
 def test_connect_twice_opens_one_connection(browsed: list[str]) -> None:
@@ -634,10 +700,7 @@ def test_connect_switches_a_running_webui_before_saving(
 def test_connect_to_a_silent_box_saves_nothing_and_closes_the_link(browsed: list[str]) -> None:
     sys = SshSystem(silent={"gpu-box"})
     error = _refused(_run(sys, "connect", "gpu-box"))
-    assert error.problem == "gpu-box's engine isn't answering."
-    assert error.fix == (
-        "Start LePika there (`ssh gpu-box lepika up`), then run `lepika connect gpu-box` again."
-    )
+    assert error.problem == "gpu-box's engine did not answer within 30s."
     assert not config.config_path().exists()
     assert sys.open == {}
     assert browsed == []
@@ -675,7 +738,8 @@ def test_reconnecting_to_the_box_in_use_keeps_its_link_when_the_ui_fails(
 
 def test_a_link_that_will_not_close_does_not_hide_the_real_error(browsed: list[str]) -> None:
     sys = SshSystem(silent={"gpu-box"}, stuck={"gpu-box"})
-    assert _refused(_run(sys, "connect", "gpu-box")).problem == "gpu-box's engine isn't answering."
+    error = _refused(_run(sys, "connect", "gpu-box"))
+    assert error.problem == "gpu-box's engine did not answer within 30s."
     [event] = [e for e in _events() if e["event"] == "link.close_failed"]
     assert (event["level"], event["host"]) == ("warning", "gpu-box")
 
@@ -811,14 +875,18 @@ def test_no_config_secret_reaches_an_ssh_argv(browsed: list[str]) -> None:
     assert not leaked, "canary leaked into an environment"
 
 
-def test_only_the_open_names_the_box(browsed: list[str]) -> None:
-    """Every other `ssh` is a control command for LePika's own socket: nothing runs there."""
-    sys = SshSystem()
-    for args in (["connect", "gpu-box"], ["down"], ["up"], ["connect", "--local"]):
+def test_only_the_three_commands_ever_reach_the_box(browsed: list[str]) -> None:
+    """Every other `ssh` opens the link or is a control command for LePika's own socket.
+    The third, `model`, is not run there yet."""
+    sys = SshSystem(boxes={"gpu-box": STOPPED})
+    for args in (["connect", "gpu-box"], ["down"], ["up"], ["status"], ["connect", "--local"]):
         assert _run(sys, *args).exit_code == 0
-    reuse = [cmd for cmd in sys.ssh() if "-M" not in cmd]
-    assert reuse
-    assert all(cmd[-2:] == ["--", link.UNDIALABLE] and "-O" in cmd for cmd in reuse)
+    status = link.remote_argv("gpu-box", link.remote_cmd("status"), tty=False)
+    start = link.remote_argv("gpu-box", link.remote_cmd("up"), tty=True)
+    assert sorted(sys.on_box()) == sorted([status, start, status])
+    control = [cmd for cmd in sys.ssh() if "-O" in cmd]
+    assert control
+    assert all(cmd[-2:] == ["--", link.UNDIALABLE] for cmd in control)
     assert all(cmd == link.open_argv("gpu-box") for cmd in sys.ssh() if "-M" in cmd)
 
 

@@ -112,7 +112,18 @@ def test_the_reuse_calls_word_for_word() -> None:
     ]
     batch = [*reuse, "-o", "BatchMode=yes"]
     assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, "-t", *end, "x"]
-    assert link.remote_argv("gpu-box", "x", tty=False) == [*batch, "-T", *end, "x"]
+    # `-n`: without it `ssh` reads the caller's input, a script's next lines among it.
+    assert link.remote_argv("gpu-box", "x", tty=False) == [*batch, "-n", "-T", *end, "x"]
+
+
+def test_a_hint_for_the_box_is_a_login_then_a_command() -> None:
+    """Not `ssh gpu-box lepika …`: such a session often cannot find `lepika`."""
+    assert link.on_box("gpu-box", "lepika doctor") == (
+        "log in with `ssh gpu-box`, then run `lepika doctor`"
+    )
+    assert (
+        "log in with `ssh gpu-box`, then run `lepika status`" in link.engine_refused("gpu-box").fix
+    )
 
 
 @pytest.mark.parametrize("field", ["ref", "quant"])

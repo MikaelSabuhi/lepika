@@ -16,7 +16,7 @@ from typing import Any, Literal, TypeVar
 from lepika.errors import FriendlyError
 from lepika.paths import lepika_home
 
-# The box's engine port, until the box can report its own.
+# Ollama's own port: what an engine URL that names none means.
 ENGINE_PORT = 11434
 # What a reuse call names as its destination. With the shared connection gone, `ssh` would
 # quietly dial the destination itself; `.invalid` never resolves, so it fails instead.
@@ -74,6 +74,12 @@ def socket_path(host: str) -> Path:
     return lepika_home() / f"link-{hashlib.sha256(host.encode()).hexdigest()[:8]}.sock"
 
 
+def on_box(host: str, command: str) -> str:
+    """How a hint says to run `command` on `host`. Never as `ssh <host> <command>`: such a
+    session often lacks the folder `lepika` is installed in, which a login has."""
+    return f"log in with `ssh {host}`, then run `{command}`"
+
+
 def engine_unreachable(host: str) -> FriendlyError:
     """What the engine on `host` is when it does not answer through the link."""
     # Never the tunnel's URL: `lepika connect` with it would drop the host from the config.
@@ -88,8 +94,8 @@ def engine_refused(host: str) -> FriendlyError:
     """What the engine on `host` is when it wants a key: the link has none to give."""
     return FriendlyError(
         f"The engine on {host} asks for an API key, which the SSH link doesn't carry.",
-        f"Check what answers on port {ENGINE_PORT} there, then run `lepika up` — or "
-        "`lepika connect --local` to go back to a local engine.",
+        f"To see which engine that is, {on_box(host, 'lepika status')}. Then run `lepika up` "
+        "here, or `lepika connect --local` to go back to a local engine.",
     )
 
 
@@ -141,7 +147,10 @@ def remote_cmd(action: Action, *, ref: str = "", quant: str = "") -> str:
 def remote_argv(host: str, command: str, *, tty: bool) -> list[str]:
     """Run `command` on the box through the shared connection; `tty` for one the user
     answers on their own terminal."""
-    return [*_reuse(host, "-o", "BatchMode=yes", "-t" if tty else "-T"), command]
+    # `-n`: or `ssh` would send the box whatever is waiting on this command's input, such
+    # as the rest of the script that runs `lepika`.
+    terminal = ["-t"] if tty else ["-n", "-T"]
+    return [*_reuse(host, "-o", "BatchMode=yes", *terminal), command]
 
 
 @dataclass(frozen=True)

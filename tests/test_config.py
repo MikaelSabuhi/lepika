@@ -436,3 +436,15 @@ def test_save_keeps_the_declines_already_on_disk(isolated_home: Path) -> None:
     saved = config.load()
     assert saved.model == "qwen3:8b"
     assert saved.ollama_cloud_declined == ("/a/server.json",)
+
+
+def test_a_hosted_model_is_recorded_only_for_the_host_the_file_names(isolated_home: Path) -> None:
+    config.record_hosted_model("gpu-box", "qwen3:14b")
+    assert not config.config_path().exists()
+    local = config.Config(model="local:1b")
+    config.save(local)
+    config.record_hosted_model("gpu-box", "qwen3:14b")
+    assert config.load() == local
+    config.save(config.with_hosted_engine(local, "gpu-box"))
+    config.record_hosted_model("gpu-box", "qwen3:14b")
+    assert config.load().model == "qwen3:14b"

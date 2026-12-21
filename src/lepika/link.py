@@ -80,25 +80,6 @@ def on_box(host: str, command: str) -> str:
     return f"log in with `ssh {host}`, then run `{command}`"
 
 
-def engine_unreachable(host: str) -> FriendlyError:
-    """What the engine on `host` is when it does not answer through the link."""
-    # Never the tunnel's URL: `lepika connect` with it would drop the host from the config.
-    return FriendlyError(
-        f"The engine on {host} is not answering through SSH.",
-        "Run `lepika up` to reopen the link, or `lepika connect --local` to go back to a "
-        "local engine.",
-    )
-
-
-def engine_refused(host: str) -> FriendlyError:
-    """What the engine on `host` is when it wants a key: the link has none to give."""
-    return FriendlyError(
-        f"The engine on {host} asks for an API key, which the SSH link doesn't carry.",
-        f"To see which engine that is, {on_box(host, 'lepika status')}. Then run `lepika up` "
-        "here, or `lepika connect --local` to go back to a local engine.",
-    )
-
-
 def open_argv(host: str) -> list[str]:
     """Open the shared connection: the one call that reads the user's SSH config."""
     options = [word for option in _OPEN_OPTIONS for word in ("-o", option)]

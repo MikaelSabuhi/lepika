@@ -130,9 +130,6 @@ def test_a_hint_for_the_box_is_a_login_then_a_command() -> None:
     assert link.on_box("gpu-box", "lepika doctor") == (
         "log in with `ssh gpu-box`, then run `lepika doctor`"
     )
-    assert (
-        "log in with `ssh gpu-box`, then run `lepika status`" in link.engine_refused("gpu-box").fix
-    )
 
 
 @pytest.mark.parametrize("field", ["ref", "quant"])

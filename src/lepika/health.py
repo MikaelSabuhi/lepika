@@ -7,7 +7,6 @@ import urllib.request
 from collections.abc import Callable
 from typing import Literal
 
-from lepika import link
 from lepika.config import Config
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -80,8 +79,6 @@ def webui_up(port: int, *, sys: System) -> bool:
 
 def engine_unreachable(cfg: Config) -> FriendlyError:
     """What a remote engine that does not answer is, wherever that was found out."""
-    if cfg.engine_host:
-        return link.engine_unreachable(cfg.engine_host)
     return FriendlyError(
         f"The engine at {cfg.engine_url} is not answering.",
         "Make sure that machine is up (and `lepika expose` is on there), or run "

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import signal
 from pathlib import Path
 
 from lepika import health, link, privacy
@@ -52,18 +53,36 @@ def open_link(host: str, *, sys: System) -> None:
         return
     # Left by a connection that died: with it there, `ssh` would connect without sharing.
     link.socket_path(host).unlink(missing_ok=True)
-    log = logs_dir() / "link.log"
-    before = log.stat().st_size if log.exists() else 0
-    pid = sys.spawn(link.open_argv(host), env=privacy.base_env("ssh", sys.environ), log=log)
+    before = _log_size()
+    pid = sys.spawn(link.open_argv(host), env=privacy.base_env("ssh", sys.environ), log=_ssh_log())
+    opened = False
+    try:
+        opened = _came_up(host, pid, sys=sys)
+    finally:
+        # However the wait ended, Ctrl+C included: left running, it could still connect later.
+        if not opened:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                sys.signal(pid, signal.SIGTERM)
+            link.socket_path(host).unlink(missing_ok=True)
+    if not opened:
+        raise _unreachable(host, _last_line(before) or "no answer")
+    get_logger().info("link.open", host=host)
+
+
+def _came_up(host: str, pid: int, *, sys: System) -> bool:
+    """Wait for the `ssh` just started as `pid` to connect; False once it exits or time is up."""
     for _ in range(_OPEN_SECONDS):
         if link_open(host, sys=sys):
-            get_logger().info("link.open", host=host)
-            return
+            return True
         if _exited(pid, sys=sys):
-            break
+            return False
         sys.sleep(1)
-    raise FriendlyError(
-        f"Could not reach {host} over SSH: {_last_line(log, before) or 'no answer'}",
+    return False
+
+
+def _unreachable(host: str, detail: str) -> FriendlyError:
+    return FriendlyError(
+        f"Could not reach {host} over SSH: {detail}",
         f"Check `ssh {host}` works without a password prompt, then run this again.",
     )
 
@@ -76,8 +95,19 @@ def _exited(pid: int, *, sys: System) -> bool:
     return False
 
 
-def _last_line(log: Path, start: int) -> str:
-    """The last non-empty line `log` gained after byte `start`, safe to show."""
+def _ssh_log() -> Path:
+    """Where the shared connection's `ssh` prints."""
+    return logs_dir() / "link.log"
+
+
+def _log_size() -> int:
+    log = _ssh_log()
+    return log.stat().st_size if log.exists() else 0
+
+
+def _last_line(start: int) -> str:
+    """The last non-empty line `ssh` printed after byte `start` of its log, safe to show."""
+    log = _ssh_log()
     if not log.exists():
         return ""
     with log.open("rb") as handle:
@@ -89,9 +119,13 @@ def _last_line(log: Path, start: int) -> str:
 
 def forward(host: str, local_port: int, remote_port: int, *, sys: System) -> None:
     """Forward this machine's loopback `local_port` to `remote_port` on `host`."""
+    before = _log_size()
     argv = link.forward_argv(host, local_port, remote_port)
-    if sys.run(argv, check=False, timeout=_CONTROL_TIMEOUT).returncode != 0:
+    if sys.run(argv, check=False, timeout=_CONTROL_TIMEOUT).returncode == 0:
+        return
+    if link_open(host, sys=sys):
         raise _port_in_use(host, local_port)
+    raise _unreachable(host, _last_line(before) or "the connection closed")
 
 
 def _port_in_use(host: str, port: int) -> FriendlyError:
@@ -143,5 +177,10 @@ def ensure_link(
         # Alive to its socket but silent: the connection behind it is gone, as after sleep.
         close_link(host, sys=sys)
         open_link(host, sys=sys)
-    forward(host, local_port, remote_port, sys=sys)
+    try:
+        forward(host, local_port, remote_port, sys=sys)
+    except BaseException:
+        # Ctrl+C included: a link without its forward is of no use to anyone.
+        close_link(host, sys=sys)
+        raise
     return health.wait_until(answering, _ANSWER_SECONDS, sys=sys)

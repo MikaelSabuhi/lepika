@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from pathlib import Path
 from typing import Any
 
@@ -141,6 +142,60 @@ def test_a_refused_forward_says_the_port_is_in_use() -> None:
         hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
 
 
+def test_a_refused_forward_over_a_dead_link_says_the_link_is_gone() -> None:
+    sys = machine(check=_FAILED, forward=_FAILED)
+    link_log().write_text("ssh: an older failure\n")
+    with pytest.raises(FriendlyError) as err:
+        hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
+    assert err.value.problem == "Could not reach ailab over SSH: the connection closed"
+    assert err.value.fix == (
+        "Check `ssh ailab` works without a password prompt, then run this again."
+    )
+
+
+def test_a_link_that_dies_during_the_forward_is_quoted() -> None:
+    def dies(cmd: list[str]) -> None:
+        if cmd == forward_cmd():
+            link_log().write_text("Timeout, server ailab not responding.\n")
+
+    sys = machine(check=_FAILED, forward=_FAILED, while_running=dies)
+    with pytest.raises(FriendlyError, match="over SSH: Timeout, server ailab not responding"):
+        hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
+
+
+def test_a_link_whose_forward_fails_is_closed() -> None:
+    sys = machine(check=[_FAILED, _FAILED, 0], forward=_FAILED, engine=(False,))
+    with pytest.raises(FriendlyError, match=r"Port 11436 is in use here\."):
+        hosted.ensure_link(HOST, PORT, sys=sys)
+    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [forward_cmd(), exit_cmd()]
+
+
+def test_an_ssh_that_never_connected_is_stopped() -> None:
+    sys = machine(check=_FAILED, while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch())
+    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+        hosted.open_link(HOST, sys=sys)
+    assert sys.signals[-1] == (4242, signal.SIGTERM)
+    assert not link.socket_path(HOST).exists()
+
+
+def test_an_interrupted_open_stops_its_ssh() -> None:
+    sys = machine(check=_FAILED)
+
+    def interrupted(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    sys.sleep = interrupted  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        hosted.open_link(HOST, sys=sys)
+    assert sys.signals[-1] == (4242, signal.SIGTERM)
+
+
+def test_an_opened_link_keeps_its_ssh() -> None:
+    sys = machine(check=[_FAILED, _FAILED, 0])
+    hosted.open_link(HOST, sys=sys)
+    assert (4242, signal.SIGTERM) not in sys.signals
+
+
 def test_ssh_that_cannot_connect_says_why() -> None:
     link_log().write_text("ssh: an older failure\n")
 
@@ -187,7 +242,7 @@ def test_an_ssh_that_exited_is_not_waited_for() -> None:
     sys = machine(check=_FAILED, signal_errors={4242: ProcessLookupError()})
     with pytest.raises(FriendlyError, match="Could not reach ailab"):
         hosted.open_link(HOST, sys=sys)
-    assert sys.signals == [(4242, 0)]
+    assert sys.signals[0] == (4242, 0)
     assert sys.slept == []
 
 

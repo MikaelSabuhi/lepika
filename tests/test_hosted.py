@@ -17,6 +17,9 @@ PORT = 11436
 _VERSION = f"http://127.0.0.1:{PORT}/api/version"
 # What `ssh` exits with for every failure of its own.
 _FAILED = 255
+# How a command killed by a signal ends: no answer about the link either way.
+_KILLED = -9
+_TIMED_OUT = FriendlyError("Command timed out", "Try again")
 
 
 # Built per test: a socket's path depends on that test's LEPIKA_HOME.
@@ -115,8 +118,10 @@ def test_a_live_socket_with_a_dead_connection_is_reopened_once() -> None:
         if cmd == exit_cmd():
             socket.unlink()
 
-    # Alive to `ensure_link` and `close_link`, gone once closed, alive once reopened.
-    sys = machine(check=[0, 0, _FAILED, 0], engine=(False,) * 6 + (True,), while_running=closes)
+    # Alive to `ensure_link` and `close_link`, gone to `close_link` and `open_link`, reopened.
+    sys = machine(
+        check=[0, 0, _FAILED, _FAILED, 0], engine=(False,) * 6 + (True,), while_running=closes
+    )
     assert hosted.ensure_link(HOST, PORT, sys=sys)
     assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [exit_cmd(), forward_cmd()]
     assert [cmd for cmd, _, _ in sys.spawned] == [link.open_argv(HOST)]
@@ -164,10 +169,69 @@ def test_a_link_that_dies_during_the_forward_is_quoted() -> None:
 
 
 def test_a_link_whose_forward_fails_is_closed() -> None:
-    sys = machine(check=[_FAILED, _FAILED, 0], forward=_FAILED, engine=(False,))
+    sys = machine(
+        check=[_FAILED, _FAILED, 0, 0, 0, _FAILED],
+        forward=_FAILED,
+        engine=(False,),
+        while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
+    )
     with pytest.raises(FriendlyError, match=r"Port 11436 is in use here\."):
         hosted.ensure_link(HOST, PORT, sys=sys)
     assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [forward_cmd(), exit_cmd()]
+    assert not link.socket_path(HOST).exists()
+
+
+def test_a_link_interrupted_during_its_forward_is_closed() -> None:
+    sys = machine(
+        check=[_FAILED, _FAILED, 0, 0, _FAILED],
+        engine=(False,),
+        raises={" ".join(forward_cmd()): KeyboardInterrupt()},
+        while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        hosted.ensure_link(HOST, PORT, sys=sys)
+    assert sys.ran[-3:] == [check_cmd(), exit_cmd(), check_cmd()]
+    assert not link.socket_path(HOST).exists()
+
+
+@pytest.mark.parametrize(
+    ("check", "problem"),
+    [
+        pytest.param(0, "Port 11436 is in use here.", id="link-open"),
+        pytest.param(
+            _FAILED, "Could not reach ailab over SSH: the connection closed", id="link-gone"
+        ),
+    ],
+)
+def test_a_forward_that_times_out_is_explained_by_the_link(check: int, problem: str) -> None:
+    sys = machine(check=check, raises={" ".join(forward_cmd()): _TIMED_OUT})
+    with pytest.raises(FriendlyError) as err:
+        hosted.forward(HOST, PORT, link.ENGINE_PORT, sys=sys)
+    assert err.value.problem == problem
+
+
+def test_a_link_that_does_not_answer_is_not_replaced() -> None:
+    socket = leave_socket()
+    sys = machine(raises={" ".join(check_cmd()): _TIMED_OUT})
+    with pytest.raises(FriendlyError) as err:
+        hosted.open_link(HOST, sys=sys)
+    assert err.value.problem == (
+        "Could not reach ailab over SSH: its SSH connection is not answering"
+    )
+    assert sys.spawned == []
+    assert socket.exists()
+    assert [e["event"] for e in events()] == ["link.open_failed"]
+
+
+def test_an_ssh_that_will_not_stop_keeps_its_socket_file() -> None:
+    sys = machine(
+        check=[_FAILED, _KILLED],
+        while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
+    )
+    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+        hosted.open_link(HOST, sys=sys)
+    assert sys.signals[-1] == (4242, signal.SIGTERM)
+    assert link.socket_path(HOST).exists()
 
 
 def test_an_ssh_that_never_connected_is_stopped() -> None:
@@ -215,7 +279,9 @@ def test_ssh_that_cannot_connect_says_why() -> None:
         "Check `ssh ailab` works without a password prompt, then run this again."
     )
     assert sys.slept == [1] * 15
-    assert events() == []
+    [event] = events()
+    assert (event["event"], event["level"], event["host"]) == ("link.open_failed", "warning", HOST)
+    assert "Operation timed out" not in json.dumps(event)
 
 
 def test_a_silent_failure_does_not_quote_an_earlier_attempt() -> None:
@@ -238,11 +304,18 @@ def test_what_ssh_printed_is_scrubbed() -> None:
     assert masked, "the line was not the scrubbed one"
 
 
+def test_a_pid_that_is_someone_elses_now_is_not_signalled() -> None:
+    sys = machine(check=_FAILED, signal_errors={4242: PermissionError()})
+    with pytest.raises(FriendlyError, match="Could not reach ailab"):
+        hosted.open_link(HOST, sys=sys)
+    assert sys.signals == [(4242, 0)]
+
+
 def test_an_ssh_that_exited_is_not_waited_for() -> None:
     sys = machine(check=_FAILED, signal_errors={4242: ProcessLookupError()})
     with pytest.raises(FriendlyError, match="Could not reach ailab"):
         hosted.open_link(HOST, sys=sys)
-    assert sys.signals[0] == (4242, 0)
+    assert sys.signals == [(4242, 0)]
     assert sys.slept == []
 
 
@@ -280,9 +353,9 @@ def test_a_check_logs_nothing_for_a_closed_link() -> None:
 
 def test_close_link() -> None:
     socket = leave_socket()
-    sys = machine()
+    sys = machine(check=[0, _FAILED])
     assert hosted.close_link(HOST, sys=sys)
-    assert sys.ran == [check_cmd(), exit_cmd()]
+    assert sys.ran == [check_cmd(), exit_cmd(), check_cmd()]
     # `ssh` removes its own socket file on the way out; only one it never removes is ours to.
     assert sys.slept == [1] * 5
     assert not socket.exists()
@@ -298,11 +371,41 @@ def test_closing_a_closed_link_only_clears_its_socket_file() -> None:
     assert events() == []
 
 
-def test_a_close_that_hangs_still_removes_the_socket_file() -> None:
+@pytest.mark.parametrize("after", [0, _KILLED], ids=["still-open", "no-answer"])
+def test_a_link_that_will_not_close_is_said_so(after: int) -> None:
     socket = leave_socket()
-    sys = machine(raises={" ".join(exit_cmd()): FriendlyError("Command timed out", "Try again")})
+    sys = machine(check=[0, after], raises={" ".join(exit_cmd()): _TIMED_OUT})
+    with pytest.raises(FriendlyError) as err:
+        hosted.close_link(HOST, sys=sys)
+    assert err.value.problem == "The SSH link to ailab would not close."
+    assert err.value.fix == (
+        f"Stop it yourself: `ssh -S {socket} -O exit lepika-link.invalid`, "
+        f"or end the `ssh` process that holds {socket}."
+    )
+    assert socket.exists()
+    assert events() == []
+
+
+def test_a_close_that_times_out_but_works_is_a_close() -> None:
+    socket = leave_socket()
+    sys = machine(check=[0, _FAILED], raises={" ".join(exit_cmd()): _TIMED_OUT})
     assert hosted.close_link(HOST, sys=sys)
     assert not socket.exists()
+
+
+def test_a_link_that_does_not_answer_is_not_called_closed() -> None:
+    socket = leave_socket()
+    sys = machine(check=_KILLED)
+    with pytest.raises(FriendlyError, match="would not close"):
+        hosted.close_link(HOST, sys=sys)
+    assert exit_cmd() in sys.ran
+    assert socket.exists()
+
+
+def test_closing_with_no_ssh_and_no_socket_is_nothing_to_close() -> None:
+    sys = FakeSystem(missing={"ssh"})
+    assert not hosted.close_link(HOST, sys=sys)
+    assert sys.ran == []
 
 
 def test_the_ssh_child_gets_no_token() -> None:

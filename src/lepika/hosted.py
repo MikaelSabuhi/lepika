@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import signal
 from pathlib import Path
+from typing import Literal
 
 from lepika import health, link, privacy
 from lepika.config import config_path
@@ -25,10 +26,11 @@ _CLOSE_SECONDS = 5
 _CONTROL_TIMEOUT = 5.0
 
 
-def link_open(host: str, *, sys: System) -> bool:
-    """Is the shared connection to `host` alive? A probe: a closed link logs nothing."""
+def _ask(host: str, *, sys: System) -> Literal["open", "closed", "unknown"]:
+    """What the shared connection to `host` says of itself; "unknown" when nothing could be
+    learnt, as from an `ssh` that hangs."""
     if sys.which("ssh") is None:
-        return False
+        return "unknown"
     try:
         result = sys.run(
             link.control_argv(host, "check"),
@@ -39,8 +41,17 @@ def link_open(host: str, *, sys: System) -> bool:
             ok=(0, _NO_LINK),
         )
     except FriendlyError:
-        return False
-    return result.returncode == 0
+        return "unknown"
+    if result.returncode == 0:
+        return "open"
+    # Negative: a signal ended the check before it could say.
+    return "closed" if result.returncode > 0 else "unknown"
+
+
+def link_open(host: str, *, sys: System) -> bool:
+    """Is the shared connection to `host` alive? A closed link is an answer and logs nothing;
+    a check that hangs is a failure, and the command runner logs it."""
+    return _ask(host, sys=sys) == "open"
 
 
 def open_link(host: str, *, sys: System) -> None:
@@ -49,35 +60,48 @@ def open_link(host: str, *, sys: System) -> None:
         raise FriendlyError(
             "SSH isn't installed here.", "Install the OpenSSH client, then run this again."
         )
-    if link_open(host, sys=sys):
+    state = _ask(host, sys=sys)
+    if state == "open":
         return
+    if state == "unknown":
+        # Replacing it would orphan an `ssh` that may still be running.
+        raise _open_failed(host, "its SSH connection is not answering")
     # Left by a connection that died: with it there, `ssh` would connect without sharing.
     link.socket_path(host).unlink(missing_ok=True)
     before = _log_size()
     pid = sys.spawn(link.open_argv(host), env=privacy.base_env("ssh", sys.environ), log=_ssh_log())
-    opened = False
+    ended: Literal["open", "exited", "waiting"] = "waiting"
     try:
-        opened = _came_up(host, pid, sys=sys)
+        ended = _wait_open(host, pid, sys=sys)
     finally:
         # However the wait ended, Ctrl+C included: left running, it could still connect later.
-        if not opened:
+        if ended == "waiting":
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 sys.signal(pid, signal.SIGTERM)
+        if ended != "open" and health.wait_until(
+            lambda: _ask(host, sys=sys) == "closed", _CLOSE_SECONDS, sys=sys
+        ):
             link.socket_path(host).unlink(missing_ok=True)
-    if not opened:
-        raise _unreachable(host, _last_line(before) or "no answer")
+    if ended != "open":
+        raise _open_failed(host, _last_line(before) or "no answer")
     get_logger().info("link.open", host=host)
 
 
-def _came_up(host: str, pid: int, *, sys: System) -> bool:
-    """Wait for the `ssh` just started as `pid` to connect; False once it exits or time is up."""
+def _wait_open(host: str, pid: int, *, sys: System) -> Literal["open", "exited", "waiting"]:
+    """Wait for the `ssh` just started as `pid` to connect; "waiting" when time runs out."""
     for _ in range(_OPEN_SECONDS):
         if link_open(host, sys=sys):
-            return True
+            return "open"
         if _exited(pid, sys=sys):
-            return False
+            return "exited"
         sys.sleep(1)
-    return False
+    return "waiting"
+
+
+def _open_failed(host: str, detail: str) -> FriendlyError:
+    # Without `detail`: what `ssh` printed is in link.log.
+    get_logger().warning("link.open_failed", host=host)
+    return _unreachable(host, detail)
 
 
 def _unreachable(host: str, detail: str) -> FriendlyError:
@@ -90,7 +114,8 @@ def _unreachable(host: str, detail: str) -> FriendlyError:
 def _exited(pid: int, *, sys: System) -> bool:
     try:
         sys.signal(pid, 0)
-    except ProcessLookupError:
+    except (ProcessLookupError, PermissionError):
+        # Gone, or its number already belongs to someone else's process.
         return True
     return False
 
@@ -121,8 +146,10 @@ def forward(host: str, local_port: int, remote_port: int, *, sys: System) -> Non
     """Forward this machine's loopback `local_port` to `remote_port` on `host`."""
     before = _log_size()
     argv = link.forward_argv(host, local_port, remote_port)
-    if sys.run(argv, check=False, timeout=_CONTROL_TIMEOUT).returncode == 0:
-        return
+    # A command that hung or could not run failed too: the link's own state says why.
+    with contextlib.suppress(FriendlyError):
+        if sys.run(argv, check=False, timeout=_CONTROL_TIMEOUT).returncode == 0:
+            return
     if link_open(host, sys=sys):
         raise _port_in_use(host, local_port)
     raise _unreachable(host, _last_line(before) or "the connection closed")
@@ -136,21 +163,28 @@ def _port_in_use(host: str, port: int) -> FriendlyError:
 
 
 def close_link(host: str, *, sys: System) -> bool:
-    """Close the shared connection to `host`; was one open?"""
+    """Close the shared connection to `host`; was one open? Raises when it stays open, or
+    will not say."""
     socket = link.socket_path(host)
-    was_open = link_open(host, sys=sys)
-    if was_open:
-        # Stuck, it is logged as such, and without its socket nothing can reuse it.
-        with contextlib.suppress(FriendlyError):
-            sys.run(
-                link.control_argv(host, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False
-            )
-        # `ssh` answers before it has gone, and removes the socket file as it goes: a link
-        # reopened at the same path too soon would lose its new one.
-        health.wait_until(lambda: not socket.exists(), _CLOSE_SECONDS, sys=sys)
-        get_logger().info("link.close", host=host)
+    state = _ask(host, sys=sys)
+    if state == "closed" or (state == "unknown" and not socket.exists()):
+        socket.unlink(missing_ok=True)
+        return False
+    # Whether this worked is asked below, so a failure here decides nothing.
+    with contextlib.suppress(FriendlyError):
+        sys.run(link.control_argv(host, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False)
+    # `ssh` answers before it has gone, and removes the socket file as it goes: a link
+    # reopened at the same path too soon would lose its new one.
+    health.wait_until(lambda: not socket.exists(), _CLOSE_SECONDS, sys=sys)
+    if _ask(host, sys=sys) != "closed":
+        raise FriendlyError(
+            f"The SSH link to {host} would not close.",
+            f"Stop it yourself: `ssh -S {socket} -O exit {link.UNDIALABLE}`, "
+            f"or end the `ssh` process that holds {socket}.",
+        )
     socket.unlink(missing_ok=True)
-    return was_open
+    get_logger().info("link.close", host=host)
+    return True
 
 
 def ensure_link(

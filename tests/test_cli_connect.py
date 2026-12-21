@@ -177,6 +177,7 @@ def test_connect_to_a_url_leaves_a_hosted_engine_behind(
     assert result.exit_code == 0
     cfg = config.load()
     assert cfg.engine_host == ""
+    assert cfg.engine_key == "k"
     assert cfg.engine_managed is False
     assert cfg.engine_url == "http://gpu-box:11435"
 

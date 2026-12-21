@@ -299,11 +299,14 @@ def _validate(raw: dict[str, object], path: Path) -> Config:
         if accepted is not None:
             # A secret is never echoed: a mistyped value may still be the real key.
             shown = "" if key in _SECRET_KEYS else f" = {value!r}"
-            raise FriendlyError(
-                f"Setting `{key}`{shown} must be {accepted}.",
+            fix = (
                 f"Fix it in {path}, or delete the line to use the default "
-                f"({_dump_toml({key: default}).strip()}).",
+                f"({_dump_toml({key: default}).strip()})."
             )
+            if key == "engine_host":
+                # The other lines still describe the tunnel; `--local` resets them.
+                fix = f"Fix it in {path}, or remove the line and then run `lepika connect --local`."
+            raise FriendlyError(f"Setting `{key}`{shown} must be {accepted}.", fix)
         if key == "schema_version" and isinstance(value, int) and value > SCHEMA_VERSION:
             raise FriendlyError(
                 f"{path} was written by a newer LePika "

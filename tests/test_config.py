@@ -291,6 +291,10 @@ def test_engine_host_must_be_an_ssh_name(isolated_home: Path, host: str) -> None
     err = _load_error(f'engine_host = "{host}"\nengine_managed = false\n')
     assert "`engine_host`" in err.problem
     assert 'a machine name SSH accepts, like "gpu-box" or "user@gpu-box"' in err.problem
+    assert err.fix == (
+        f"Fix it in {config.config_path()}, or remove the line and then run "
+        "`lepika connect --local`."
+    )
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")

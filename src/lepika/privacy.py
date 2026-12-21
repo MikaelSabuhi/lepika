@@ -140,6 +140,8 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
         ),
         # winget only installs; it needs nothing of the shell's tokens.
         "winget": Profile(force={}, strip=_TOKENS, allow=None),
+        # ssh needs the user's agent and reads their own SSH config; it forwards no token.
+        "ssh": Profile(force={}, strip=_TOKENS, allow=None),
         # OpenWebUI reads dozens of variables, provider keys among them, so it starts
         # from only what a process needs to run, and is kept offline and untracked.
         "openwebui": Profile(
@@ -215,6 +217,7 @@ _BY_PROGRAM = {
     "docker": "docker",
     "docker-compose": "docker",
     "winget": "winget",
+    "ssh": "ssh",
 }
 
 

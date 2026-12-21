@@ -27,6 +27,7 @@ LePika CLI (Python: Typer + Rich, structlog for the log)
  ├─ privacy.py  the one table every child's environment comes from; the UA, the CSP, compose's literals
  ├─ ollama_cloud.py asking once to turn off a reused Ollama's cloud calls (server.json)
  ├─ offline_models.py the models OpenWebUI reads offline: fetched anonymously, checked on `up`
+ ├─ link.py     the words of the SSH link: target grammar, `ssh` argvs, the status line one LePika writes and another reads (pure; imports only errors and paths)
  ├─ backend.py  the Backend contract, and backend_for: the one mode → backend choice
  ├─ updates.py  what an update reports: one UpdateStep (upgraded · current · stale · note) per component
  ├─ stack/      compose.yml · compose.nvidia.yml · Caddyfile (copied into ~/.lepika/stack)

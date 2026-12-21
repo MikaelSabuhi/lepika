@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import shlex
 import signal
+import sys as real_sys
 from pathlib import Path
 from typing import Any
 
@@ -335,6 +337,79 @@ def test_what_ssh_printed_is_scrubbed() -> None:
     assert masked, "the line was not the scrubbed one"
 
 
+def test_what_ssh_printed_is_shown_without_control_characters() -> None:
+    """A ProxyCommand's own output lands there too."""
+    canary = "hf_" + "c" * 30
+    split = canary[:5] + "\x1b" + canary[5:]
+    sys = machine(
+        check=_FAILED,
+        while_spawning=lambda _cmd, path: path.write_text(f"\x1b]0;x\x07no {split}\n\x1b\x07\n"),
+    )
+    with pytest.raises(FriendlyError) as err:
+        hosted.open_link(HOST, sys=sys)
+    leaked = canary in err.value.problem
+    assert not leaked, "canary leaked"
+    plain = err.value.problem == "Could not reach gpu-box over SSH: ]0;xno hf_***"
+    assert plain, "not the last line that has something to show"
+
+
+def test_a_home_too_deep_for_a_socket_is_refused_before_any_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    socket = Path("/h/link-24e749a8.sock")
+    longest = Path("/" + "h" * (86 - len(str(socket)) + 1) + "/link-24e749a8.sock")
+    assert len(str(longest)) == 86
+    monkeypatch.setattr(hosted, "LONGEST_SOCKET_PATH", 86)
+    for path, refused in ((longest, False), (Path(f"/h{longest}"), True)):
+        monkeypatch.setattr(link, "socket_path", lambda _host, path=path: path)
+        sys = machine()
+        if not refused:
+            hosted.open_link(HOST, sys=sys)
+            continue
+        with pytest.raises(FriendlyError) as err:
+            hosted.open_link(HOST, sys=sys)
+        assert err.value.problem == "LePika's folder path is too long for an SSH link."
+        assert err.value.fix == "Set `LEPIKA_HOME` to a shorter path, then run this again."
+        assert (sys.ran, sys.spawned) == ([], [])
+
+
+@pytest.mark.skipif(real_sys.platform == "win32", reason="flock is POSIX's")
+def test_a_link_is_opened_under_a_lock() -> None:
+    import fcntl
+
+    def taken() -> bool:
+        with (paths.lepika_home() / "link.lock").open("a") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+        return False
+
+    at_spawn: list[bool] = []
+    sys = SshSystem(while_spawning=lambda _cmd, _log: at_spawn.append(taken()))
+    hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert at_spawn == [True]
+    assert not taken()
+
+
+@pytest.mark.skipif(real_sys.platform == "win32", reason="flock is POSIX's")
+def test_a_second_command_waits_and_reuses_the_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both would otherwise start an `ssh`, and the loser's would run on, unshared."""
+    import fcntl
+
+    sys = SshSystem()
+    real_flock = fcntl.flock
+
+    def held(handle: Any, how: int) -> None:
+        # The wait ends when the command that held the lock has its link open.
+        sys.link_up(HOST)
+        real_flock(handle, how)
+
+    monkeypatch.setattr(fcntl, "flock", held)
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI()) is None
+    assert sys.spawned == []
+
+
 def test_a_pid_that_is_someone_elses_now_is_not_signalled() -> None:
     sys = machine(check=_FAILED, signal_errors={4242: PermissionError()})
     with pytest.raises(FriendlyError, match="Could not reach gpu-box"):
@@ -410,11 +485,21 @@ def test_a_link_that_will_not_close_is_said_so(after: int) -> None:
         hosted.close_link(HOST, sys=sys)
     assert err.value.problem == "The SSH link to gpu-box would not close."
     assert err.value.fix == (
-        f"Stop it yourself: `ssh -S {socket} -O exit lepika-link.invalid`, "
+        f"Stop it yourself: `ssh -S {shlex.quote(str(socket))} -O exit lepika-link.invalid`, "
         f"or end the `ssh` process that holds {socket}."
     )
     assert socket.exists()
     assert events() == []
+
+
+def test_the_command_to_close_a_link_by_hand_survives_a_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LEPIKA_HOME", str(tmp_path / "my home"))
+    socket = leave_socket()
+    with pytest.raises(FriendlyError) as err:
+        hosted.close_link(HOST, sys=machine())
+    assert f"`ssh -S '{socket}' -O exit lepika-link.invalid`" in err.value.fix
 
 
 def test_a_close_that_times_out_but_works_is_a_close() -> None:
@@ -437,6 +522,48 @@ def test_closing_with_no_ssh_and_no_socket_is_nothing_to_close() -> None:
     sys = FakeSystem(missing={"ssh"})
     assert not hosted.close_link(HOST, sys=sys)
     assert sys.ran == []
+
+
+def test_strays_are_every_link_but_the_one_kept() -> None:
+    sys = SshSystem()
+    for host in (HOST, "tower", "attic"):
+        sys.link_up(host)
+    assert hosted.close_strays(keep=HOST, sys=sys) == 2
+    assert list(sys.open) == [HOST]
+    assert [e["event"] for e in events()] == ["link.close"] * 2
+    assert hosted.close_strays(sys=sys) == 1
+    assert sys.open == {}
+
+
+def test_no_strays_runs_no_ssh() -> None:
+    leave_socket()
+    sys = machine()
+    assert hosted.close_strays(keep=HOST, sys=sys) == 0
+    assert sys.ran == []
+
+
+def test_windows_has_no_strays_to_look_for() -> None:
+    socket = leave_socket()
+    sys = machine(platform="win32")
+    assert hosted.close_strays(sys=sys) == 0
+    assert (sys.ran, sys.looked_up) == ([], [])
+    assert socket.exists()
+
+
+def test_a_dead_strays_socket_file_is_cleared_and_not_counted() -> None:
+    socket = leave_socket()
+    assert hosted.close_strays(sys=machine(check=_FAILED)) == 0
+    assert not socket.exists()
+    assert events() == []
+
+
+@pytest.mark.parametrize("check", [0, _KILLED], ids=["still-open", "no-answer"])
+def test_a_stray_that_will_not_close_is_only_logged(check: int) -> None:
+    socket = leave_socket()
+    assert hosted.close_strays(sys=machine(check=check)) == 0
+    assert socket.exists()
+    [event] = events()
+    assert (event["event"], event["level"]) == ("link.close_failed", "warning")
 
 
 def test_the_ssh_child_gets_no_token() -> None:
@@ -516,6 +643,12 @@ _TOO_OLD = (
     "Upgrade it there (log in with `ssh gpu-box`, then run `uv tool upgrade lepika`) "
     "or here (`uv tool upgrade lepika`).",
 )
+# A fresh machine has no `uv` either, which install.sh brings.
+_NOT_INSTALLED = (
+    "LePika isn't installed on gpu-box.",
+    "Install it there: log in with `ssh gpu-box`, then run `curl -fsSL "
+    "https://raw.githubusercontent.com/MikaelSabuhi/lepika/main/install.sh | sh`.",
+)
 _NO_STATUS = (
     "LePika on gpu-box could not report its status.",
     "Log in with `ssh gpu-box`, then run `lepika doctor`.",
@@ -528,10 +661,7 @@ _NO_STATUS = (
         pytest.param(
             127,
             "",
-            (
-                "LePika isn't installed on gpu-box.",
-                "Install it there: log in with `ssh gpu-box`, then run `uv tool install lepika`.",
-            ),
+            _NOT_INSTALLED,
             id="not-installed",
         ),
         pytest.param(2, "", _TOO_OLD, id="no-such-flag"),
@@ -594,6 +724,12 @@ _NOT_SET_UP = (
             {"engine_kind": "hosted"},
             ("gpu-box uses another machine's engine.", "Connect to that machine instead."),
             id="hosted",
+        ),
+        pytest.param(
+            # Such a box needs no engine of its own, so "run `lepika`" would lead nowhere.
+            {"engine_kind": "remote", "engine_installed": False},
+            ("gpu-box uses another machine's engine.", "Connect to that machine instead."),
+            id="remote-no-engine",
         ),
         pytest.param(
             {"mode": "server", "engine_api": "openai", "model": "org/repo"},
@@ -723,11 +859,17 @@ def test_nothing_the_box_says_reaches_a_command_but_its_port() -> None:
     assert [cmd[-1] for cmd in sys.on_box()] == [link.remote_cmd("status"), UP]
 
 
+_WAY_BACK = (
+    "Turn it on and run `lepika up` again, check that `ssh gpu-box` works without a prompt, "
+    "or run `lepika connect --local`."
+)
+
+
 def test_ensure_offers_the_way_back_when_the_link_dies_under_the_status() -> None:
     sys = machine(check=[_FAILED, _FAILED, 0, 0, _FAILED], status=_FAILED, engine=(False,))
     with pytest.raises(FriendlyError) as err:
         hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys, ui=FakeUI())
-    assert err.value.fix == ("Turn it on and run `lepika up` again, or `lepika connect --local`.")
+    assert err.value.fix == _WAY_BACK
 
 
 HOSTED = with_hosted_engine(Config(), HOST)
@@ -863,7 +1005,7 @@ def test_a_link_that_dies_under_a_model_command_offers_the_way_back() -> None:
     with pytest.raises(FriendlyError) as err:
         run_model(sys, "model-list")
     assert err.value.problem == "Could not reach gpu-box over SSH: the connection closed"
-    assert err.value.fix == "Turn it on and run `lepika up` again, or `lepika connect --local`."
+    assert err.value.fix == _WAY_BACK
 
 
 def test_ctrl_c_in_a_model_command_leaves_the_link_open() -> None:
@@ -941,7 +1083,9 @@ def test_a_box_whose_lepika_is_gone_says_so() -> None:
     sys = linked(model_exits={HOST: 127})
     with pytest.raises(FriendlyError) as err:
         run_model(sys, "model-list")
-    assert err.value.problem == "LePika isn't installed on gpu-box."
-    assert err.value.fix == (
-        "Install it there: log in with `ssh gpu-box`, then run `uv tool install lepika`."
-    )
+    assert (err.value.problem, err.value.fix) == _NOT_INSTALLED
+
+
+def test_the_install_line_is_the_readmes() -> None:
+    readme = Path(__file__).parent.parent / "README.md"
+    assert f"\n{hosted.INSTALL_LINE}\n" in readme.read_text(encoding="utf-8")

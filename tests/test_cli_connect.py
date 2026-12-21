@@ -128,7 +128,9 @@ def test_connect_local_restarts_a_running_webui_too(
     result = runner.invoke(cli.app, ["connect", "--local"], obj=fakes.deps(machine=INFO))
     assert result.exit_code == 0
     assert restarts == [config.DEFAULT_ENGINE_URL]
-    assert "restarted" in result.output
+    # `up` also when the UI is back: this machine may never have had an engine.
+    line = "✓ Using the local engine again — OpenWebUI restarted. Run `lepika up`."
+    assert line in result.output
 
 
 def test_connect_local_is_logged(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> None:
@@ -593,6 +595,11 @@ def _refused(result: Any) -> FriendlyError:
     return result.exception
 
 
+def _after(error: FriendlyError) -> list[str]:
+    """The lines shown below the error's own two."""
+    return list(getattr(error, "__notes__", []))
+
+
 HOSTED = config.with_hosted_engine(config.Config(), "gpu-box")
 STOPPED = dataclasses.replace(BOX, engine_up=False)
 
@@ -603,7 +610,7 @@ def test_connect_ssh_host_links_saves_and_opens_the_chat(browsed: list[str]) -> 
     result = _run(sys, "connect", "gpu-box")
     assert result.exit_code == 0, result.output
     assert config.load() == HOSTED
-    assert "✓ Linked to gpu-box through SSH. Nothing new listens on your network." in result.output
+    assert "✓ Linked to gpu-box through SSH. Nothing here listens on your network." in result.output
     assert browsed == ["http://localhost:3000"]
     assert sys.opened() == ["gpu-box"]
     [event] = [e for e in _events() if e["event"] == "engine.connect"]
@@ -800,7 +807,9 @@ def test_a_failed_switch_leaves_the_config_on_the_first_box(browsed: list[str]) 
     config.save(HOSTED)
     sys = SshSystem(silent={"tower"})
     sys.link_up("gpu-box")
-    assert "tower's engine" in _refused(_run(sys, "connect", "tower")).problem
+    error = _refused(_run(sys, "connect", "tower"))
+    assert "tower's engine" in error.problem
+    assert _after(error) == ["`lepika up` goes back to gpu-box."]
     assert config.load() == HOSTED
     assert sys.open == {}
 
@@ -809,7 +818,9 @@ def test_a_first_box_that_will_not_let_go_stops_the_switch(browsed: list[str]) -
     config.save(HOSTED)
     sys = SshSystem(stuck={"gpu-box"})
     sys.link_up("gpu-box")
-    assert "gpu-box would not close" in _refused(_run(sys, "connect", "tower")).problem
+    error = _refused(_run(sys, "connect", "tower"))
+    assert "gpu-box would not close" in error.problem
+    assert _after(error) == []
     assert sys.opened() == []
     assert config.load() == HOSTED
 
@@ -907,10 +918,19 @@ def test_no_config_secret_reaches_an_ssh_argv(browsed: list[str]) -> None:
     canary = "hf_" + "c" * 30
     config.save(config.Config(hf_token=canary))
     sys = SshSystem(environ={"HF_TOKEN": canary, "LEPIKA_ENGINE_KEY": canary})
-    for args in (["connect", "gpu-box"], ["down"], ["up"], ["connect", "--local"]):
+    for args in (
+        ["connect", "gpu-box"],
+        ["down"],
+        ["up"],
+        ["model", "add", "qwen3:8b"],
+        ["model", "list"],
+        ["model", "rm", "qwen3:8b"],
+        ["connect", "--local"],
+    ):
         ran_ok = _run(sys, *args).exit_code == 0
-        assert ran_ok, f"`{args[0]}` failed"
+        assert ran_ok, f"`{' '.join(args)}` failed"
     assert sys.opened() == ["gpu-box", "gpu-box"]
+    assert [" model " in cmd[-1] for cmd in sys.called].count(True) >= 3
     leaked = any(canary in word for cmd in sys.ssh() for word in cmd)
     assert not leaked, "canary leaked"
     leaked = any(canary in value for _, env, _ in sys.spawned for value in env.values())
@@ -1006,6 +1026,7 @@ def test_a_ui_that_never_answers_is_stopped_before_its_link_closes(isolated_home
     sys = _SlowUI()
     error = _refused(_run(sys, "connect", "gpu-box"))
     assert error.problem == "OpenWebUI did not become ready within 180s."
+    assert _after(error) == [], "no chat was running before"
     assert sys.ui_spawned()
     assert sys.open_at_stop == [["gpu-box"]]
     assert sys.open == {}
@@ -1095,3 +1116,191 @@ def test_a_refusal_shows_the_boxes_model_name_as_plain_text(
         cli.run()
     assert end.value.code == 1
     assert "gpu-box serves [/x][red]org/repo on vLLM" in capsys.readouterr().err
+
+
+def test_a_link_left_by_an_edited_config_is_closed_by_connect_local(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mode = "server"` beside `engine_host`: the error says to remove that line, then
+    run `connect --local`, by which time no config names the box."""
+    monkeypatch.setattr(ServerBackend, "start", lambda self, info, cfg, **k: "")
+    config.save(config.Config(mode="server"))
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "--local")
+    assert result.exit_code == 0, result.output
+    assert sys.open == {}
+
+
+@pytest.mark.parametrize("saved", [None, config.Config()], ids=["deleted", "never-saved"])
+def test_down_closes_a_link_no_config_names(
+    browsed: list[str], saved: config.Config | None
+) -> None:
+    if saved is not None:
+        config.save(saved)
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = _run(sys, "down")
+    assert "Stopped." in result.output
+    assert "Nothing was running" not in result.output
+    assert sys.open == {}
+    assert "Nothing was running" in _run(sys, "down").output
+
+
+def test_connect_after_a_deleted_config_is_not_stopped_by_an_old_link(browsed: list[str]) -> None:
+    sys = SshSystem()
+    sys.link_up("tower")
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert list(sys.open) == ["gpu-box"]
+
+
+@pytest.mark.parametrize(
+    "args", [["down"], ["connect", "--local"], ["connect", "http://box:11435"]], ids=" ".join
+)
+def test_a_stray_that_will_not_close_does_not_change_the_result(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    monkeypatch.setattr(health, "api_answer", lambda url, **k: "up")
+    sys = SshSystem(stuck={"tower"})
+    sys.link_up("tower")
+    sys.link_up("attic")
+    result = _run(sys, *args)
+    assert result.exit_code == 0, result.output
+    assert list(sys.open) == ["tower"]
+    assert [e["level"] for e in _events() if e["event"] == "link.close_failed"] == ["warning"]
+
+
+def test_down_closes_strays_even_when_the_ui_will_not_stop(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stuck(os_name: str, **k: Any) -> bool:
+        raise FriendlyError("Command timed out after 20s: ps", "Try again.")
+
+    monkeypatch.setattr(openwebui, "stop_openwebui", stuck)
+    sys = SshSystem()
+    sys.link_up("tower")
+    assert "timed out" in _refused(_run(sys, "down")).problem
+    assert sys.open == {}
+
+
+class _RunningUI(SshSystem):
+    """OpenWebUI is LePika's own: a signal stops it, a start brings it up."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        served = "uv tool run open-webui serve --port 3000"
+        listed = {"uv tool list": "open-webui v0.13.3", "ps -o args=": served}
+        super().__init__(stdout=listed, **kwargs)
+
+    def ui_starts(self) -> list[str]:
+        """The engine URL of every OpenWebUI started, in order."""
+        return [env["OLLAMA_BASE_URL"] for cmd, env, _ in self.spawned if "open-webui" in cmd]
+
+    def spawn(self, cmd: Any, **kwargs: Any) -> int:
+        self.webui = self.webui or "open-webui" in cmd
+        return super().spawn(cmd, **kwargs)
+
+    def signal(self, pid: int, sig: int) -> None:
+        super().signal(pid, sig)
+        if sig == signal.SIGTERM:
+            self.webui = False
+
+
+def test_up_after_a_link_port_edit_moves_the_ui_once(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(cli, "_open_browser", lambda url: None)
+    sys = _RunningUI(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    assert _run(sys, "connect", "gpu-box").exit_code == 0
+    assert _run(sys, "up").exit_code == 0
+    assert sys.ui_starts() == ["http://127.0.0.1:11436"]
+    config.save(dataclasses.replace(config.load(), link_port=12000))
+    sys.port = 12000
+    result = _run(sys, "up")
+    assert result.exit_code == 0, result.output
+    assert "Restarted OpenWebUI to use the configured engine." in result.output
+    assert _run(sys, "up").exit_code == 0
+    assert sys.ui_starts() == ["http://127.0.0.1:11436", "http://127.0.0.1:12000"]
+
+
+_CHAT_STOPPED = "The chat is stopped; `lepika up` starts it again with the engine you had."
+
+
+def _ui_that_never_comes_back(monkeypatch: pytest.MonkeyPatch, sys: SshSystem) -> None:
+    def broken(cfg: config.Config, os_name: str, **k: Any) -> None:
+        sys.webui = False
+        raise FriendlyError("OpenWebUI did not become ready.", "Run `lepika logs`.")
+
+    monkeypatch.setattr(openwebui, "restart_openwebui", broken)
+
+
+@pytest.mark.parametrize(
+    ("before", "said"),
+    [
+        pytest.param(config.Config(), [_CHAT_STOPPED], id="local"),
+        pytest.param(HOSTED, ["`lepika up` goes back to gpu-box.", _CHAT_STOPPED], id="hosted"),
+    ],
+)
+def test_a_failed_switch_that_stopped_the_chat_says_so(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch, before: config.Config, said: list[str]
+) -> None:
+    config.save(before)
+    sys = SshSystem(webui=True)
+    if before.engine_host:
+        sys.link_up(before.engine_host)
+    _ui_that_never_comes_back(monkeypatch, sys)
+    error = _refused(_run(sys, "connect", "tower"))
+    assert error.problem == "OpenWebUI did not become ready."
+    assert _after(error) == said
+
+
+def test_a_failed_connect_that_closed_a_leftover_link_says_the_way_back(
+    browsed: list[str],
+) -> None:
+    config.save(config.Config())
+    sys = SshSystem(unreachable={"tower"})
+    sys.link_up("gpu-box")
+    error = _refused(_run(sys, "connect", "tower"))
+    assert _after(error) == ["`lepika up` goes back to the engine you had."]
+
+
+def test_a_failed_connect_that_closed_nothing_adds_nothing(browsed: list[str]) -> None:
+    sys = SshSystem(unreachable={"tower"})
+    assert _after(_refused(_run(sys, "connect", "tower"))) == []
+
+
+def test_the_way_back_is_the_last_line_shown(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config.save(HOSTED)
+    machine = SshSystem(unreachable={"gpu-bx"})
+    machine.link_up("gpu-box")
+    deps = fakes.deps(sys=machine, machine=INFO)
+    monkeypatch.setattr(cli.Deps, "real", lambda: deps)
+    monkeypatch.setattr(sys, "argv", ["lepika", "connect", "gpu-bx"])
+    with pytest.raises(SystemExit):
+        cli.run()
+    shown = capsys.readouterr().err.splitlines()
+    assert shown[0].startswith("✗ Could not reach gpu-bx")
+    assert shown[-1] == "→ `lepika up` goes back to gpu-box."
+
+
+def test_ctrl_c_during_a_switch_says_the_way_back_too(
+    browsed: list[str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    config.save(HOSTED)
+    status = link.remote_argv("tower", link.remote_cmd("status"), tty=False)
+    sys = SshSystem(raises={" ".join(status): KeyboardInterrupt()})
+    sys.link_up("gpu-box")
+    with pytest.raises(KeyboardInterrupt):
+        cli._connect_host("tower", config.load(), fakes.deps(sys=sys, machine=INFO))
+    assert "`lepika up` goes back to gpu-box." in capsys.readouterr().err
+
+
+def test_a_picker_that_fails_after_the_switch_names_no_way_back(browsed: list[str]) -> None:
+    config.save(HOSTED)
+    sys = SshSystem(boxes={"tower": BOX}, model_exits={"tower": 127})
+    sys.link_up("gpu-box")
+    error = _refused(_run(sys, "connect", "tower"))
+    assert _after(error) == []
+    assert config.load().engine_host == "tower"

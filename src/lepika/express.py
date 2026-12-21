@@ -48,8 +48,11 @@ class ExpressBackend:
             # After the hook, which is where the wizard saves the config a "no" is
             # remembered in; before the UI, so the question is not lost behind its start.
             ollama_cloud.offer(info, cfg, sys=self.sys, ui=self.ui)
-        if openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys):
+        restarted_for = openwebui.ensure_openwebui(cfg, os_name=info.os, sys=self.sys)
+        if restarted_for == "privacy":
             self.ui.say("Restarted OpenWebUI to apply privacy settings.")
+        elif restarted_for == "engine":
+            self.ui.say("Restarted OpenWebUI to use the configured engine.")
         # Never downloaded here: a start must work with the network off, and chat
         # does without these models.
         if offline_models.missing(openwebui_data_dir()):
@@ -65,16 +68,20 @@ class ExpressBackend:
             self.ui.say("Restarted Ollama to apply privacy settings.")
 
     def stop(self, info: Machine, cfg: Config) -> bool:
-        """`lepika down` in Express mode: stop OpenWebUI and close the SSH link, if any;
-        the engine stays, here as a shared service and on another machine as its own."""
-        # The link is closed even when the UI will not stop, whose error is then the one shown.
-        with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):
-            # The port is what proves the recorded pid is still our OpenWebUI.
-            stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
-            log.get_logger().info("stack.down", mode="express", stopped=stopped)
+        """`lepika down` in Express mode: stop OpenWebUI and close every SSH link, also one
+        the config no longer names; the engine stays, here as a shared service and on
+        another machine as its own."""
+        try:
+            # The link is closed even when the UI will not stop, whose error is then the one shown.
+            with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):
+                # The port is what proves the recorded pid is still our OpenWebUI.
+                stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
+                log.get_logger().info("stack.down", mode="express", stopped=stopped)
+        finally:
+            strays = hosted.close_strays(keep=cfg.engine_host, sys=self.sys)
         # Last, as it may raise: the UI is stopped by then.
         closed = bool(cfg.engine_host) and hosted.close_link(cfg.engine_host, sys=self.sys)
-        return stopped or closed
+        return stopped or closed or strays > 0
 
     def update(self, info: Machine, cfg: Config) -> list[UpdateStep]:
         """`lepika update` in Express mode: upgrade the engine (if ours) and OpenWebUI."""
@@ -140,8 +147,7 @@ class ExpressBackend:
 
         OpenWebUI reads the engine URL and key from its environment once, at startup, so
         a UI that is already up keeps talking to the old engine no matter what the config
-        says — and `lepika up` would not fix it, because a healthy UI is left alone. This
-        is what makes `lepika connect` take effect on a live stack.
+        says. This is what makes `lepika connect` take effect on a live stack.
         """
         if not health.webui_up(cfg.webui_port, sys=self.sys):
             return False

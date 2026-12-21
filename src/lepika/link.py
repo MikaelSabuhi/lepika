@@ -80,43 +80,36 @@ def on_box(host: str, command: str) -> str:
     return f"log in with `ssh {host}`, then run `{command}`"
 
 
-def engine_unreachable(host: str) -> FriendlyError:
-    """What the engine on `host` is when it does not answer through the link."""
-    # Never the tunnel's URL: `lepika connect` with it would drop the host from the config.
-    return FriendlyError(
-        f"The engine on {host} is not answering through SSH.",
-        "Run `lepika up` to reopen the link, or `lepika connect --local` to go back to a "
-        "local engine.",
-    )
-
-
-def engine_refused(host: str) -> FriendlyError:
-    """What the engine on `host` is when it wants a key: the link has none to give."""
-    return FriendlyError(
-        f"The engine on {host} asks for an API key, which the SSH link doesn't carry.",
-        f"To see which engine that is, {on_box(host, 'lepika status')}. Then run `lepika up` "
-        "here, or `lepika connect --local` to go back to a local engine.",
-    )
-
-
 def open_argv(host: str) -> list[str]:
     """Open the shared connection: the one call that reads the user's SSH config."""
     options = [word for option in _OPEN_OPTIONS for word in ("-o", option)]
     return ["ssh", "-M", "-S", str(socket_path(host)), "-N", *options, "--", host]
 
 
-def _reuse(host: str, *words: str) -> list[str]:
-    return ["ssh", "-F", "none", "-S", str(socket_path(host)), *words, "--", UNDIALABLE]
+def _reuse(socket: Path, *words: str) -> list[str]:
+    return ["ssh", "-F", "none", "-S", str(socket), *words, "--", UNDIALABLE]
+
+
+def socket_argv(socket: Path, command: Literal["check", "exit"]) -> list[str]:
+    """Ask the shared connection behind `socket` whether it is alive, or close it. The
+    socket is enough: a link no config names any more has no known host."""
+    return _reuse(socket, "-O", command)
 
 
 def control_argv(host: str, command: Literal["check", "exit"]) -> list[str]:
-    """Ask the shared connection whether it is alive, or close it."""
-    return _reuse(host, "-O", command)
+    """`socket_argv` for the shared connection to `host`."""
+    return socket_argv(socket_path(host), command)
+
+
+def open_sockets() -> list[Path]:
+    """Every shared connection's socket file in LePika's home, live or left behind."""
+    return sorted(lepika_home().glob("link-*.sock"))
 
 
 def forward_argv(host: str, local_port: int, remote_port: int) -> list[str]:
     """Add the tunnel to the shared connection, loopback to loopback."""
-    return _reuse(host, "-O", "forward", "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
+    tunnel = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
+    return _reuse(socket_path(host), "-O", "forward", "-L", tunnel)
 
 
 def remote_cmd(action: Action, *, ref: str = "", quant: str = "") -> str:
@@ -149,8 +142,10 @@ def remote_argv(host: str, command: str, *, tty: bool) -> list[str]:
     answers on their own terminal."""
     # `-n`: or `ssh` would send the box whatever is waiting on this command's input, such
     # as the rest of the script that runs `lepika`.
-    terminal = ["-t"] if tty else ["-n", "-T"]
-    return [*_reuse(host, "-o", "BatchMode=yes", *terminal), command]
+    # LogLevel: with a terminal, `ssh` otherwise ends every command with "Shared connection
+    # to lepika-link.invalid closed." Its errors still show.
+    terminal = ["-t", "-o", "LogLevel=ERROR"] if tty else ["-n", "-T"]
+    return [*_reuse(socket_path(host), "-o", "BatchMode=yes", *terminal), command]
 
 
 @dataclass(frozen=True)

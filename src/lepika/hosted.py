@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import os
+import shlex
 import signal
 from collections.abc import Iterator
 from pathlib import Path
@@ -19,7 +21,7 @@ from lepika import health, link, models, privacy
 from lepika.config import Config, config_path, record_hosted_model
 from lepika.errors import FriendlyError
 from lepika.log import get_logger, scrub
-from lepika.paths import logs_dir
+from lepika.paths import lepika_home, logs_dir
 from lepika.system import System
 from lepika.ui import UI
 
@@ -36,6 +38,13 @@ _ENGINE_SECONDS = 30
 _NOT_FOUND = 127
 _USAGE = 2
 _INTERRUPTED = 130
+# What a socket's address holds on macOS (103 bytes), less the 17 `ssh` adds to the name
+# while it creates one.
+LONGEST_SOCKET_PATH = 86
+# The README's: a fresh machine may have no `uv`, which this script brings.
+INSTALL_LINE = (
+    "curl -fsSL https://raw.githubusercontent.com/MikaelSabuhi/lepika/main/install.sh | sh"
+)
 _GPU_NAMES = {"nvidia": "NVIDIA", "apple": "Apple"}
 
 
@@ -47,13 +56,18 @@ class LinkUnreachable(FriendlyError):
 
 
 def _ask(host: str, *, sys: System) -> Literal["open", "closed", "unknown"]:
-    """What the shared connection to `host` says of itself; "unknown" when nothing could be
-    learnt, as from an `ssh` that hangs."""
+    """What the shared connection to `host` says of itself."""
+    return _ask_socket(link.socket_path(host), sys=sys)
+
+
+def _ask_socket(socket: Path, *, sys: System) -> Literal["open", "closed", "unknown"]:
+    """What the shared connection behind `socket` says of itself; "unknown" when nothing
+    could be learnt, as from an `ssh` that hangs."""
     if sys.which("ssh") is None:
         return "unknown"
     try:
         result = sys.run(
-            link.control_argv(host, "check"),
+            link.socket_argv(socket, "check"),
             check=False,
             timeout=_CONTROL_TIMEOUT,
             log=False,
@@ -74,8 +88,30 @@ def link_open(host: str, *, sys: System) -> bool:
     return _ask(host, sys=sys) == "open"
 
 
+@contextlib.contextmanager
+def _opening_alone() -> Iterator[None]:
+    """Hold LePika's link lock, waiting for another command that does. Two that open a link
+    at once would leave the slower one's `ssh` running with nothing to close it."""
+    try:
+        import fcntl
+    except ImportError:
+        # Windows, where `refuse_windows` has already ended every command that links.
+        yield
+        return
+    # Released when the file closes, however the block or this process ends.
+    with (lepika_home() / "link.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
 def open_link(host: str, *, sys: System) -> None:
-    """Open the shared connection to `host`, unless it is open already."""
+    """Open the shared connection to `host`, unless it is open already. `ensure_link` calls
+    this with the link lock held."""
+    if len(os.fsencode(link.socket_path(host))) > LONGEST_SOCKET_PATH:
+        raise FriendlyError(
+            "LePika's folder path is too long for an SSH link.",
+            "Set `LEPIKA_HOME` to a shorter path, then run this again.",
+        )
     if sys.which("ssh") is None:
         raise FriendlyError(
             "SSH isn't installed here.", "Install the OpenSSH client, then run this again."
@@ -151,14 +187,17 @@ def _log_size() -> int:
 
 
 def _last_line(start: int) -> str:
-    """The last non-empty line `ssh` printed after byte `start` of its log, safe to show."""
+    """The last non-empty line `ssh` printed after byte `start` of its log, safe to show:
+    no token, and no control character, as a ProxyCommand prints there too."""
     log = _ssh_log()
     if not log.exists():
         return ""
     with log.open("rb") as handle:
         handle.seek(start)
         text = handle.read().decode("utf-8", "replace")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    # Before the scrub: a character dropped after it could join the halves of a token.
+    plain = ("".join(filter(str.isprintable, line)).strip() for line in text.splitlines())
+    lines = [line for line in plain if line]
     return scrub(lines[-1]) if lines else ""
 
 
@@ -186,25 +225,59 @@ def close_link(host: str, *, sys: System) -> bool:
     """Close the shared connection to `host`; was one open? Raises when it stays open, or
     will not say."""
     socket = link.socket_path(host)
-    state = _ask(host, sys=sys)
+    ended = _close(socket, sys=sys)
+    if ended == "stuck":
+        raise FriendlyError(
+            f"The SSH link to {host} would not close.",
+            f"Stop it yourself: `ssh -S {shlex.quote(str(socket))} -O exit {link.UNDIALABLE}`, "
+            f"or end the `ssh` process that holds {socket}.",
+        )
+    if ended == "closed":
+        get_logger().info("link.close", host=host)
+    return ended == "closed"
+
+
+def _close(socket: Path, *, sys: System) -> Literal["closed", "gone", "stuck"]:
+    """End the shared connection behind `socket`; "gone" when there was none. The file is
+    removed only once the connection definitely has ended."""
+    state = _ask_socket(socket, sys=sys)
     if state == "closed" or (state == "unknown" and not socket.exists()):
         socket.unlink(missing_ok=True)
-        return False
+        return "gone"
     # Whether this worked is asked below, so a failure here decides nothing.
     with contextlib.suppress(FriendlyError):
-        sys.run(link.control_argv(host, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False)
+        sys.run(link.socket_argv(socket, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False)
     # `ssh` answers before it has gone, and removes the socket file as it goes: a link
     # reopened at the same path too soon would lose its new one.
     health.wait_until(lambda: not socket.exists(), _CLOSE_SECONDS, sys=sys)
-    if _ask(host, sys=sys) != "closed":
-        raise FriendlyError(
-            f"The SSH link to {host} would not close.",
-            f"Stop it yourself: `ssh -S {socket} -O exit {link.UNDIALABLE}`, "
-            f"or end the `ssh` process that holds {socket}.",
-        )
+    if _ask_socket(socket, sys=sys) != "closed":
+        return "stuck"
     socket.unlink(missing_ok=True)
-    get_logger().info("link.close", host=host)
-    return True
+    return "closed"
+
+
+def close_strays(*, keep: str = "", sys: System) -> int:
+    """Close every link but the one to `keep`; how many were open. A config edited by hand
+    or deleted leaves a link no config names, which holds the port a new one needs.
+
+    Never raises for a link that will not close: the command has its own outcome."""
+    if sys.platform() == "win32":
+        return 0  # `refuse_windows`: no link was ever opened here
+    kept = link.socket_path(keep) if keep else None
+    closed = 0
+    for socket in link.open_sockets():
+        if socket == kept:
+            continue
+        try:
+            ended = _close(socket, sys=sys)
+        except OSError:
+            ended = "stuck"
+        if ended == "stuck":
+            get_logger().warning("link.close_failed", socket=socket.name)
+        elif ended == "closed":
+            get_logger().info("link.close", socket=socket.name)
+            closed += 1
+    return closed
 
 
 @contextlib.contextmanager
@@ -239,7 +312,7 @@ def _link_died(host: str, before: int) -> LinkUnreachable:
 def _not_installed(host: str) -> FriendlyError:
     return FriendlyError(
         f"LePika isn't installed on {host}.",
-        f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
+        f"Install it there: {link.on_box(host, INSTALL_LINE)}.",
     )
 
 
@@ -286,15 +359,19 @@ def _summary(box: link.BoxStatus) -> str:
 
 def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
     """Refuse a box whose engine the link cannot use, before anything is started there."""
-    if not (box.configured and box.engine_installed):
-        raise FriendlyError(
-            f"LePika isn't set up on {host} yet.",
-            f"Set it up there: {link.on_box(host, 'lepika')}.",
-        )
+    not_set_up = FriendlyError(
+        f"LePika isn't set up on {host} yet.",
+        f"Set it up there: {link.on_box(host, 'lepika')}.",
+    )
+    if not box.configured:
+        raise not_set_up
+    # Before the engine's program: a box that only connects elsewhere has none.
     if box.engine_kind != "managed":
         raise FriendlyError(
             f"{host} uses another machine's engine.", "Connect to that machine instead."
         )
+    if not box.engine_installed:
+        raise not_set_up
     _refuse_vllm(host, box)
 
 
@@ -339,6 +416,11 @@ def ensure_link(host: str, local_port: int, *, sys: System, ui: UI) -> link.BoxS
     """Have `host`'s engine answering on this machine's `local_port`, started if need be.
 
     What the box said it has; None when the link was healthy and the box was not asked."""
+    with _opening_alone():
+        return _ensure_link(host, local_port, sys=sys, ui=ui)
+
+
+def _ensure_link(host: str, local_port: int, *, sys: System, ui: UI) -> link.BoxStatus | None:
     url = f"http://127.0.0.1:{local_port}"
 
     def answering() -> bool:
@@ -382,14 +464,16 @@ def refuse_windows(
 
 
 @contextlib.contextmanager
-def _offering_the_way_back() -> Iterator[None]:
+def _offering_the_way_back(host: str) -> Iterator[None]:
     """For a config that names its box: with the box out of reach, the fix must offer a way
     back to an engine here."""
     try:
         yield
     except LinkUnreachable as exc:
         raise FriendlyError(
-            exc.problem, "Turn it on and run `lepika up` again, or `lepika connect --local`."
+            exc.problem,
+            f"Turn it on and run `lepika up` again, check that `ssh {host}` works without a "
+            "prompt, or run `lepika connect --local`.",
         ) from exc
 
 
@@ -397,7 +481,7 @@ def ensure(cfg: Config, *, sys: System, ui: UI) -> link.BoxStatus | None:
     """`ensure_link` for the machine `cfg` already names, its default model saved when the
     box was asked."""
     refuse_windows("Run `lepika connect --local` to go back to a local engine.", sys=sys)
-    with _offering_the_way_back():
+    with _offering_the_way_back(cfg.engine_host):
         box = ensure_link(cfg.engine_host, cfg.link_port, sys=sys, ui=ui)
     if box is not None:
         record_hosted_model(cfg.engine_host, box.model)
@@ -426,7 +510,7 @@ def run_model(
     if action == "model-add" and not ref and not ui.interactive():
         raise models.no_terminal_to_choose()
     box = ensure(cfg, sys=sys, ui=ui)
-    with _offering_the_way_back():
+    with _offering_the_way_back(host):
         full_weights = action == "model-add" and models.uses_vllm(ref)
         if full_weights and (box or box_status(host, sys=sys)).mode == "server":
             raise FriendlyError(

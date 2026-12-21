@@ -105,13 +105,22 @@ def test_the_reuse_calls_word_for_word() -> None:
     end = ["--", "lepika-link.invalid"]
     assert link.control_argv("gpu-box", "check") == [*reuse, "-O", "check", *end]
     assert link.control_argv("gpu-box", "exit") == [*reuse, "-O", "exit", *end]
+    # The socket alone is enough: a link nothing names any more has no known host.
+    other = Path("/x/link-0.sock")
+    assert link.socket_argv(other, "exit") == [
+        *["ssh", "-F", "none", "-S", str(other), "-O", "exit"],
+        *end,
+    ]
     assert link.forward_argv("gpu-box", 11436, 11434) == [
         *reuse,
         *["-O", "forward", "-L", "127.0.0.1:11436:127.0.0.1:11434"],
         *end,
     ]
     batch = [*reuse, "-o", "BatchMode=yes"]
-    assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, "-t", *end, "x"]
+    # Quieter with a terminal: `ssh` would end each command with "Shared connection to
+    # lepika-link.invalid closed."
+    quiet = ["-t", "-o", "LogLevel=ERROR"]
+    assert link.remote_argv("gpu-box", "x", tty=True) == [*batch, *quiet, *end, "x"]
     # `-n`: without it `ssh` reads the caller's input, a script's next lines among it.
     assert link.remote_argv("gpu-box", "x", tty=False) == [*batch, "-n", "-T", *end, "x"]
 
@@ -120,9 +129,6 @@ def test_a_hint_for_the_box_is_a_login_then_a_command() -> None:
     """Not `ssh gpu-box lepika …`: such a session often cannot find `lepika`."""
     assert link.on_box("gpu-box", "lepika doctor") == (
         "log in with `ssh gpu-box`, then run `lepika doctor`"
-    )
-    assert (
-        "log in with `ssh gpu-box`, then run `lepika status`" in link.engine_refused("gpu-box").fix
     )
 
 

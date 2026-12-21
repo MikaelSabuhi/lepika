@@ -7,6 +7,7 @@ import re
 import secrets
 from itertools import pairwise
 from pathlib import Path
+from typing import Literal
 
 from lepika import fsio, health, log, offline_models, pids, ports, privacy
 from lepika.config import Config, config_path
@@ -122,6 +123,9 @@ def start_openwebui(port: int, engine_url: str, engine_key: str = "", *, sys: Sy
     # healthy UI is otherwise left alone, so the next `up` can only tell a UI started
     # under older privacy settings from this record.
     _privacy_record().write_text(privacy.fingerprint("openwebui"))
+    # And the engine it talks to, for a config edited by hand. Private: a URL can hold
+    # a password.
+    fsio.write_private(_engine_record(), engine_url)
     return pid
 
 
@@ -129,19 +133,36 @@ def _privacy_record() -> Path:
     return lepika_home() / "openwebui.privacy"
 
 
-def _stale_and_ours(os_name: str, *, sys: System) -> bool:
-    """Is the running UI one LePika started under privacy settings that have changed?
+def _engine_record() -> Path:
+    return lepika_home() / "openwebui.engine"
 
-    The record is read first, so a current UI costs no process-table read. A missing
-    record is a UI from before LePika kept one: started without these settings at all.
+
+def _launched_with(record: Path) -> str | None:
+    return record.read_text(encoding="utf-8").strip() if record.exists() else None
+
+
+def _stale_and_ours(
+    engine_url: str, os_name: str, *, sys: System
+) -> Literal["privacy", "engine"] | None:
+    """What has changed since LePika started the running UI: its privacy settings, or the
+    engine it is to use. None when nothing has, or when the UI is not one of ours.
+
+    The records are read first, so a current UI costs no process-table read. A missing
+    record is a UI from before LePika kept one: started without these settings at all,
+    or on an engine nobody can name.
     """
-    record = _privacy_record()
-    launched = record.read_text().strip() if record.exists() else None
-    if launched == privacy.fingerprint("openwebui"):
-        return False
+    changed: Literal["privacy", "engine"]
+    if _launched_with(_privacy_record()) != privacy.fingerprint("openwebui"):
+        changed = "privacy"
+    elif _launched_with(_engine_record()) != engine_url:
+        changed = "engine"
+    else:
+        return None
     pid = pids.recorded("openwebui")
     # A UI nothing recorded, or a pid that is no OpenWebUI, was never ours to restart.
-    return pid is not None and _is_webui_process(pid, os_name, sys=sys)
+    if pid is None or not _is_webui_process(pid, os_name, sys=sys):
+        return None
+    return changed
 
 
 def _is_webui_process(pid: int, os_name: str, *, sys: System) -> bool:
@@ -247,20 +268,23 @@ def stop_openwebui(os_name: str, port: int | None = None, *, sys: System) -> boo
     return stopped
 
 
-def ensure_openwebui(cfg: Config, *, os_name: str, sys: System) -> bool:
+def ensure_openwebui(
+    cfg: Config, *, os_name: str, sys: System
+) -> Literal["privacy", "engine"] | None:
     """Have OpenWebUI answering on `cfg.webui_port`.
 
-    True when a UI of ours was restarted because its privacy settings changed, so the
-    caller can say why the UI went away for a moment.
+    When a running UI of ours was restarted, what had changed (its privacy settings or
+    its engine), so the caller can say why the UI went away for a moment.
     """
     # Probe first: an already-healthy OpenWebUI must cost nothing — no resolver
     # round-trip, and `lepika` keeps working offline.
     if health.webui_up(cfg.webui_port, sys=sys):
-        if not _stale_and_ours(os_name, sys=sys):
-            return False
-        log.get_logger().info("webui.restart", reason="privacy")
+        changed = _stale_and_ours(cfg.engine_url, os_name, sys=sys)
+        if changed is None:
+            return None
+        log.get_logger().info("webui.restart", reason=changed)
         restart_openwebui(cfg, os_name, sys=sys)
-        return True
+        return changed
     # The port is not answering /health, but something else may still own it.
     # Caught here it is one clear sentence; caught later it is a 180s wait that
     # ends in "OpenWebUI did not become ready".
@@ -282,7 +306,7 @@ def ensure_openwebui(cfg: Config, *, os_name: str, sys: System) -> bool:
         _fetch_offline_models(data_dir, sys=sys)
     start_openwebui(cfg.webui_port, cfg.engine_url, engine_key=cfg.engine_key, sys=sys)
     health.wait_for(lambda: health.webui_up(cfg.webui_port, sys=sys), 180, "OpenWebUI", sys=sys)
-    return False
+    return None
 
 
 def _fetch_offline_models(data_dir: Path, *, sys: System) -> None:

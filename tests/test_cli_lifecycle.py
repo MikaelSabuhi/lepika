@@ -487,7 +487,8 @@ def test_up_whose_link_dies_while_the_engine_starts_offers_the_way_back(hosted_u
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem == "Could not reach gpu-box over SSH: the connection closed"
     assert result.exception.fix == (
-        "Turn it on and run `lepika up` again, or `lepika connect --local`."
+        "Turn it on and run `lepika up` again, check that `ssh gpu-box` works without a "
+        "prompt, or run `lepika connect --local`."
     )
     assert sys.open == {}
 
@@ -555,7 +556,8 @@ def test_up_with_the_box_off_offers_the_way_back(hosted_ui: None) -> None:
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem.startswith("Could not reach gpu-box over SSH")
     assert result.exception.fix == (
-        "Turn it on and run `lepika up` again, or `lepika connect --local`."
+        "Turn it on and run `lepika up` again, check that `ssh gpu-box` works without a "
+        "prompt, or run `lepika connect --local`."
     )
 
 

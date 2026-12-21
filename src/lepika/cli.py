@@ -215,7 +215,8 @@ def up(
 
 @app.command()
 def down(ctx: typer.Context) -> None:
-    """Stop the stack (Express: OpenWebUI only; Server: every container, models kept)."""
+    """Stop the stack (Express: OpenWebUI, and the SSH link if there is one; Server: every
+    container, models kept)."""
     deps = _deps(ctx)
     cfg = config.load()
     if deps.backends(cfg).stop(deps.machine(), cfg):
@@ -357,6 +358,12 @@ def update(ctx: typer.Context) -> None:
         suffix = f" ({detail})" if detail else ""
         verb = "upgraded" if step.outcome == "upgraded" else "up to date"
         deps.ui.say(f"[green]✓ {step.component}: {verb}{suffix}[/green]")
+    if cfg.engine_host:
+        there = link.on_box(cfg.engine_host, "lepika update")
+        deps.ui.say(
+            f"This does not update the engine on {cfg.engine_host}. To do that, {there}.",
+            soft_wrap=True,
+        )
 
 
 def _checked_key(key: str, from_env: bool = False) -> str:
@@ -414,19 +421,45 @@ def _engine_key(url: str, given: str, deps: Deps) -> str:
 
 
 @contextlib.contextmanager
-def _stopping_ui_on_failure(info: Machine, cfg: config.Config, *, sys: System) -> Iterator[None]:
-    """Stop the UI on `cfg`'s port when the block that switches it fails, Ctrl+C included.
+def _stopping_ui_on_failure(
+    info: Machine, cfg: config.Config, notes: list[str], *, sys: System
+) -> Iterator[None]:
+    """Stop the UI on `cfg`'s port when the block that switches it fails, Ctrl+C included,
+    and add to `notes` that a chat which was running no longer is.
 
-    One still starting would come up later on an engine the config does not name, and a
-    UI that answers is left alone by every `lepika up`. A failed stop is only logged.
+    One still starting would come up later on an engine the config does not name. A failed
+    stop is only logged.
     """
+    was_up = health.webui_up(cfg.webui_port, sys=sys)
     try:
         yield
     except BaseException:
+        stopped = False
         try:
-            openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=sys)
+            stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=sys)
         except Exception as exc:
             log.get_logger().warning("webui.stop_failed", error=str(exc))
+        # Or the switch had stopped it already, and could not start it again.
+        if was_up and (stopped or not health.webui_up(cfg.webui_port, sys=sys)):
+            notes.append(
+                "The chat is stopped; `lepika up` starts it again with the engine you had."
+            )
+        raise
+
+
+@contextlib.contextmanager
+def _saying_after_failure(notes: list[str], *, ui: UI) -> Iterator[None]:
+    """When the block fails, show below its error what `notes` holds by then."""
+    try:
+        yield
+    except FriendlyError as exc:
+        for note in notes:
+            exc.add_note(note)
+        raise
+    except BaseException:
+        # Ctrl+C, say: there are no two lines of ours to follow.
+        for note in notes:
+            ui.say_error(f"[yellow]→ {escape(note)}[/yellow]")
         raise
 
 
@@ -440,13 +473,39 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
             "`lepika connect http://…` here.",
         )
     info = deps.machine()
+    # What this command has undone so far, for the user it fails on.
+    notes: list[str] = []
+    with _saying_after_failure(notes, ui=deps.ui):
+        new, url = _switch_to_host(host, cfg, info, notes, deps)
+    log.get_logger().info("engine.connect", host=host)
+    deps.ui.say(
+        f"[green]✓ Linked to[/green] {host} through SSH. Nothing here listens on your network."
+    )
+    # Last, so a picker that fails or is cancelled leaves the link and the config as saved.
+    if not new.model and deps.ui.interactive():
+        new = hosted.run_model(new, "model-add", sys=deps.sys, ui=deps.ui)
+    _ready(new, url, ui=deps.ui)
+
+
+def _switch_to_host(
+    host: str, cfg: config.Config, info: Machine, notes: list[str], deps: Deps
+) -> tuple[config.Config, str]:
+    """Move the link, the UI and the saved config from `cfg`'s engine to the one on
+    `host`: the new config and the chat's URL."""
     linked = cfg.engine_host == host
-    if not linked:
-        if cfg.engine_host:
-            # Both links would use the same local port. One that stays open stops the switch.
-            hosted.close_link(cfg.engine_host, sys=deps.sys)
+    if linked:
+        hosted.close_strays(keep=host, sys=deps.sys)
+    else:
+        back = f"`lepika up` goes back to {cfg.engine_host or 'the engine you had'}."
+        # Both links would use the same local port. One that stays open stops the switch.
+        if cfg.engine_host and hosted.close_link(cfg.engine_host, sys=deps.sys):
+            notes.append(back)
         # One left over from an earlier command would answer, and the box not be asked.
-        hosted.close_link(host, sys=deps.sys)
+        # Nor may one no config names any more keep that port.
+        leftover = hosted.close_link(host, sys=deps.sys)
+        strays = hosted.close_strays(keep=host, sys=deps.sys)
+        if (leftover or strays) and not notes:
+            notes.append(back)
     # Outside the block below: a link it opened, it closes itself when it fails.
     box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
     if box is None and not cfg.model:
@@ -465,17 +524,9 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
     # is not this command's to close.
     with (
         hosted.closing_on_failure("" if linked else host, sys=deps.sys),
-        _stopping_ui_on_failure(info, new, sys=deps.sys),
+        _stopping_ui_on_failure(info, new, notes, sys=deps.sys),
     ):
-        url = config.save_after(new, switch)
-    log.get_logger().info("engine.connect", host=host)
-    deps.ui.say(
-        f"[green]✓ Linked to[/green] {host} through SSH. Nothing new listens on your network."
-    )
-    # Last, so a picker that fails or is cancelled leaves the link and the config as saved.
-    if not new.model and deps.ui.interactive():
-        new = hosted.run_model(new, "model-add", sys=deps.sys, ui=deps.ui)
-    _ready(new, url, ui=deps.ui)
+        return new, config.save_after(new, switch)
 
 
 @app.command()
@@ -507,10 +558,15 @@ def connect(
         # `lepika up` on the local engine.
         with hosted.closing_on_failure(cfg.engine_host, sys=deps.sys):
             restarted = config.save_before(local_cfg, go_local)
+        # `up` either way: it installs or starts what this machine's engine still lacks.
         if restarted:
-            deps.ui.say("[green]✓ Using the local engine again[/green] — OpenWebUI restarted.")
+            deps.ui.say(
+                "[green]✓ Using the local engine again[/green] — OpenWebUI restarted. "
+                "Run `lepika up`."
+            )
         else:
             deps.ui.say("[green]✓ Using the local engine again.[/green] Run `lepika up`.")
+        hosted.close_strays(keep=cfg.engine_host, sys=deps.sys)
         if cfg.engine_host:
             # Last, as it may raise: the switch is done and said by then.
             hosted.close_link(cfg.engine_host, sys=deps.sys)
@@ -549,6 +605,7 @@ def connect(
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)} — OpenWebUI restarted.")
     else:
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)}. Run `lepika up`.")
+    hosted.close_strays(keep=cfg.engine_host, sys=deps.sys)
     if cfg.engine_host:
         hosted.close_link(cfg.engine_host, sys=deps.sys)
 
@@ -621,7 +678,8 @@ def expose(
         deps.ui.say(
             "On another machine, add that URL with the key as an OpenAI connection in "
             "OpenWebUI (Admin → Settings → Connections); `lepika connect` is for "
-            "Ollama engines."
+            "Ollama engines. Where LePika runs that OpenWebUI, this lasts until that "
+            "OpenWebUI restarts."
         )
         deps.ui.say(_PASTE_KEY + key, markup=False, soft_wrap=True)
         if rotate:
@@ -871,9 +929,10 @@ def _utf8_stdio(streams: Iterable[TextIO] | None = None) -> None:
             stream.reconfigure(encoding="utf-8")
 
 
-def _fail(problem: str, fix: str, *, ui: UI) -> None:
+def _fail(problem: str, fix: str, *, notes: Iterable[str] = (), ui: UI) -> None:
     ui.say_error(f"[red]✗ {escape(problem)}[/red]")
-    ui.say_error(f"[yellow]→ {escape(fix)}[/yellow]")
+    for line in (fix, *notes):
+        ui.say_error(f"[yellow]→ {escape(line)}[/yellow]")
 
 
 def _unexpected(exc: Exception, *, ui: UI) -> NoReturn:
@@ -907,7 +966,7 @@ def run() -> None:
     try:
         app(obj=deps)
     except FriendlyError as exc:
-        _fail(exc.problem, exc.fix, ui=deps.ui)
+        _fail(exc.problem, exc.fix, notes=getattr(exc, "__notes__", ()), ui=deps.ui)
         raise SystemExit(1) from exc
     except OSError as exc:
         # Only an error that really describes a file: an HTTPError is an OSError too,

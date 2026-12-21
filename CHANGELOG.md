@@ -9,18 +9,31 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
 - `lepika connect <ssh-host>` uses the engine on a machine you can SSH to, through your
-  own SSH login: the chat UI stays here, the models run there, and nothing new listens on
-  the network. The other machine needs LePika set up, and no Docker or key: its engine is
-  started when it is down, and its default model becomes yours. `lepika model add`, `list`
-  and `rm` run on that machine, which downloads the model itself and sizes it for its own
-  GPU; `lepika`, and a `connect` to a machine with no model, open its model picker.
-  `lepika up` reopens a closed link, `lepika down` and `lepika connect --local` close it,
-  and `lepika status` and `lepika doctor` show it. From macOS and Linux.
+  own SSH login, from macOS and Linux. The chat UI stays here and the models run there,
+  with no key and no Docker. Nothing new listens on the network, except that a Server-mode
+  machine already shared with `lepika expose` is shared again when its stack starts.
+  - The other machine needs LePika set up, in this version or later. Its engine is started
+    when it is down, and its default model becomes yours.
+  - `lepika model add`, `list` and `rm` run on that machine, which downloads the model
+    itself and sizes it for its own GPU; `lepika`, and a `connect` to a machine with no
+    model, open its model picker.
+  - `lepika up` reopens a closed link, `lepika down` and `lepika connect --local` close it,
+    and `lepika status` and `lepika doctor` show it.
 - `lepika up --engine` starts only the engine (in Server mode, the stack's containers),
   with no browser or questions. It never downloads anything: when something is missing it
   says what to run instead.
+- `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
+
+### Changed
+
+- A config saved by this version is refused by LePika 0.3.0 and earlier, with "Upgrade
+  LePika".
+- `lepika up` restarts the OpenWebUI it started when `engine_url` in the config has changed
+  since, and once after this upgrade, so the chat does not stay on an old engine. On
+  Windows, run `lepika down` first.
+- `lepika connect --local` always ends by saying to run `lepika up`, which installs or
+  starts what this machine's engine still needs.
 
 ### Fixed
 
@@ -29,8 +42,11 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `lepika --dry-run` no longer says it would install Ollama when you use another machine's
   engine.
 - The servers LePika starts in the background no longer hold on to the terminal's input.
-- An `engine_url` that an engine LePika starts could never answer on (another host, or no
-  port) is refused at once with a fix hint, not after a 30-second wait.
+- An `engine_url` that is not a loopback address with a port is refused at once for an
+  engine LePika starts, with a fix hint, not after a 30-second wait; `lepika update`
+  refuses it before it stops that engine.
+- Starting vLLM no longer speaks of downloading the full weights when it starts offline
+  from the copy it already has.
 
 ### Security
 

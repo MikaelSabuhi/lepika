@@ -9,7 +9,7 @@ import pytest
 from fakes import FakeResponse, FakeSystem, FakeUI, SshSystem, routes
 from typer.testing import CliRunner
 
-from lepika import cli, config, doctor, engine, health, hosted, link, models, paths
+from lepika import cli, config, doctor, health, hosted, link, paths
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 
@@ -520,40 +520,10 @@ def test_no_ssh_is_its_own_red_row(isolated_home: Path) -> None:
     assert "OpenSSH" in rows["SSH installed"].hint
 
 
-@pytest.mark.parametrize("answer", [401, None], ids=["key-refused", "no-answer"])
-def test_no_hosted_hint_points_at_the_tunnel_url(
-    isolated_home: Path, tmp_path: Path, answer: int | None
-) -> None:
+def test_no_hosted_hint_points_at_the_tunnel_url(isolated_home: Path) -> None:
     """`lepika connect http://127.0.0.1:11436` would turn the link into a plain URL remote."""
     cfg = config.with_hosted_engine(config.Config(), "gpu-box")
-
-    def refuses(request: Any) -> Any:
-        if answer is None:
-            raise DOWN
-        raise urllib.error.HTTPError(request.full_url, answer, "no", {}, None)  # type: ignore[arg-type]
-
-    sys = FakeSystem(urls=refuses)
-    ref = models.parse_model_ref("qwen3:8b")
-    weights = tmp_path / "x.gguf"
-    weights.write_bytes(b"GGUF")
-    url, managed = cfg.engine_url, cfg.engine_managed
-    calls = [
-        lambda: engine.list_models(url, managed=managed, host="gpu-box", sys=sys),
-        lambda: engine.delete_model(url, "m", managed=managed, host="gpu-box", sys=sys),
-        lambda: engine.pull_model(url, ref, managed=managed, host="gpu-box", sys=sys, ui=FakeUI()),
-        lambda: engine.create_from_gguf(
-            url, "m", [weights], managed=managed, host="gpu-box", sys=sys, ui=FakeUI()
-        ),
-    ]
-    errors = [health.engine_unreachable(cfg)]
-    for call in calls:
-        with pytest.raises(FriendlyError) as err:
-            call()
-        errors.append(err.value)
-    lines = [f"{e.problem} {e.fix}" for e in errors]
-    assert all("gpu-box" in line for line in lines), lines
-    assert all("`lepika up`" in e.fix and "`lepika connect --local`" in e.fix for e in errors)
-    lines += [r.hint for r in hosted_checks(SshSystem()).values()]
+    lines = [r.hint for r in hosted_checks(SshSystem()).values()]
     for broken in (
         SshSystem(silent={"gpu-box"}),
         SshSystem(unreachable={"gpu-box"}),

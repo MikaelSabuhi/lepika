@@ -65,16 +65,21 @@ class ExpressBackend:
             self.ui.say("Restarted Ollama to apply privacy settings.")
 
     def stop(self, info: Machine, cfg: Config) -> bool:
-        """`lepika down` in Express mode: stop OpenWebUI and close the SSH link, if any;
-        the engine stays, here as a shared service and on another machine as its own."""
-        # The link is closed even when the UI will not stop, whose error is then the one shown.
-        with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):
-            # The port is what proves the recorded pid is still our OpenWebUI.
-            stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
-            log.get_logger().info("stack.down", mode="express", stopped=stopped)
+        """`lepika down` in Express mode: stop OpenWebUI and close every SSH link, also one
+        the config no longer names; the engine stays, here as a shared service and on
+        another machine as its own."""
+        strays = 0
+        try:
+            # The link is closed even when the UI will not stop, whose error is then the one shown.
+            with hosted.closing_on_failure(cfg.engine_host, sys=self.sys):
+                # The port is what proves the recorded pid is still our OpenWebUI.
+                stopped = openwebui.stop_openwebui(info.os, port=cfg.webui_port, sys=self.sys)
+                log.get_logger().info("stack.down", mode="express", stopped=stopped)
+        finally:
+            strays = hosted.close_strays(keep=cfg.engine_host, sys=self.sys)
         # Last, as it may raise: the UI is stopped by then.
         closed = bool(cfg.engine_host) and hosted.close_link(cfg.engine_host, sys=self.sys)
-        return stopped or closed
+        return stopped or closed or strays > 0
 
     def update(self, info: Machine, cfg: Config) -> list[UpdateStep]:
         """`lepika update` in Express mode: upgrade the engine (if ours) and OpenWebUI."""

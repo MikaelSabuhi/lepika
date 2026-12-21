@@ -1095,3 +1095,69 @@ def test_a_refusal_shows_the_boxes_model_name_as_plain_text(
         cli.run()
     assert end.value.code == 1
     assert "gpu-box serves [/x][red]org/repo on vLLM" in capsys.readouterr().err
+
+
+def test_a_link_left_by_an_edited_config_is_closed_by_connect_local(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`mode = "server"` beside `engine_host`: the error says to remove that line, then
+    run `connect --local`, by which time no config names the box."""
+    monkeypatch.setattr(ServerBackend, "start", lambda self, info, cfg, **k: "")
+    config.save(config.Config(mode="server"))
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "--local")
+    assert result.exit_code == 0, result.output
+    assert sys.open == {}
+
+
+@pytest.mark.parametrize("saved", [None, config.Config()], ids=["deleted", "never-saved"])
+def test_down_closes_a_link_no_config_names(
+    browsed: list[str], saved: config.Config | None
+) -> None:
+    if saved is not None:
+        config.save(saved)
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    result = _run(sys, "down")
+    assert "Stopped." in result.output
+    assert "Nothing was running" not in result.output
+    assert sys.open == {}
+    assert "Nothing was running" in _run(sys, "down").output
+
+
+def test_connect_after_a_deleted_config_is_not_stopped_by_an_old_link(browsed: list[str]) -> None:
+    sys = SshSystem()
+    sys.link_up("tower")
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert list(sys.open) == ["gpu-box"]
+
+
+@pytest.mark.parametrize(
+    "args", [["down"], ["connect", "--local"], ["connect", "http://box:11435"]], ids=" ".join
+)
+def test_a_stray_that_will_not_close_does_not_change_the_result(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch, args: list[str]
+) -> None:
+    monkeypatch.setattr(health, "api_answer", lambda url, **k: "up")
+    sys = SshSystem(stuck={"tower"})
+    sys.link_up("tower")
+    sys.link_up("attic")
+    result = _run(sys, *args)
+    assert result.exit_code == 0, result.output
+    assert list(sys.open) == ["tower"]
+    assert [e["level"] for e in _events() if e["event"] == "link.close_failed"] == ["warning"]
+
+
+def test_down_closes_strays_even_when_the_ui_will_not_stop(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def stuck(os_name: str, **k: Any) -> bool:
+        raise FriendlyError("Command timed out after 20s: ps", "Try again.")
+
+    monkeypatch.setattr(openwebui, "stop_openwebui", stuck)
+    sys = SshSystem()
+    sys.link_up("tower")
+    assert "timed out" in _refused(_run(sys, "down")).problem
+    assert sys.open == {}

@@ -439,6 +439,40 @@ def test_closing_with_no_ssh_and_no_socket_is_nothing_to_close() -> None:
     assert sys.ran == []
 
 
+def test_strays_are_every_link_but_the_one_kept() -> None:
+    sys = SshSystem()
+    for host in (HOST, "tower", "attic"):
+        sys.link_up(host)
+    assert hosted.close_strays(keep=HOST, sys=sys) == 2
+    assert list(sys.open) == [HOST]
+    assert [e["event"] for e in events()] == ["link.close"] * 2
+    assert hosted.close_strays(sys=sys) == 1
+    assert sys.open == {}
+
+
+def test_no_strays_runs_no_ssh() -> None:
+    leave_socket()
+    sys = machine()
+    assert hosted.close_strays(keep=HOST, sys=sys) == 0
+    assert sys.ran == []
+
+
+def test_a_dead_strays_socket_file_is_cleared_and_not_counted() -> None:
+    socket = leave_socket()
+    assert hosted.close_strays(sys=machine(check=_FAILED)) == 0
+    assert not socket.exists()
+    assert events() == []
+
+
+@pytest.mark.parametrize("check", [0, _KILLED], ids=["still-open", "no-answer"])
+def test_a_stray_that_will_not_close_is_only_logged(check: int) -> None:
+    socket = leave_socket()
+    assert hosted.close_strays(sys=machine(check=check)) == 0
+    assert socket.exists()
+    [event] = events()
+    assert (event["event"], event["level"]) == ("link.close_failed", "warning")
+
+
 def test_the_ssh_child_gets_no_token() -> None:
     sys = machine(
         check=[_FAILED, 0],

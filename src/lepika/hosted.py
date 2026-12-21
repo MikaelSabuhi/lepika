@@ -47,13 +47,18 @@ class LinkUnreachable(FriendlyError):
 
 
 def _ask(host: str, *, sys: System) -> Literal["open", "closed", "unknown"]:
-    """What the shared connection to `host` says of itself; "unknown" when nothing could be
-    learnt, as from an `ssh` that hangs."""
+    """What the shared connection to `host` says of itself."""
+    return _ask_socket(link.socket_path(host), sys=sys)
+
+
+def _ask_socket(socket: Path, *, sys: System) -> Literal["open", "closed", "unknown"]:
+    """What the shared connection behind `socket` says of itself; "unknown" when nothing
+    could be learnt, as from an `ssh` that hangs."""
     if sys.which("ssh") is None:
         return "unknown"
     try:
         result = sys.run(
-            link.control_argv(host, "check"),
+            link.socket_argv(socket, "check"),
             check=False,
             timeout=_CONTROL_TIMEOUT,
             log=False,
@@ -186,25 +191,57 @@ def close_link(host: str, *, sys: System) -> bool:
     """Close the shared connection to `host`; was one open? Raises when it stays open, or
     will not say."""
     socket = link.socket_path(host)
-    state = _ask(host, sys=sys)
-    if state == "closed" or (state == "unknown" and not socket.exists()):
-        socket.unlink(missing_ok=True)
-        return False
-    # Whether this worked is asked below, so a failure here decides nothing.
-    with contextlib.suppress(FriendlyError):
-        sys.run(link.control_argv(host, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False)
-    # `ssh` answers before it has gone, and removes the socket file as it goes: a link
-    # reopened at the same path too soon would lose its new one.
-    health.wait_until(lambda: not socket.exists(), _CLOSE_SECONDS, sys=sys)
-    if _ask(host, sys=sys) != "closed":
+    ended = _close(socket, sys=sys)
+    if ended == "stuck":
         raise FriendlyError(
             f"The SSH link to {host} would not close.",
             f"Stop it yourself: `ssh -S {socket} -O exit {link.UNDIALABLE}`, "
             f"or end the `ssh` process that holds {socket}.",
         )
+    if ended == "closed":
+        get_logger().info("link.close", host=host)
+    return ended == "closed"
+
+
+def _close(socket: Path, *, sys: System) -> Literal["closed", "gone", "stuck"]:
+    """End the shared connection behind `socket`; "gone" when there was none. The file is
+    removed only once the connection definitely has ended."""
+    state = _ask_socket(socket, sys=sys)
+    if state == "closed" or (state == "unknown" and not socket.exists()):
+        socket.unlink(missing_ok=True)
+        return "gone"
+    # Whether this worked is asked below, so a failure here decides nothing.
+    with contextlib.suppress(FriendlyError):
+        sys.run(link.socket_argv(socket, "exit"), check=False, timeout=_CONTROL_TIMEOUT, log=False)
+    # `ssh` answers before it has gone, and removes the socket file as it goes: a link
+    # reopened at the same path too soon would lose its new one.
+    health.wait_until(lambda: not socket.exists(), _CLOSE_SECONDS, sys=sys)
+    if _ask_socket(socket, sys=sys) != "closed":
+        return "stuck"
     socket.unlink(missing_ok=True)
-    get_logger().info("link.close", host=host)
-    return True
+    return "closed"
+
+
+def close_strays(*, keep: str = "", sys: System) -> int:
+    """Close every link but the one to `keep`; how many were open. A config edited by hand
+    or deleted leaves a link no config names, which holds the port a new one needs.
+
+    Never raises for a link that will not close: the command has its own outcome."""
+    kept = link.socket_path(keep) if keep else None
+    closed = 0
+    for socket in link.open_sockets():
+        if socket == kept:
+            continue
+        try:
+            ended = _close(socket, sys=sys)
+        except OSError:
+            ended = "stuck"
+        if ended == "stuck":
+            get_logger().warning("link.close_failed", socket=socket.name)
+        elif ended == "closed":
+            get_logger().info("link.close", socket=socket.name)
+            closed += 1
+    return closed
 
 
 @contextlib.contextmanager

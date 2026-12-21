@@ -105,6 +105,12 @@ def test_the_reuse_calls_word_for_word() -> None:
     end = ["--", "lepika-link.invalid"]
     assert link.control_argv("gpu-box", "check") == [*reuse, "-O", "check", *end]
     assert link.control_argv("gpu-box", "exit") == [*reuse, "-O", "exit", *end]
+    # The socket alone is enough: a link nothing names any more has no known host.
+    other = Path("/x/link-0.sock")
+    assert link.socket_argv(other, "exit") == [
+        *["ssh", "-F", "none", "-S", str(other), "-O", "exit"],
+        *end,
+    ]
     assert link.forward_argv("gpu-box", 11436, 11434) == [
         *reuse,
         *["-O", "forward", "-L", "127.0.0.1:11436:127.0.0.1:11434"],

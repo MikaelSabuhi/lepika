@@ -105,18 +105,30 @@ def open_argv(host: str) -> list[str]:
     return ["ssh", "-M", "-S", str(socket_path(host)), "-N", *options, "--", host]
 
 
-def _reuse(host: str, *words: str) -> list[str]:
-    return ["ssh", "-F", "none", "-S", str(socket_path(host)), *words, "--", UNDIALABLE]
+def _reuse(socket: Path, *words: str) -> list[str]:
+    return ["ssh", "-F", "none", "-S", str(socket), *words, "--", UNDIALABLE]
+
+
+def socket_argv(socket: Path, command: Literal["check", "exit"]) -> list[str]:
+    """Ask the shared connection behind `socket` whether it is alive, or close it. The
+    socket is enough: a link no config names any more has no known host."""
+    return _reuse(socket, "-O", command)
 
 
 def control_argv(host: str, command: Literal["check", "exit"]) -> list[str]:
-    """Ask the shared connection whether it is alive, or close it."""
-    return _reuse(host, "-O", command)
+    """`socket_argv` for the shared connection to `host`."""
+    return socket_argv(socket_path(host), command)
+
+
+def open_sockets() -> list[Path]:
+    """Every shared connection's socket file in LePika's home, live or left behind."""
+    return sorted(lepika_home().glob("link-*.sock"))
 
 
 def forward_argv(host: str, local_port: int, remote_port: int) -> list[str]:
     """Add the tunnel to the shared connection, loopback to loopback."""
-    return _reuse(host, "-O", "forward", "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}")
+    tunnel = f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}"
+    return _reuse(socket_path(host), "-O", "forward", "-L", tunnel)
 
 
 def remote_cmd(action: Action, *, ref: str = "", quant: str = "") -> str:
@@ -150,7 +162,7 @@ def remote_argv(host: str, command: str, *, tty: bool) -> list[str]:
     # `-n`: or `ssh` would send the box whatever is waiting on this command's input, such
     # as the rest of the script that runs `lepika`.
     terminal = ["-t"] if tty else ["-n", "-T"]
-    return [*_reuse(host, "-o", "BatchMode=yes", *terminal), command]
+    return [*_reuse(socket_path(host), "-o", "BatchMode=yes", *terminal), command]
 
 
 @dataclass(frozen=True)

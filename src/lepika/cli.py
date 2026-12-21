@@ -447,6 +447,8 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
             hosted.close_link(cfg.engine_host, sys=deps.sys)
         # One left over from an earlier command would answer, and the box not be asked.
         hosted.close_link(host, sys=deps.sys)
+    # Nor may one no config names any more keep that port.
+    hosted.close_strays(keep=host, sys=deps.sys)
     # Outside the block below: a link it opened, it closes itself when it fails.
     box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
     if box is None and not cfg.model:
@@ -511,6 +513,7 @@ def connect(
             deps.ui.say("[green]✓ Using the local engine again[/green] — OpenWebUI restarted.")
         else:
             deps.ui.say("[green]✓ Using the local engine again.[/green] Run `lepika up`.")
+        hosted.close_strays(keep=cfg.engine_host, sys=deps.sys)
         if cfg.engine_host:
             # Last, as it may raise: the switch is done and said by then.
             hosted.close_link(cfg.engine_host, sys=deps.sys)
@@ -549,6 +552,7 @@ def connect(
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)} — OpenWebUI restarted.")
     else:
         deps.ui.say(f"[green]✓ Connected to[/green] {escape(url)}. Run `lepika up`.")
+    hosted.close_strays(keep=cfg.engine_host, sys=deps.sys)
     if cfg.engine_host:
         hosted.close_link(cfg.engine_host, sys=deps.sys)
 

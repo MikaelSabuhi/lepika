@@ -40,6 +40,7 @@ SRC = Path(privacy.__file__).parent
         (["brew", "install", "ollama"], "brew"),
         (["docker-compose", "up", "-d"], "docker"),
         (["/usr/local/bin/docker-compose", "ps"], "docker"),
+        (["ssh", "-N"], "ssh"),
         (["sh", "-c", "curl -fsSL https://ollama.com/install.sh | sh"], "default"),
     ],
 )
@@ -56,6 +57,7 @@ def test_every_named_component_has_a_profile() -> None:
         "brew",
         "docker",
         "winget",
+        "ssh",
         "default",
     }
 
@@ -90,6 +92,14 @@ def test_no_child_inherits_the_engine_key(component: str) -> None:
     env = privacy.base_env(component, {"LEPIKA_ENGINE_KEY": canary, "PATH": "/bin"})
     leaked = "LEPIKA_ENGINE_KEY" in env or canary in env.values()
     assert not leaked, "canary leaked"
+
+
+def test_ssh_gets_no_token() -> None:
+    env = privacy.base_env("ssh", {"HF_TOKEN": "x", "SSH_AUTH_SOCK": "/s"})
+    leaked = "HF_TOKEN" in env
+    assert not leaked, "ssh inherited the shell's Hugging Face token"
+    assert env["SSH_AUTH_SOCK"] == "/s"
+    assert len(env) == 1
 
 
 def test_an_allowlist_profile_starts_from_only_what_it_names() -> None:

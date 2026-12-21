@@ -139,7 +139,7 @@ def _ready(cfg: config.Config, url: str, *, ui: UI) -> None:
         # A chat UI with no model behind it looks broken; say what's missing.
         host = cfg.engine_host
         ui.say(
-            f"No model on {host} yet — run `ssh -t {host} lepika model add`."
+            f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
             if host
             else "No model yet — run `lepika` or `lepika model add`.",
             soft_wrap=True,
@@ -438,9 +438,12 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
         )
     info = deps.machine()
     linked = cfg.engine_host == host
-    if cfg.engine_host and not linked:
-        # Both links would use the same local port. One that stays open stops the switch.
-        hosted.close_link(cfg.engine_host, sys=deps.sys)
+    if not linked:
+        if cfg.engine_host:
+            # Both links would use the same local port. One that stays open stops the switch.
+            hosted.close_link(cfg.engine_host, sys=deps.sys)
+        # One left over from an earlier command would answer, and the box not be asked.
+        hosted.close_link(host, sys=deps.sys)
     # Outside the block below: a link it opened, it closes itself when it fails.
     box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
     new = config.with_hosted_engine(cfg, host)

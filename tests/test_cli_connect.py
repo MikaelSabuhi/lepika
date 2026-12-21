@@ -636,7 +636,10 @@ def test_connect_to_a_box_with_no_model_says_how_to_add_one(browsed: list[str]) 
     config.save(config.Config(model="local:1b"))
     result = _run(SshSystem(), "connect", "gpu-box")
     assert result.exit_code == 0, result.output
-    assert "No model on gpu-box yet — run `ssh -t gpu-box lepika model add`." in result.output
+    assert (
+        "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
+        in result.output
+    )
     assert config.load().model == ""
 
 
@@ -647,6 +650,18 @@ def test_reconnecting_over_a_healthy_link_keeps_the_model(browsed: list[str]) ->
     sys.link_up("gpu-box")
     assert _run(sys, "connect", "gpu-box").exit_code == 0
     assert config.load().model == "qwen3:14b"
+
+
+def test_a_new_connect_asks_the_box_even_over_a_leftover_link(browsed: list[str]) -> None:
+    """Healthy, but the config names another engine: its refusals and model still count."""
+    config.save(config.Config(model="local:1b"))
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert [cmd[-1] for cmd in sys.on_box()] == [link.remote_cmd("status")]
+    assert sys.opened() == ["gpu-box"]
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b")
 
 
 def test_a_box_that_cannot_serve_changes_nothing_here(browsed: list[str]) -> None:

@@ -403,9 +403,9 @@ class SshSystem(FakeSystem):
     open, with its forward, until it is closed, and runs the other machine's `lepika`.
 
     `boxes` is what each host's `lepika status --json` says (`BOX` for one not listed);
-    its `lepika up --engine` brings the engine up, unless the host is in `failing`. The
-    engine answers on `port` while it is up and the link forwards to the port it is on,
-    unless its host is in `silent`.
+    its `lepika up --engine` brings the engine up, unless `up_exits` gives the host another
+    exit code. The engine answers on `port` while it is up and the link forwards to the port
+    it is on, unless its host is in `silent`.
     A link to a host in `stuck` never closes; one to a host in `unreachable` never opens,
     because its `ssh` exits at once. `webui` is whether OpenWebUI answers.
     """
@@ -416,7 +416,7 @@ class SshSystem(FakeSystem):
         silent: Collection[str] = (),
         stuck: Collection[str] = (),
         unreachable: Collection[str] = (),
-        failing: Collection[str] = (),
+        up_exits: Mapping[str, int] | None = None,
         boxes: Mapping[str, link.BoxStatus] | None = None,
         webui: bool = False,
         port: int = 11436,
@@ -427,7 +427,7 @@ class SshSystem(FakeSystem):
         self.silent = silent
         self.stuck = stuck
         self.unreachable = unreachable
-        self.failing = failing
+        self.up_exits = dict(up_exits or {})
         self.boxes = dict(boxes or {})
         self.webui = webui
         self.port = port
@@ -478,8 +478,8 @@ class SshSystem(FakeSystem):
         if host is None:
             return 255
         if cmd[-1] == link.remote_cmd("up"):
-            if host in self.failing:
-                return 1
+            if host in self.up_exits:
+                return self.up_exits[host]
             self.boxes[host] = dataclasses.replace(self.box(host), engine_up=True)
         elif "forward" in cmd:
             target = f":127.0.0.1:{self.box(host).engine_port}"

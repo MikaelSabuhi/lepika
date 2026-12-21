@@ -34,6 +34,7 @@ _ENGINE_SECONDS = 30
 # What a shell exits with for a command it cannot find, and a CLI for a flag it does not know.
 _NOT_FOUND = 127
 _USAGE = 2
+_INTERRUPTED = 130
 _GPU_NAMES = {"nvidia": "NVIDIA", "apple": "Apple"}
 
 
@@ -222,17 +223,29 @@ def closing_on_failure(host: str, *, sys: System) -> Iterator[None]:
         raise
 
 
+def _ask_its_doctor(host: str) -> str:
+    hint = link.on_box(host, "lepika doctor")
+    return f"{hint[0].upper()}{hint[1:]}."
+
+
+def _link_died(host: str, before: int) -> LinkUnreachable:
+    """What a command on the box is when its `ssh` lost the link; `before` is the link
+    log's size when it started."""
+    # Not what that `ssh` printed: it only names the undialable destination.
+    return _unreachable(host, _last_line(before) or "the connection closed")
+
+
 def box_status(host: str, *, sys: System) -> link.BoxStatus:
     """What the LePika on `host` says it has, asked over the open link."""
     before = _log_size()
     no_status = FriendlyError(
         f"LePika on {host} could not report its status.",
-        f"Run `ssh {host} lepika doctor` to see why.",
+        _ask_its_doctor(host),
     )
     other_version = FriendlyError(
         f"LePika on {host} is too old or too new for this one.",
-        f"Upgrade it there (`ssh {host} uv tool upgrade lepika`) or here "
-        "(`uv tool upgrade lepika`).",
+        f"Upgrade it there ({link.on_box(host, 'uv tool upgrade lepika')}) "
+        "or here (`uv tool upgrade lepika`).",
     )
     argv = link.remote_argv(host, link.remote_cmd("status"), tty=False)
     try:
@@ -242,11 +255,11 @@ def box_status(host: str, *, sys: System) -> link.BoxStatus:
     except UnicodeDecodeError as exc:
         raise other_version from exc
     if result.returncode == _NO_LINK:
-        # Not what this `ssh` printed: that only names the undialable destination.
-        raise _unreachable(host, _last_line(before) or "the connection closed")
+        raise _link_died(host, before)
     if result.returncode == _NOT_FOUND:
         raise FriendlyError(
-            f"LePika isn't installed on {host}.", "Install it there: `uv tool install lepika`."
+            f"LePika isn't installed on {host}.",
+            f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
         )
     if result.returncode == _USAGE:
         raise other_version
@@ -271,7 +284,7 @@ def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
     if not (box.configured and box.engine_installed):
         raise FriendlyError(
             f"LePika isn't set up on {host} yet.",
-            f"Run `lepika` there once (`ssh -t {host} lepika`).",
+            f"Set it up there: {link.on_box(host, 'lepika')}.",
         )
     if box.engine_kind != "managed":
         raise FriendlyError(
@@ -280,7 +293,7 @@ def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
     if box.engine_api == "openai":
         raise FriendlyError(
             f"{host} serves {box.model} on vLLM, which the link can't carry yet.",
-            f"Pick a GGUF model there: `ssh -t {host} lepika model add`.",
+            f"Pick a GGUF model there: {link.on_box(host, 'lepika model add')}.",
         )
 
 
@@ -288,10 +301,17 @@ def _start_engine(host: str, *, sys: System, ui: UI) -> None:
     """Have the box's own LePika start its engine, its output on the user's terminal."""
     ui.say(f"Starting the engine on {host}…")
     argv = link.remote_argv(host, link.remote_cmd("up"), tty=ui.interactive())
-    if sys.call(argv) != 0:
+    before = _log_size()
+    code = sys.call(argv)
+    if code == _INTERRUPTED:
+        # The user's Ctrl+C, which a pseudo-terminal hands to the box instead of to us.
+        raise KeyboardInterrupt
+    if code == _NO_LINK:
+        raise _link_died(host, before)
+    if code != 0:
         raise FriendlyError(
             f"{host} could not start its engine.",
-            f"See its message above, or run `ssh {host} lepika doctor`.",
+            f"See its message above, or {link.on_box(host, 'lepika doctor')}.",
         )
 
 
@@ -325,7 +345,7 @@ def ensure_link(host: str, local_port: int, *, sys: System, ui: UI) -> link.BoxS
         if not health.wait_until(answering, _ENGINE_SECONDS, sys=sys):
             raise FriendlyError(
                 f"{host}'s engine did not answer within {_ENGINE_SECONDS}s.",
-                f"Run `ssh {host} lepika doctor`.",
+                _ask_its_doctor(host),
             )
     return box
 

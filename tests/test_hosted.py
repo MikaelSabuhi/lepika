@@ -162,7 +162,7 @@ def test_a_silent_engine_is_waited_for_then_named_and_its_link_closed() -> None:
     with pytest.raises(FriendlyError) as err:
         hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert err.value.problem == "gpu-box's engine did not answer within 30s."
-    assert err.value.fix == "Run `ssh gpu-box lepika doctor`."
+    assert err.value.fix == "Log in with `ssh gpu-box`, then run `lepika doctor`."
     assert sys.slept == [1] * 30
     assert sys.open == {}
 
@@ -513,11 +513,12 @@ def test_asking_the_box_is_a_bounded_read_that_logs_nothing() -> None:
 
 _TOO_OLD = (
     "LePika on gpu-box is too old or too new for this one.",
-    "Upgrade it there (`ssh gpu-box uv tool upgrade lepika`) or here (`uv tool upgrade lepika`).",
+    "Upgrade it there (log in with `ssh gpu-box`, then run `uv tool upgrade lepika`) "
+    "or here (`uv tool upgrade lepika`).",
 )
 _NO_STATUS = (
     "LePika on gpu-box could not report its status.",
-    "Run `ssh gpu-box lepika doctor` to see why.",
+    "Log in with `ssh gpu-box`, then run `lepika doctor`.",
 )
 
 
@@ -527,7 +528,10 @@ _NO_STATUS = (
         pytest.param(
             127,
             "",
-            ("LePika isn't installed on gpu-box.", "Install it there: `uv tool install lepika`."),
+            (
+                "LePika isn't installed on gpu-box.",
+                "Install it there: log in with `ssh gpu-box`, then run `uv tool install lepika`.",
+            ),
             id="not-installed",
         ),
         pytest.param(2, "", _TOO_OLD, id="no-such-flag"),
@@ -572,7 +576,7 @@ def test_a_link_that_dies_before_the_box_answers_is_out_of_reach() -> None:
 
 _NOT_SET_UP = (
     "LePika isn't set up on gpu-box yet.",
-    "Run `lepika` there once (`ssh -t gpu-box lepika`).",
+    "Set it up there: log in with `ssh gpu-box`, then run `lepika`.",
 )
 
 
@@ -595,7 +599,7 @@ _NOT_SET_UP = (
             {"mode": "server", "engine_api": "openai", "model": "org/repo"},
             (
                 "gpu-box serves org/repo on vLLM, which the link can't carry yet.",
-                "Pick a GGUF model there: `ssh -t gpu-box lepika model add`.",
+                "Pick a GGUF model there: log in with `ssh gpu-box`, then run `lepika model add`.",
             ),
             id="vllm",
         ),
@@ -632,11 +636,29 @@ def test_the_refusals_have_an_order() -> None:
 
 
 def test_an_engine_the_box_cannot_start_closes_the_link() -> None:
-    sys = SshSystem(boxes={HOST: DOWN}, failing={HOST})
+    sys = SshSystem(boxes={HOST: DOWN}, up_exits={HOST: 1})
     with pytest.raises(FriendlyError) as err:
         hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert err.value.problem == "gpu-box could not start its engine."
-    assert err.value.fix == "See its message above, or run `ssh gpu-box lepika doctor`."
+    assert err.value.fix == (
+        "See its message above, or log in with `ssh gpu-box`, then run `lepika doctor`."
+    )
+    assert sys.open == {}
+
+
+def test_a_link_that_dies_while_the_engine_starts_is_out_of_reach() -> None:
+    sys = SshSystem(boxes={HOST: DOWN}, up_exits={HOST: _FAILED})
+    with pytest.raises(hosted.LinkUnreachable) as err:
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert err.value.problem == "Could not reach gpu-box over SSH: the connection closed"
+    assert sys.open == {}
+
+
+def test_ctrl_c_answered_on_the_box_is_ctrl_c_here() -> None:
+    """With a pseudo-terminal the key press goes there, and comes back as an exit code."""
+    sys = SshSystem(boxes={HOST: DOWN}, up_exits={HOST: 130})
+    with pytest.raises(KeyboardInterrupt):
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert sys.open == {}
 
 

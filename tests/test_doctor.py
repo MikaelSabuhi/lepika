@@ -508,7 +508,8 @@ def test_a_closed_link_is_two_red_rows_that_say_lepika_up(isolated_home: Path) -
     ]
     assert rows["Link to gpu-box open"].hint == "Run `lepika up`"
     assert rows["Engine responding"].hint == (
-        "Run `lepika up` to reopen the link; if it stays down, `ssh gpu-box lepika doctor`"
+        "Run `lepika up` to reopen the link; if it stays down, "
+        "log in with `ssh gpu-box`, then run `lepika doctor`"
     )
     assert sys.opened() == [], "a diagnosis opens nothing"
 

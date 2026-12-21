@@ -372,9 +372,12 @@ LePika starts `ssh` for six things:
 | `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
 
 - **Those two commands are the only ones it runs on the other machine**, always word for
-  word the same. It installs, updates and stops nothing there, exposes nothing to the
-  network, and turns off whatever your SSH config would add for that host: its port
-  forwards, agent and X11 forwarding, a remote or local command.
+  word the same. It installs, updates and stops nothing there, and turns off whatever your
+  SSH config would add for that host: its port forwards, agent and X11 forwarding, a
+  remote or local command.
+- **It puts nothing new on the other machine's network**, with one exception: if that
+  machine is in Server mode and its owner had already shared it with `lepika expose`,
+  starting its engine starts its whole stack, and it is shared again as before.
 - **It never prompts and never loosens SSH's checks.** An unknown or changed host key ends
   in an error unless your own SSH config accepts it, and so does a key whose passphrase no
   agent holds, so log in with `ssh` yourself once first.

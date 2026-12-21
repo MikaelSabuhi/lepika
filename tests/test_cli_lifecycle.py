@@ -456,7 +456,10 @@ def test_up_after_a_reopen_saves_the_boxes_model(hosted_ui: None) -> None:
 
 def test_a_hosted_up_with_no_model_points_at_the_box(hosted_ui: None) -> None:
     result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=SshSystem(), machine=INFO))
-    assert "No model on gpu-box yet — run `ssh -t gpu-box lepika model add`." in result.output
+    assert (
+        "No model on gpu-box yet — log in with `ssh gpu-box`, then run `lepika model add`."
+        in result.output
+    )
 
 
 def test_an_up_that_cannot_use_the_box_closes_the_link(hosted_ui: None) -> None:
@@ -468,12 +471,25 @@ def test_an_up_that_cannot_use_the_box_closes_the_link(hosted_ui: None) -> None:
     assert config.load() == HOSTED
 
 
+def test_up_whose_link_dies_while_the_engine_starts_offers_the_way_back(hosted_ui: None) -> None:
+    sys = SshSystem(
+        boxes={"gpu-box": dataclasses.replace(BOX, engine_up=False)}, up_exits={"gpu-box": 255}
+    )
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "Could not reach gpu-box over SSH: the connection closed"
+    assert result.exception.fix == (
+        "Turn it on and run `lepika up` again, or `lepika connect --local`."
+    )
+    assert sys.open == {}
+
+
 def test_up_with_a_silent_box_says_where_to_look(hosted_ui: None) -> None:
     sys = SshSystem(silent={"gpu-box"})
     result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
     assert isinstance(result.exception, FriendlyError)
     assert result.exception.problem == "gpu-box's engine did not answer within 30s."
-    assert result.exception.fix == "Run `ssh gpu-box lepika doctor`."
+    assert result.exception.fix == "Log in with `ssh gpu-box`, then run `lepika doctor`."
 
 
 def test_down_closes_the_link_and_leaves_the_box_alone(hosted_ui: None) -> None:

@@ -86,13 +86,12 @@ When it opens the link, LePika runs two fixed commands of the box's own LePika:
 `lepika status --json`, to learn what the box has, and, if its engine is down,
 `lepika up --engine`, which starts it (on a Server-mode box, the whole stack, shared on
 the network again if `lepika expose` was on there). It never installs or updates anything
-there. A box without LePika, or not set up yet, is refused
-with the command to run, and so is one that uses another machine's engine or serves a
-full-weight repo on vLLM.
+there. A box without LePika, or not set up yet, is refused with the command to run, and so
+is one that uses another machine's engine or serves a full-weight repo on vLLM.
 
-The box's default model becomes yours. If it has none, add one there:
-`ssh -t gpu-box lepika model add`. The link does not repair itself: after your laptop
-sleeps or the box restarts, run `lepika up`.
+The box's default model becomes yours. If it has none, log in with `ssh gpu-box`, then run
+`lepika model add`. The link does not repair itself: after your laptop sleeps or the box
+restarts, run `lepika up`.
 
 On a box with no screen, `lepika up --engine` starts just the engine: no browser, no
 questions, and in Express mode no chat UI. In Server mode the engine is part of the stack,

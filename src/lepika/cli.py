@@ -141,10 +141,52 @@ def _ready(cfg: config.Config, url: str, *, ui: UI) -> None:
     _open_browser(url)
 
 
+def _engine_program(deps: Deps, cfg: config.Config) -> str | None:
+    """The program this machine's engine runs on in `cfg`'s mode; None: not installed."""
+    if cfg.mode == "server":
+        return deps.sys.which("docker")
+    return mlx.ollama_path(sys=deps.sys)
+
+
+def _up_engine(deps: Deps) -> None:
+    """Have this machine's own engine answering, and nothing else: another machine's
+    LePika runs this over SSH, so it installs nothing, pulls no image and asks nothing."""
+    if not config.config_path().exists():
+        raise FriendlyError(
+            "LePika isn't set up on this machine yet.",
+            "Run `lepika` here once.",
+        )
+    cfg = config.load()
+    if serving.engine_kind(cfg) != "managed":
+        raise FriendlyError(
+            "This machine uses another machine's engine.",
+            "Run `lepika connect --local` here first.",
+        )
+    # The program first: asking Docker about images needs it.
+    if _engine_program(deps, cfg) is None or (
+        cfg.mode == "server" and not server.images_present(cfg, sys=deps.sys)
+    ):
+        raise FriendlyError(
+            "The engine isn't installed on this machine yet.",
+            "Run `lepika` here once.",
+        )
+    deps.backends(cfg).ensure_engine(deps.machine(), cfg)
+    deps.ui.say("[green]✓ Engine is up.[/green]")
+
+
 @app.command()
-def up(ctx: typer.Context) -> None:
+def up(
+    ctx: typer.Context,
+    engine_only: bool = typer.Option(
+        False,
+        "--engine",
+        help="Start only the engine, and never install it (Server mode: the whole stack).",
+    ),
+) -> None:
     """Start the local AI stack and open the browser."""
     deps = _deps(ctx)
+    if engine_only:
+        return _up_engine(deps)
     info = deps.machine()
     cfg = config.load()
     deps.ui.say(detect.plan_sentence(info, cfg.mode, engine=serving.engine_label(cfg)))
@@ -179,9 +221,6 @@ def _port(url: str) -> int:
 def _box_status(deps: Deps, cfg: config.Config, *, engine_up: bool) -> link.BoxStatus:
     """What another machine's LePika asks this one over SSH. Only looks things up."""
     vllm = serving.vllm_active(cfg)
-    engine_program = (
-        deps.sys.which("docker") if cfg.mode == "server" else mlx.ollama_path(sys=deps.sys)
-    )
     try:
         gpu: str = deps.machine().gpu
     except FriendlyError:
@@ -194,7 +233,7 @@ def _box_status(deps: Deps, cfg: config.Config, *, engine_up: bool) -> link.BoxS
         engine_kind=serving.engine_kind(cfg),
         engine_api="openai" if vllm else "ollama",
         engine_port=_port(server.VLLM_URL if vllm else cfg.engine_url),
-        engine_installed=engine_program is not None,
+        engine_installed=_engine_program(deps, cfg) is not None,
         engine_up=engine_up,
         model=cfg.model,
         gpu=gpu,

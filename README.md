@@ -84,7 +84,7 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | Command | What it does |
 | --- | --- |
 | `lepika` | The setup wizard: detect → pick a model → install → chat |
-| `lepika up` / `lepika down` | Start / stop the local AI stack |
+| `lepika up` / `lepika down` | Start / stop the local AI stack (`up --engine`: only the engine, never installing it) |
 | `lepika status` | Mode, engine, UI, and default model at a glance (`--json`: one line for scripts, without the UI) |
 | `lepika doctor` | Diagnose the setup; every ✗ has a one-line fix |
 | `lepika logs` | Tail LePika's logs (`--lines`, default 50) |

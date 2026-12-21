@@ -8,8 +8,8 @@ from pathlib import Path
 
 import fakes
 import pytest
-from fakes import FakeResponse, FakeSystem, SshSystem, routes
-from typer.testing import CliRunner
+from fakes import FakeResponse, FakeSystem, FakeUI, SshSystem, routes
+from typer.testing import CliRunner, Result
 
 from lepika import cli, config, detect, health, link, ollama, openwebui, paths
 from lepika.errors import FriendlyError
@@ -518,3 +518,121 @@ def test_down_closes_the_link_even_when_the_ui_will_not_stop(
     assert result.exception.problem == "Command timed out after 20s: ps"
     assert link.control_argv("gpu-box", "exit") in sys.ssh()
     assert list(sys.open) == list(stuck)
+
+
+NOT_INSTALLED = ("The engine isn't installed on this machine yet.", "Run `lepika` here once.")
+
+
+def up_engine(sys: FakeSystem) -> Result:
+    """`lepika up --engine` with no terminal, as another machine's LePika may run it."""
+    return runner.invoke(
+        cli.app,
+        ["up", "--engine"],
+        obj=fakes.deps(sys=sys, ui=FakeUI(no_terminal=True), machine=INFO),
+    )
+
+
+def refusal(result: Result) -> tuple[str, str]:
+    assert isinstance(result.exception, FriendlyError), result.output
+    return result.exception.problem, result.exception.fix
+
+
+def assert_untouched(sys: FakeSystem) -> None:
+    """No process of any kind, no request and no log line."""
+    assert sys.ran == sys.called == sys.streamed == sys.spawned == []
+    assert sys.signals == sys.browsed == sys.requested == []
+    assert not (paths.logs_dir() / "lepika.log").exists()
+
+
+@pytest.fixture()
+def no_ui(monkeypatch: pytest.MonkeyPatch, isolated_home: Path) -> None:
+    """A machine where reaching for the chat UI or a browser fails the test."""
+    monkeypatch.setattr(openwebui, "ensure_openwebui", lambda *a, **k: pytest.fail("the UI"))
+    monkeypatch.setattr(cli, "_open_browser", lambda url: pytest.fail("a browser"))
+
+
+def test_up_engine_starts_the_engine_and_nothing_else(no_ui: None) -> None:
+    config.save(config.Config(model="qwen3:8b"))
+    sys = FakeSystem(
+        which={"ollama": "/usr/local/bin/ollama"},
+        urls=routes(
+            {
+                f"{config.DEFAULT_ENGINE_URL}/api/version": [
+                    urllib.error.URLError("refused"),
+                    FakeResponse(b"{}"),
+                ]
+            }
+        ),
+    )
+    result = up_engine(sys)
+    assert result.exit_code == 0, result.output
+    assert result.output == "✓ Engine is up.\n"
+    assert [cmd for cmd, *_ in sys.spawned] == [["ollama", "serve"]]
+    assert sys.ran == sys.called == sys.streamed == sys.signals == []
+
+
+def test_up_engine_leaves_an_engine_that_answers_alone(no_ui: None) -> None:
+    config.save(config.Config())
+    sys = engine_running()
+    result = up_engine(sys)
+    assert result.exit_code == 0, result.output
+    assert result.output == "✓ Engine is up.\n"
+    assert sys.ran == sys.called == sys.streamed == sys.spawned == sys.signals == []
+
+
+def test_up_engine_never_installs_ollama(no_ui: None) -> None:
+    config.save(config.Config())
+    sys = FakeSystem(which={"brew": "/opt/homebrew/bin/brew", "docker": "/usr/bin/docker"})
+    assert refusal(up_engine(sys)) == NOT_INSTALLED
+    assert_untouched(sys)
+
+
+def test_up_engine_on_an_unconfigured_machine(no_ui: None) -> None:
+    sys = engine_running()
+    assert refusal(up_engine(sys)) == (
+        "LePika isn't set up on this machine yet.",
+        "Run `lepika` here once.",
+    )
+    assert_untouched(sys)
+    assert not config.config_path().exists()
+
+
+@pytest.mark.parametrize(
+    "elsewhere",
+    [
+        config.Config(engine_managed=False, engine_url="http://gpu-box:11435"),
+        config.Config(mode="server", engine_managed=False, engine_url="http://gpu-box:11435"),
+        HOSTED,
+    ],
+    ids=["remote", "remote-server", "hosted"],
+)
+def test_up_engine_with_a_remote_engine_is_refused(no_ui: None, elsewhere: config.Config) -> None:
+    config.save(elsewhere)
+    # Nothing is installed either: whose engine it is comes first.
+    sys = SshSystem()
+    assert refusal(up_engine(sys)) == (
+        "This machine uses another machine's engine.",
+        "Run `lepika connect --local` here first.",
+    )
+    assert_untouched(sys)
+
+
+def test_up_engine_passes_on_the_refusal_of_an_address_it_cannot_start_on(no_ui: None) -> None:
+    config.save(config.Config(engine_url="http://gpu-box:11434"))
+    sys = FakeSystem(
+        which={"ollama": "/usr/local/bin/ollama"},
+        urls=routes({"http://gpu-box:11434/api/version": urllib.error.URLError("refused")}),
+    )
+    result = up_engine(sys)
+    assert isinstance(result.exception, FriendlyError)
+    assert "Engine is up" not in result.output
+    assert sys.spawned == []
+
+
+def test_plain_up_is_unchanged(quiet_stack: Counts, isolated_home: Path) -> None:
+    """Without the flag an unconfigured machine is no refusal, and the UI still opens."""
+    result = runner.invoke(cli.app, ["up"], obj=quiet_stack.deps)
+    assert result.exit_code == 0, result.output
+    assert dict(quiet_stack) == {"ensure_ollama": 1, "ensure_openwebui": 1, "browser": 1, "stop": 0}
+    assert "✓ Ready:" in result.output
+    assert "Engine is up" not in result.output

@@ -87,6 +87,13 @@ command there, so start it with `lepika up` on the box (`ssh gpu-box lepika up`)
 serving a full-weight repo on vLLM can't be used this way yet. The link does not repair
 itself: after your laptop sleeps or the box restarts, run `lepika up`.
 
+On a box with no screen, `lepika up --engine` starts just the engine: no chat UI, no
+browser, no questions. It never installs Ollama or pulls a container image; a box that
+lacks them is told to run `lepika` there once. In Server mode the engine is part of the
+stack, so this brings the whole stack in line with its config, chat UI included, as
+`lepika up` does. That can still download what runs inside the containers: a vLLM model's
+weights on its first start, and missing document and voice models.
+
 This laptop has to be in Express mode, and a Windows laptop can't open the link yet; the
 box can run either mode. What LePika asks of `ssh`, exactly, is in the
 [privacy page](privacy.md#over-ssh).

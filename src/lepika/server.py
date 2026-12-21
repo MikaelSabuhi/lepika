@@ -320,15 +320,15 @@ def _image_ids(base: list[str], *, sys: System) -> str:
     return f"{ids.returncode}\n{ids.stdout}"
 
 
-def _missing_images(base: list[str], *, sys: System) -> list[str]:
+def _missing_images(base: list[str], *, sys: System) -> list[str] | None:
     """The images the active profiles use that are not on this machine yet.
 
-    Asked of Docker's local store only, so the answer costs no registry a request. A
-    project compose cannot read names nothing: `up` then fails and says why itself.
+    Asked of Docker's local store only, so the answer costs no registry a request. None
+    for a project compose cannot read: `up` then fails and says why itself.
     """
     listed = sys.run([*base, "config", "--images"], check=False, log=False)
     if listed.returncode != 0:
-        return []
+        return None
     missing: list[str] = []
     for image in dict.fromkeys(str(listed.stdout or "").split()):
         found = sys.run(
@@ -337,6 +337,22 @@ def _missing_images(base: list[str], *, sys: System) -> list[str]:
         if found.returncode != 0:
             missing.append(image)
     return missing
+
+
+def images_present(cfg: Config, *, sys: System) -> bool:
+    """Is every image the stack for `cfg` needs on this machine? Pulls and starts nothing.
+
+    False too when compose cannot say: a start fills in .env first, so it could read the
+    project after all, and pull.
+    """
+    if not (stack_dir() / stack_env.ENV_FILE).exists():
+        return False  # every start writes it: this stack never had one
+    # Before the images: with Docker stopped, every one of them would look missing.
+    ensure_docker(sys=sys)
+    # The files the start will use, not those an older LePika left. The GPU overlay
+    # names no image.
+    base = compose_cmd(install_stack(), profiles(cfg), gpu_overlay=False)
+    return _missing_images(base, sys=sys) == []
 
 
 def _services_using(base: list[str], images: list[str], *, sys: System) -> list[str]:

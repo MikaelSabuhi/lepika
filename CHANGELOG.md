@@ -15,6 +15,9 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the network. The other machine needs LePika (or Ollama) already running, and no Docker
   or key. `lepika up` reopens the link, `lepika down` and `lepika connect --local` close
   it, and `lepika status` and `lepika doctor` show it. From macOS and Linux.
+- `lepika up --engine` starts only the engine, with no chat UI, browser or questions, and
+  never installs it. In Server mode it starts the whole stack, and refuses rather than
+  pull a missing image.
 
 ### Fixed
 

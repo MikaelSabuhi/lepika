@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import fakes
 import pytest
 from fakes import Backends, FakeBackend, FakeSystem, FakeUI
-from typer.testing import CliRunner
+from typer.testing import CliRunner, Result
 
-from lepika import cli, config, detect, health, models, paths, server
+from lepika import cli, config, detect, health, models, paths, server, stack_env
+from lepika.errors import FriendlyError
 from lepika.server import ServerBackend
 
 runner = CliRunner()
@@ -123,3 +125,104 @@ def test_up_without_docker_says_so_before_probing_docker(
     assert isinstance(result.exception, FriendlyError)
     assert "Express" in result.exception.fix
     assert machine.ran == []
+
+
+WEBUI_IMAGE = "ghcr.io/open-webui/open-webui:main"
+ENGINE_IMAGE = "ollama/ollama:latest"
+
+
+def _set_up_server(**kwargs: Any) -> FakeSystem:
+    """A Server-mode machine an earlier `lepika` set up: a config, the stack's .env, and
+    both images on it. The engine answers once the native-Ollama check is past."""
+    config.save(config.Config(mode="server"))
+    stack_env.write_env(paths.stack_dir() / stack_env.ENV_FILE, {"COMPOSE_PROJECT_NAME": "lepika"})
+    answers: dict[str, Any] = {
+        "http://127.0.0.1:11434/api/version": [OSError("refused"), fakes.FakeResponse(b"{}")],
+        "http://127.0.0.1:3000/health": fakes.FakeResponse(),
+    }
+    kwargs.setdefault("which", {"docker": "/usr/bin/docker"})
+    return FakeSystem(
+        stdout={_compose("config", "--images"): f"{WEBUI_IMAGE}\n{ENGINE_IMAGE}\n"},
+        urls=fakes.routes(answers),
+        **kwargs,
+    )
+
+
+def _compose(*words: str) -> str:
+    base = server.compose_cmd(paths.stack_dir(), ["engine"], gpu_overlay=False)
+    return " ".join([*base, *words])
+
+
+def _up_engine(machine: FakeSystem, monkeypatch: pytest.MonkeyPatch) -> Result:
+    monkeypatch.setattr(cli, "_open_browser", lambda url: pytest.fail("a browser"))
+    face = FakeUI(no_terminal=True)
+    return runner.invoke(
+        cli.app, ["up", "--engine"], obj=fakes.deps(sys=machine, ui=face, machine=DOCKER)
+    )
+
+
+def _assert_not_installed(result: Result, machine: FakeSystem) -> None:
+    """The refusal, with only reads run before it: nothing pulled, started or logged."""
+    assert isinstance(result.exception, FriendlyError), result.output
+    assert result.exception.problem == "The engine isn't installed on this machine yet."
+    assert result.exception.fix == "Run `lepika` here once."
+    assert machine.called == machine.streamed == machine.spawned == machine.requested == []
+    assert not any("pull" in cmd or "up" in cmd for cmd in machine.ran)
+    assert all(kwargs["log"] is False for kwargs in machine.ran_kwargs)
+
+
+def test_up_engine_reconciles_the_stack_without_pulling(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine = _set_up_server()
+    result = _up_engine(machine, monkeypatch)
+    assert result.exit_code == 0, result.output
+    assert result.output == "✓ Engine is up.\n"
+    assert [" ".join(cmd) for cmd in machine.called] == [
+        _compose("up", "-d", "--remove-orphans", "--pull", "never")
+    ]
+
+
+@pytest.mark.parametrize("absent", [WEBUI_IMAGE, ENGINE_IMAGE])
+def test_up_engine_refuses_to_pull_images(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch, absent: str
+) -> None:
+    machine = _set_up_server(codes={f"docker image inspect --format {{{{.Id}}}} {absent}": 1})
+    _assert_not_installed(_up_engine(machine, monkeypatch), machine)
+
+
+def test_up_engine_refuses_when_compose_cannot_name_the_images(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The start writes the rest of .env, could then read the project, and would pull."""
+    machine = _set_up_server(codes={_compose("config", "--images"): 1})
+    _assert_not_installed(_up_engine(machine, monkeypatch), machine)
+
+
+def test_up_engine_refuses_a_stack_that_was_never_started(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine = _set_up_server()
+    (paths.stack_dir() / stack_env.ENV_FILE).unlink()
+    _assert_not_installed(_up_engine(machine, monkeypatch), machine)
+    assert machine.ran == []
+
+
+def test_up_engine_without_docker_is_not_installed(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine = _set_up_server(which={"ollama": "/usr/local/bin/ollama"})
+    _assert_not_installed(_up_engine(machine, monkeypatch), machine)
+    assert machine.ran == []
+
+
+def test_up_engine_says_when_docker_is_not_running(
+    isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every image would look missing: the daemon is what `docker image inspect` asks."""
+    machine = _set_up_server(codes={"docker info": 1})
+    result = _up_engine(machine, monkeypatch)
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "Docker is installed but not running."
+    assert machine.ran == [["docker", "info"]]
+    assert machine.called == []

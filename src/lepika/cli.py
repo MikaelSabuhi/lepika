@@ -328,9 +328,7 @@ def connect(
     deps = _deps(ctx)
     cfg = config.load()
     if local:
-        local_cfg = dataclasses.replace(
-            cfg, engine_managed=True, engine_url=config.DEFAULT_ENGINE_URL, engine_key=""
-        )
+        local_cfg = config.with_local_engine(cfg)
 
         def go_local() -> bool:
             log.get_logger().info("engine.connect", url=local_cfg.engine_url, local=True)
@@ -353,7 +351,9 @@ def connect(
             "Give the whole address, e.g. `lepika connect http://gpu-box:11435`.",
         )
     key = _engine_key(url, key, deps)
-    remote = dataclasses.replace(cfg, engine_managed=False, engine_url=url, engine_key=key)
+    remote = dataclasses.replace(
+        cfg, engine_managed=False, engine_url=url, engine_key=key, engine_host=""
+    )
     # Saved once the running stack uses it: a switch that fails must not leave the
     # config naming an engine nothing here is connected to.
     restarted = config.save_after(

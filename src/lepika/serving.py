@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from lepika import models
 from lepika.config import Config
 from lepika.detect import Machine
@@ -45,12 +47,27 @@ def vllm_active(cfg: Config) -> bool:
     return cfg.mode == "server" and cfg.engine_managed and models.uses_vllm(cfg.model)
 
 
+def engine_kind(cfg: Config) -> Literal["managed", "hosted", "remote"]:
+    """Whose engine this is: LePika's own on this machine, one reached over SSH, or one
+    known only by its URL."""
+    if cfg.engine_managed:
+        return "managed"
+    return "hosted" if cfg.engine_host else "remote"
+
+
 def engine_label(cfg: Config) -> str:
     """What to call the engine in a sentence: the model picks it (rule 10).
 
     A remote engine is nameless on purpose — `lepika connect` never asks what runs
-    over there, so calling it "Ollama" would be a guess printed as a fact.
+    over there, so calling it "Ollama" would be a guess printed as a fact. A hosted one
+    is named after its machine.
     """
     if vllm_active(cfg):
         return "vLLM"
-    return "Ollama" if cfg.engine_managed else "a remote engine"
+    match engine_kind(cfg):
+        case "managed":
+            return "Ollama"
+        case "hosted":
+            return f"the engine on {cfg.engine_host}"
+        case "remote":
+            return "a remote engine"

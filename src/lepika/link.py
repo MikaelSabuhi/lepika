@@ -28,10 +28,11 @@ Action = Literal["status", "up", "model-add", "model-list", "model-rm"]
 # A host never starts with "-", so `ssh` cannot read one as an option.
 _USER_HOST = r"([A-Za-z0-9_][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*"
 # A port only with the ssh:// prefix: `ssh` reads a bare `host:22` as a host name.
-_SSH_TARGET = re.compile(rf"{_USER_HOST}|ssh://{_USER_HOST}(:[0-9]{{1,5}})?")
+_SSH_TARGET = re.compile(rf"{_USER_HOST}|ssh://{_USER_HOST}(:(?P<port>[0-9]{{1,5}}))?")
 
-# Nothing in here means anything to a shell, so a remote command needs no quoting.
-_REMOTE_WORD = re.compile(r"[A-Za-z0-9._:/@=+-]*")
+# Empty, or one word that sh, bash, zsh, fish and csh all pass on as it is, so a remote
+# command needs no quoting. Not with "=" first: zsh expands `=ls` to the path of `ls`.
+_REMOTE_WORD = re.compile(r"([A-Za-z0-9._:/@+-][A-Za-z0-9._:/@=+-]*)?")
 # A non-interactive session often lacks the folders `lepika` is installed in. `env` sets
 # the PATH whichever shell the box logs in with.
 _REMOTE_LEPIKA = 'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" lepika'
@@ -52,11 +53,19 @@ _OPEN_OPTIONS = (
 )
 
 
+def _is_port(number: int) -> bool:
+    return 1 <= number <= 65535
+
+
 def target_kind(target: str) -> Literal["url", "ssh", "other"]:
     """What `lepika connect <target>` was given: an engine's URL, an SSH host or neither."""
     if target.startswith(("http://", "https://")):
         return "url"
-    return "ssh" if _SSH_TARGET.fullmatch(target) else "other"
+    match = _SSH_TARGET.fullmatch(target)
+    if match is None:
+        return "other"
+    port = match["port"]
+    return "ssh" if port is None or _is_port(int(port)) else "other"
 
 
 def socket_path(host: str) -> Path:
@@ -104,6 +113,8 @@ def remote_cmd(action: Action, *, ref: str = "", quant: str = "") -> str:
         case "model-list":
             words = ["model", "list"]
         case "model-rm":
+            if not ref:
+                raise ValueError("model-rm needs a ref")
             words = ["model", "rm", "--", ref]
     return " ".join([_REMOTE_LEPIKA, *words])
 
@@ -165,6 +176,15 @@ def _typed(value: object, kind: type[_T], name: str) -> _T:
     raise StatusUnreadable(f"{name} is missing or not a {kind.__name__}")
 
 
+def _text(value: object, name: str) -> str:
+    # Another machine wrote it, and it is printed on this terminal and saved: an escape
+    # sequence or a line break must not get that far.
+    text = _typed(value, str, name)
+    if not text.isprintable():
+        raise StatusUnreadable(f"{name} has a control character")
+    return text
+
+
 def parse_status(text: str) -> BoxStatus:
     """Read a status line: the last non-empty line, since a login banner may come first.
     Unknown keys are ignored; anything else unexpected raises StatusUnreadable."""
@@ -179,17 +199,17 @@ def parse_status(text: str) -> BoxStatus:
         raise StatusUnreadable("another schema")
     engine = _typed(data.get("engine"), dict, "engine")
     port = _typed(engine.get("port"), int, "engine.port")
-    if not 1 <= port <= 65535:
+    if not _is_port(port):
         raise StatusUnreadable("engine.port is out of range")
     return BoxStatus(
-        lepika=_typed(data.get("lepika"), str, "lepika"),
-        mode=_typed(data.get("mode"), str, "mode"),
+        lepika=_text(data.get("lepika"), "lepika"),
+        mode=_text(data.get("mode"), "mode"),
         configured=_typed(data.get("configured"), bool, "configured"),
-        engine_kind=_typed(engine.get("kind"), str, "engine.kind"),
-        engine_api=_typed(engine.get("api"), str, "engine.api"),
+        engine_kind=_text(engine.get("kind"), "engine.kind"),
+        engine_api=_text(engine.get("api"), "engine.api"),
         engine_port=port,
         engine_installed=_typed(engine.get("installed"), bool, "engine.installed"),
         engine_up=_typed(engine.get("up"), bool, "engine.up"),
-        model=_typed(data.get("model"), str, "model"),
-        gpu=_typed(data.get("gpu", ""), str, "gpu"),
+        model=_text(data.get("model"), "model"),
+        gpu=_text(data.get("gpu", ""), "gpu"),
     )

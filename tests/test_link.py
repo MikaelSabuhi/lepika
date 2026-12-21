@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,9 @@ ON_PATH = 'env PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH" le
         ("", "other"),
         ("ailab;id", "other"),
         ("ssh://ailab", "ssh"),
+        ("ssh://ailab:65535", "ssh"),
+        ("ssh://ailab:0", "other"),
+        ("ssh://ailab:99999", "other"),
         ("ssh://-oProxyCommand=x", "other"),
         ("ailab\n", "other"),
     ],
@@ -113,7 +117,8 @@ def test_the_reuse_calls_word_for_word() -> None:
 
 @pytest.mark.parametrize("field", ["ref", "quant"])
 @pytest.mark.parametrize(
-    "bad", ["a b", "a;b", "$(id)", "`id`", "a'b", 'a"b', "a|b", "a&b", "a\nb", "a\\b", "a\n"]
+    "bad",
+    ["a b", "a;b", "$(id)", "`id`", "a'b", 'a"b', "a|b", "a&b", "a\nb", "a\\b", "a\n", "=ls"],
 )
 def test_remote_cmd_refuses_anything_a_shell_would_read(bad: str, field: str) -> None:
     ref, quant = (bad, "") if field == "ref" else ("qwen3:8b", bad)
@@ -144,6 +149,11 @@ def test_remote_cmd_puts_the_ref_after_a_double_dash() -> None:
 )
 def test_remote_cmd_word_for_word(action: link.Action, ref: str, words: str) -> None:
     assert link.remote_cmd(action, ref=ref) == ON_PATH + words
+
+
+def test_removing_a_model_needs_its_name() -> None:
+    with pytest.raises(ValueError, match="needs a ref"):
+        link.remote_cmd("model-rm")
 
 
 STATUS = link.BoxStatus(
@@ -183,12 +193,27 @@ def test_the_status_line_has_the_documented_shape() -> None:
 
 def test_an_unknown_gpu_is_left_out_and_reads_back_empty() -> None:
     status = link.BoxStatus(
-        "0.4.0", "server", False, "remote", "openai", 8000, False, False, "a\nb"
+        "0.4.0", "server", False, "remote", "openai", 8000, False, False, "org/repo"
     )
     line = link.describe(status)
     assert "gpu" not in json.loads(line)
-    assert "\n" not in line
     assert link.parse_status(line) == status
+
+
+@pytest.mark.parametrize("char", ["\n", "\r", "\x1b", "\u2028"], ids=ascii)
+def test_describe_is_one_line_whatever_a_value_holds(char: str) -> None:
+    line = link.describe(dataclasses.replace(STATUS, model=f"a{char}b"))
+    assert line.splitlines() == [line]
+    assert json.loads(line)["model"] == f"a{char}b"
+
+
+@pytest.mark.parametrize("char", ["\n", "\x1b", "\u2028"], ids=ascii)
+@pytest.mark.parametrize("field", ["lepika", "mode", "engine_kind", "engine_api", "model", "gpu"])
+def test_parse_status_refuses_a_control_character(field: str, char: str) -> None:
+    changes: dict[str, Any] = {field: f"a{char}b"}
+    line = link.describe(dataclasses.replace(STATUS, **changes))
+    with pytest.raises(link.StatusUnreadable):
+        link.parse_status(line)
 
 
 def _without_engine() -> str:

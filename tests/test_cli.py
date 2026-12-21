@@ -453,3 +453,8 @@ def test_help_never_mentions_the_context(path: tuple[str, ...]) -> None:
     result = runner.invoke(cli.app, [*path, "--help"], obj=fakes.deps())
     assert result.exit_code == 0, result.output
     assert re.search(r"\b(ctx|CTX)\b", _help_text(result.output)) is None
+
+
+def test_down_help_says_it_closes_the_link() -> None:
+    result = runner.invoke(cli.app, ["down", "--help"], obj=fakes.deps())
+    assert "SSH link" in " ".join(_help_text(result.output).split())

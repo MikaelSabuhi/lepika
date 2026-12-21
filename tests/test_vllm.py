@@ -334,6 +334,8 @@ def test_expose_on_a_vllm_box_prints_an_openai_url_not_a_connect_line(
     assert key in result.output
     assert "http://192.168.1.20:11435/v1" in result.output
     assert "lepika connect http" not in result.output
+    said = " ".join(result.output.split())
+    assert "Where LePika runs that OpenWebUI, this lasts until that OpenWebUI restarts." in said
 
 
 def test_model_add_starts_the_stack_for_the_model_it_is_about_to_pull(

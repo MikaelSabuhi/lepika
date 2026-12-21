@@ -11,7 +11,7 @@ import pytest
 from fakes import Backends, FakeBackend, FakeSystem
 from typer.testing import CliRunner
 
-from lepika import cli, detect, health, models, ollama, openwebui, paths
+from lepika import cli, config, detect, health, models, ollama, openwebui, paths
 from lepika.updates import UpdateStep
 
 runner = CliRunner()
@@ -243,3 +243,22 @@ def test_down_gates_the_signal_on_the_configured_port(monkeypatch: pytest.Monkey
     result = runner.invoke(cli.app, ["down"], obj=fakes.deps(machine=info))
     assert result.exit_code == 0
     assert seen == [3000]
+
+
+@pytest.mark.parametrize("host", ["", "gpu-box"])
+def test_update_says_the_linked_machines_engine_is_not_updated(host: str) -> None:
+    cfg = config.Config()
+    if host:
+        config.save(config.with_hosted_engine(cfg, host))
+    deps = fakes.deps(
+        sys=FakeSystem(urls=fakes.routes(SHIPPED_LIST)),
+        machine=LINUX,
+        backends=Backends(express=FakeBackend()),
+    )
+    result = runner.invoke(cli.app, ["update"], obj=deps)
+    assert result.exit_code == 0, result.output
+    line = (
+        "This does not update the engine on gpu-box. To do that, log in with `ssh gpu-box`, "
+        "then run `lepika update`."
+    )
+    assert (line in result.output) == bool(host)

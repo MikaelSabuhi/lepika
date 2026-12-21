@@ -1123,6 +1123,7 @@ def _update_ollama(
         an installer stopped."""
         nonlocal released
         if ours_and_up:
+            _check_startable(cfg.engine_url)  # before the stop, as in `ensure_ollama`
             released = stop_ollama(
                 info.os, cfg.engine_url, key=cfg.engine_key, rerun="lepika update", sys=sys
             )
@@ -1171,6 +1172,7 @@ def _update_ollama(
         else:
             now = running()
             if now and after and now != after:
+                _check_startable(cfg.engine_url)  # before the stop, as in `ensure_ollama`
                 # The old binary keeps serving until its process is replaced.
                 log.get_logger().info("engine.restart", reason="update", running=now, wanted=after)
                 # Started again only once the stop is confirmed: a refused stop leaves

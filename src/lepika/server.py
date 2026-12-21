@@ -626,13 +626,11 @@ class ServerBackend:
             # vLLM, so the hook needs no answering engine.
             if after_engine is not None:
                 after_engine()
-            # The first start downloads the full weights — tens of GB. A silent wait
-            # that long is indistinguishable from a hang, so say what is happening.
-            self.ui.say(
-                "vLLM is loading the model — the first time this downloads the full "
-                "weights; watch with `lepika logs`."
-            )
             offline = values["LEPIKA_VLLM_OFFLINE"] == "1"
+            # A silent wait this long is indistinguishable from a hang, so say what is
+            # happening. Offline it only loads; online it may download tens of GB first.
+            first = "" if offline else " — the first time this downloads the full weights"
+            self.ui.say(f"vLLM is loading the model{first}; watch with `lepika logs`.")
             self._wait_for_vllm(base, offline=offline)
             # Answering means the weights are in the volume: from here on it runs offline.
             config.record_vllm_cached(cfg.model)

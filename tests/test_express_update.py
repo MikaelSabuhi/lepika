@@ -860,3 +860,36 @@ def test_update_on_macos_and_windows_never_probes(restarts: list[str]) -> None:
         machine = _machine({"ollama --version": _version("0.34.0")})
         _update(_info(os_name), machine, engine=_serving("0.34.0"))
         assert machine.head_requests == []
+
+
+_NOT_LOOPBACK = "http://0.0.0.0:11434"
+
+
+def test_update_does_not_stop_an_engine_it_could_not_start_again(
+    restarts: list[str], isolated_home: Path
+) -> None:
+    _pid_file()
+    machine = _linux_run(0, 0, ["0.33.2", "0.34.0"])
+    machine.stdout["ps -p 4242"] = "ollama\n"
+    machine.urls = routes({f"{_NOT_LOOPBACK}/api/version": _serving("0.33.2")})
+    with pytest.raises(FriendlyError, match="must be a loopback address with a port"):
+        _update(_info("linux"), machine, cfg=config.Config(engine_url=_NOT_LOOPBACK))
+    assert restarts == []
+
+
+def test_a_windows_update_does_not_stop_an_engine_it_could_not_start_again(
+    restarts: list[str], isolated_home: Path
+) -> None:
+    _pid_file()
+    exe = paths.ollama_dir() / "ollama.exe"
+    exe.parent.mkdir(parents=True)
+    exe.write_bytes(b"MZ old")
+    machine = _windows_update(exe, [])
+    others = machine.urls
+    machine.urls = lambda r: (
+        _serving("0.34.0") if r.full_url.startswith(_NOT_LOOPBACK) else others(r)
+    )
+    with pytest.raises(FriendlyError, match="must be a loopback address with a port"):
+        _update(_WINDOWS, machine, cfg=config.Config(engine_url=_NOT_LOOPBACK))
+    assert restarts == []
+    assert exe.read_bytes() == b"MZ old"

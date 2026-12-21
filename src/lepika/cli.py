@@ -215,7 +215,8 @@ def up(
 
 @app.command()
 def down(ctx: typer.Context) -> None:
-    """Stop the stack (Express: OpenWebUI only; Server: every container, models kept)."""
+    """Stop the stack (Express: OpenWebUI, and the SSH link if there is one; Server: every
+    container, models kept)."""
     deps = _deps(ctx)
     cfg = config.load()
     if deps.backends(cfg).stop(deps.machine(), cfg):
@@ -357,6 +358,12 @@ def update(ctx: typer.Context) -> None:
         suffix = f" ({detail})" if detail else ""
         verb = "upgraded" if step.outcome == "upgraded" else "up to date"
         deps.ui.say(f"[green]✓ {step.component}: {verb}{suffix}[/green]")
+    if cfg.engine_host:
+        there = link.on_box(cfg.engine_host, "lepika update")
+        deps.ui.say(
+            f"This does not update the engine on {cfg.engine_host}. To do that, {there}.",
+            soft_wrap=True,
+        )
 
 
 def _checked_key(key: str, from_env: bool = False) -> str:
@@ -671,7 +678,8 @@ def expose(
         deps.ui.say(
             "On another machine, add that URL with the key as an OpenAI connection in "
             "OpenWebUI (Admin → Settings → Connections); `lepika connect` is for "
-            "Ollama engines."
+            "Ollama engines. Where LePika runs that OpenWebUI, this lasts until that "
+            "OpenWebUI restarts."
         )
         deps.ui.say(_PASTE_KEY + key, markup=False, soft_wrap=True)
         if rotate:

@@ -774,6 +774,19 @@ def test_vllm_runs_the_hook_once_compose_up_succeeded_before_its_long_wait(
     assert said.index("hook") < loading
 
 
+@pytest.mark.parametrize("cached", ["org/repo", ""], ids=["cached", "first-time"])
+def test_vllm_speaks_of_a_download_only_when_there_can_be_one(
+    isolated_home: Path, capsys: pytest.CaptureFixture[str], cached: str
+) -> None:
+    cfg = config.Config(mode="server", model="org/repo", vllm_cached_model=cached)
+    machine = _vllm_box()
+    machine.stdout["docker volume ls"] = server._VLLM_VOLUME
+    ServerBackend(sys=machine, ui=FakeUI()).start(LINUX_NVIDIA, cfg)
+    said = " ".join(capsys.readouterr().out.split())
+    assert "vLLM is loading the model" in said and "watch with `lepika logs`." in said
+    assert ("downloads the full weights" in said) == (not cached)
+
+
 def test_a_vllm_readiness_timeout_comes_after_the_hook(isolated_home: Path) -> None:
     hooked: list[str] = []
     machine = _vllm_box(vllm=OSError("connection refused"))

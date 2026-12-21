@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import importlib.metadata
 import json
 import urllib.error
@@ -11,6 +12,7 @@ from fakes import FakeResponse, FakeSystem, routes
 from typer.testing import CliRunner
 
 from lepika import cli, config, detect, health, link, ollama, openwebui, paths
+from lepika.errors import FriendlyError
 
 runner = CliRunner()
 
@@ -227,21 +229,48 @@ def test_status_json_reports_vllm_as_openai_on_8000(isolated_home: Path, docker:
 
 
 @pytest.mark.parametrize(
-    ("url", "port"),
+    ("url", "port", "up"),
     [
-        ("http://gpu-box:11500", 11500),
-        ("http://gpu-box", 11434),
-        ("http://gpu-box:0", 11434),
-        ("http://gpu-box:port", 11434),
+        ("http://gpu-box:11500", 11500, True),
+        ("http://gpu-box", 11434, True),
+        ("http://gpu-box:0", 11434, False),
+        ("http://gpu-box:port", 11434, False),
+        ("http://[::1", 11434, False),
     ],
 )
 def test_status_json_reports_the_port_of_the_engine_url(
-    isolated_home: Path, url: str, port: int
+    isolated_home: Path, url: str, port: int, up: bool
 ) -> None:
     config.save(config.Config(engine_managed=False, engine_url=url))
-    machine = FakeSystem(urls=routes({f"{url}/api/version": FakeResponse()}))
-    status = link.parse_status(status_json(machine))
-    assert (status.engine_kind, status.engine_port) == ("remote", port)
+    answer = FakeResponse() if up else urllib.error.URLError("refused")
+    out = status_json(FakeSystem(urls=routes({f"{url}/api/version": answer})))
+    assert len(out.splitlines()) == 1
+    status = link.parse_status(out)
+    assert (status.engine_kind, status.engine_port, status.engine_up) == ("remote", port, up)
+
+
+def test_status_shows_its_table_for_an_engine_url_that_cannot_be_parsed(
+    monkeypatch: pytest.MonkeyPatch, isolated_home: Path
+) -> None:
+    monkeypatch.setattr(health, "webui_up", lambda port, **k: True)
+    config.save(config.Config(engine_managed=False, engine_url="http://[::1"))
+    result = runner.invoke(cli.app, ["status"], obj=fakes.deps())
+    assert result.exit_code == 0, result.output
+    assert "http://[::1" in result.output
+    assert "down" in result.output
+
+
+def test_status_json_leaves_the_gpu_out_when_the_machine_cannot_be_read(
+    isolated_home: Path,
+) -> None:
+    def unreadable() -> detect.Machine:
+        raise FriendlyError("Could not detect system memory.", "Re-run the command.")
+
+    deps = dataclasses.replace(fakes.deps(sys=engine_running()), machine=unreadable)
+    result = runner.invoke(cli.app, ["status", "--json"], obj=deps)
+    assert result.exit_code == 0, result.output
+    assert "gpu" not in json.loads(result.stdout)
+    assert link.parse_status(result.stdout).engine_up
 
 
 def test_status_json_never_prints_a_secret(isolated_home: Path) -> None:

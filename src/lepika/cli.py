@@ -180,6 +180,11 @@ def _box_status(deps: Deps, cfg: config.Config, *, engine_up: bool) -> link.BoxS
     engine_program = (
         deps.sys.which("docker") if cfg.mode == "server" else mlx.ollama_path(sys=deps.sys)
     )
+    try:
+        gpu: str = deps.machine().gpu
+    except FriendlyError:
+        # Optional in the line, so it never costs the rest of it.
+        gpu = ""
     return link.BoxStatus(
         lepika=importlib.metadata.version("lepika"),
         mode=cfg.mode,
@@ -190,7 +195,7 @@ def _box_status(deps: Deps, cfg: config.Config, *, engine_up: bool) -> link.BoxS
         engine_installed=engine_program is not None,
         engine_up=engine_up,
         model=cfg.model,
-        gpu=deps.machine().gpu,
+        gpu=gpu,
     )
 
 

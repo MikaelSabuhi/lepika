@@ -68,7 +68,8 @@ The chat UI runs where you are; the models run where the GPU is.
 ### Over SSH
 
 If `ssh gpu-box` logs you in without a password prompt (a key or an agent), one command
-on your Mac or Linux laptop is all it takes, once `lepika` has been set up on the box:
+on your Mac or Linux laptop is all it takes, once `lepika` has been set up on the box
+(a LePika newer than 0.3.0, there as here):
 
 ```sh
 lepika connect gpu-box       # an SSH alias, a host name or user@host; opens the chat
@@ -78,10 +79,12 @@ lepika down                  # stops the UI here and closes the link
 lepika connect --local       # back to this machine
 ```
 
-Nothing new is shared with the network: the box needs no `lepika expose`, no key and no
-Docker, and LePika changes nothing about how its engine listens. Your chats travel
-inside the SSH connection, which ends on your laptop at `127.0.0.1:11436`. If another
-program has that port, set `link_port` in `~/.lepika/config.toml` and connect again.
+Nothing new is shared with the network, with one exception: a Server-mode box that was
+already shared with `lepika expose` is shared again when its stack starts. The box needs
+no `lepika expose`, no key and no Docker, and the link changes nothing about how its
+engine listens. Your chats travel inside the SSH connection, which ends on your laptop
+at `127.0.0.1:11436`. If another program has that port, set `link_port` in
+`~/.lepika/config.toml` and connect again.
 
 LePika runs three fixed commands of the box's own LePika, and nothing else there:
 
@@ -91,13 +94,16 @@ LePika runs three fixed commands of the box's own LePika, and nothing else there
   link and no model is known yet.
 - `lepika up --engine`, if its engine is down, which starts it (on a Server-mode box, the
   whole stack, shared on the network again if `lepika expose` was on there).
-- `lepika model add`, `list` or `rm`, when you run that command on the laptop. Adding a
-  model downloads it on the box, with what that model needs to run, as it would at the
-  box's own keyboard ([model guide](models.md#on-a-machine-you-linked-over-ssh)).
+- `lepika model add`, `list` or `rm`, when you run that command on the laptop.
+  `lepika model add` does on the box whatever it does at the box's own keyboard: it
+  downloads the model and what that needs to run, and on a Server-mode box it also
+  brings the stack up to date ([model
+  guide](models.md#on-a-machine-you-linked-over-ssh)).
 
-It installs and updates nothing else there. A box without LePika, or not set up yet, is
-refused with the command to run, and so is one that uses another machine's engine or
-serves a full-weight repo on vLLM.
+The first two install, download and update nothing there, and `lepika update` on the
+laptop does not update the box's engine: run it on the box for that. A box without
+LePika, or not set up yet, is refused with the command to run, and so is one that uses
+another machine's engine or serves a full-weight repo on vLLM.
 
 The box's default model becomes yours, and a model you add or remove from the laptop
 changes the box's default too. If the box has none, `lepika connect` opens its model
@@ -149,6 +155,6 @@ prints an OpenAI-compatible URL instead of a `connect` line. An OpenAI connectio
 in the admin panel of an OpenWebUI that LePika runs does not survive a restart: every
 start goes back to the one engine LePika set.
 
-LePika never installs or starts anything on an engine it didn't set up — it only
-checks that it answers, and says so plainly when it doesn't. If the chat UI is already
+LePika never installs, starts or stops an engine you reach by URL — it only checks that
+it answers, and says so plainly when it doesn't. If the chat UI is already
 running, `lepika connect` restarts it so the switch takes effect right away.

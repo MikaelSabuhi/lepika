@@ -71,6 +71,9 @@ prerequisites; uv fetches its own Python.
   terminal); a private repo needs `HF_TOKEN`, a token you saved earlier, or the one
   `hf auth login` saved. The token goes only to repos that refuse an anonymous request.
   [Model guide →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/models.md)
+- **Your GPU box from your laptop** — `lepika connect <ssh-host>` opens the chat here with
+  the models of a machine you can SSH to.
+  [How →](https://github.com/MikaelSabuhi/lepika/blob/main/docs/server-mode.md#over-ssh)
 - **Private by default** — Express listens on `127.0.0.1`, full stop. Sharing the
   stack with your network is a Server-mode feature (`lepika expose`).
 - **Two modes** — ⚡ **Express** (default): everything native, no Docker.
@@ -93,7 +96,7 @@ LePika reuses an Ollama you already have instead of installing a second copy.
 | `lepika model import <dir>` | Import safetensors weights already on disk (`--quant` picks the format) |
 | `lepika model list` / `lepika model rm` | List / remove downloaded models |
 | `lepika expose` | Share engine + UI on your network behind a generated key (Server mode); prints the key on its own line |
-| `lepika connect <ssh-host>` | Use the GPU of a machine you can SSH to, where LePika is set up: chat here, models there, its engine started if it is down, `lepika model add` / `list` / `rm` run on it, nothing new on the network (from Mac or Linux) |
+| `lepika connect <ssh-host>` | Use the GPU of a machine you can SSH to, where LePika is set up: chat here, models there, its engine started if it is down, `lepika model add` / `list` / `rm` run on it, nothing new on the network unless that machine was already shared with `lepika expose` (from Mac or Linux) |
 | `lepika connect <url>` | Use an engine another machine shares with `lepika expose`, asking for its key if it has one |
 | `lepika connect --local` | Back to the engine on this machine |
 

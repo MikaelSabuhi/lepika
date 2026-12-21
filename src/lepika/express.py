@@ -147,8 +147,7 @@ class ExpressBackend:
 
         OpenWebUI reads the engine URL and key from its environment once, at startup, so
         a UI that is already up keeps talking to the old engine no matter what the config
-        says — and `lepika up` would not fix it, because a healthy UI is left alone. This
-        is what makes `lepika connect` take effect on a live stack.
+        says. This is what makes `lepika connect` take effect on a live stack.
         """
         if not health.webui_up(cfg.webui_port, sys=self.sys):
             return False

@@ -155,7 +155,8 @@ to), `lepika up` says what to add by hand and starts anyway, and asks again next
 A "no" is remembered, in `ollama_cloud_declined` in `~/.lepika/config.toml`, and that
 Ollama is not asked again (`lepika doctor` says so); to be asked again, delete its
 path from that list. Without a terminal (a script, cron, CI) nothing is asked and
-nothing is changed. An engine you `lepika connect` to is never touched.
+nothing is changed. The `server.json` of an engine you `lepika connect` to is never read
+or changed: turning off its cloud calls is up to its owner.
 
 **The desktop app** (macOS and Windows) also checks ollama.com for updates every
 hour, and that check can't be turned off. The only way to stop it is to quit the app
@@ -361,7 +362,10 @@ SSH. The engine there is under that machine's own settings, as above; when it is
 that machine's own LePika starts it, under its own config and privacy settings.
 
 **`lepika model add` makes the other machine download the model**, and what that model
-needs there (for a full-weight repo, Ollama's MLX engine too). Its own LePika does that,
+needs there (for a full-weight repo, Ollama's MLX engine too). It does whatever that
+command does at that machine's own keyboard: on a Server-mode machine that includes
+bringing its stack up to date, with any missing container image or document and voice
+model downloaded and its OpenWebUI restarted if need be. Its own LePika does that,
 with that machine's network connection, settings and Hugging Face token, so the model's
 host sees that machine's IP address, not this one's. If it has to ask for a token, what
 you type goes through the SSH connection and is saved on that machine only; a token saved
@@ -377,17 +381,20 @@ LePika starts `ssh` for seven things:
 | Then | Add one forward: `127.0.0.1:11436` on this computer (`link_port`) to the engine's port on the other's `127.0.0.1` (normally 11434) |
 | `lepika model add`, `list` or `rm`; also `lepika`, and a `lepika connect` to a machine with no model, which open its model picker when you are at a terminal | Run that `lepika model` command there, on your terminal |
 | Before the connection is used or closed, and on `lepika doctor` | Ask whether the connection is still open |
-| `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
+| `lepika down`, `lepika connect --local` or to anything else, or a link that stopped answering | Close it, and any older one your config no longer names |
 
 - **Those three commands are the only ones it runs on the other machine**, in fixed words.
   Only the model name and `--quant` you typed are added, and a name with anything but
-  letters, digits and `. _ : / @ = + -` is refused before `ssh` starts. Apart from what a
-  model you add needs, it installs, updates and stops nothing there. It turns off whatever
+  letters, digits and `. _ : / @ = + -` is refused before `ssh` starts.
+  `lepika status --json` and `lepika up --engine` install, download and update nothing
+  there; `lepika model add` does what it would at that machine's own keyboard.
+- **LePika drops your SSH config's extras for the connection.** It turns off whatever
   your SSH config would add for that host: its port forwards, agent and X11 forwarding, a
   remote or local command.
 - **It puts nothing new on the other machine's network**, with one exception: if that
   machine is in Server mode and its owner had already shared it with `lepika expose`,
-  starting its engine starts its whole stack, and it is shared again as before.
+  starting its engine or adding a model starts its whole stack, and it is shared again as
+  before.
 - **`ssh` never prompts, and LePika never loosens its checks.** An unknown or changed
   host key ends in an error unless your own SSH config accepts it, and so does a key
   whose passphrase no agent holds, so log in with `ssh` yourself once first.
@@ -402,7 +409,8 @@ LePika starts `ssh` for seven things:
   its own log there.
 - **This end has no key.** While the link is open, any program on this computer can use
   the engine at `127.0.0.1:11436`, as it could a local Ollama.
-- The connection stays open until `lepika down`, and sends a small keep-alive when idle.
+- The connection stays open until `lepika down`, `lepika connect --local` or a
+  `lepika connect` to anything else, and sends a small keep-alive when idle.
 
 ## Your browser
 

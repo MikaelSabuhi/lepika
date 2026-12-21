@@ -247,3 +247,7 @@ def test_api_answer_tells_a_refused_key_from_a_dead_engine(answer: Any, expected
     sys = FakeSystem(urls=routes({"http://x/api/version": answer}))
     assert health.api_answer("http://x", sys=sys) == expected
     assert health.api_up("http://x", sys=sys) is (expected == "up")
+
+
+def test_api_answer_reads_a_url_that_cannot_be_parsed_as_down() -> None:
+    assert health.api_answer("http://[::1", sys=FakeSystem()) == "down"

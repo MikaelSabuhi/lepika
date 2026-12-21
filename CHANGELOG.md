@@ -7,8 +7,14 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
+
 ### Fixed
 
+- `lepika status` reports the engine as down, instead of crashing, when `engine_url` is
+  not a valid URL.
 - The servers LePika starts in the background no longer hold on to the terminal's input.
 - An `engine_url` that an engine LePika starts could never answer on (another host, or no
   port) is refused at once with a fix hint, not after a 30-second wait.

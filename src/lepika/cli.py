@@ -138,12 +138,14 @@ def _ready(cfg: config.Config, url: str, *, ui: UI) -> None:
     if not cfg.model:
         # A chat UI with no model behind it looks broken; say what's missing.
         host = cfg.engine_host
-        ui.say(
-            f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
-            if host
-            else "No model yet — run `lepika` or `lepika model add`.",
-            soft_wrap=True,
-        )
+        if not host:
+            hint = "No model yet — run `lepika` or `lepika model add`."
+        elif ui.interactive():
+            hint = f"No model on {host} yet — run `lepika model add`."
+        else:
+            # Its picker needs a terminal, which there is none of here.
+            hint = f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
+        ui.say(hint, soft_wrap=True)
     _open_browser(url)
 
 
@@ -294,7 +296,8 @@ def status(
             "Exposed",
             f"[yellow]yes[/yellow] — API on port {cfg.api_port}" if cfg.exposed else "no",
         )
-    table.add_row("Model", cfg.model or "[dim]not set[/dim]")
+    # Over SSH, another machine's text.
+    table.add_row("Model", escape(cfg.model) or "[dim]not set[/dim]")
     deps.ui.say(table)
 
 
@@ -448,7 +451,7 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
     box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
     if box is None and not cfg.model:
         # Over a healthy link the box was not asked, and may have been given a model since.
-        box = hosted.box_status(host, sys=deps.sys)
+        box = hosted.usable_box(host, sys=deps.sys)
     new = config.with_hosted_engine(cfg, host)
     if box is not None:
         new = dataclasses.replace(new, model=box.model)

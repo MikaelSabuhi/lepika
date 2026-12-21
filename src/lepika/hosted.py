@@ -236,6 +236,13 @@ def _link_died(host: str, before: int) -> LinkUnreachable:
     return _unreachable(host, _last_line(before) or "the connection closed")
 
 
+def _not_installed(host: str) -> FriendlyError:
+    return FriendlyError(
+        f"LePika isn't installed on {host}.",
+        f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
+    )
+
+
 def box_status(host: str, *, sys: System) -> link.BoxStatus:
     """What the LePika on `host` says it has, asked over the open link."""
     before = _log_size()
@@ -258,10 +265,7 @@ def box_status(host: str, *, sys: System) -> link.BoxStatus:
     if result.returncode == _NO_LINK:
         raise _link_died(host, before)
     if result.returncode == _NOT_FOUND:
-        raise FriendlyError(
-            f"LePika isn't installed on {host}.",
-            f"Install it there: {link.on_box(host, 'uv tool install lepika')}.",
-        )
+        raise _not_installed(host)
     if result.returncode == _USAGE:
         raise other_version
     if result.returncode != 0:
@@ -300,6 +304,13 @@ def _refuse_vllm(host: str, box: link.BoxStatus) -> None:
             f"{host} serves {box.model} on vLLM, which the link can't carry yet.",
             f"Pick a GGUF model there: {link.on_box(host, 'lepika model add')}.",
         )
+
+
+def usable_box(host: str, *, sys: System) -> link.BoxStatus:
+    """`box_status`, refused when it says the link can no longer use that machine's engine."""
+    box = box_status(host, sys=sys)
+    _refuse_unusable(host, box)
+    return box
 
 
 def _call_on_box(host: str, command: str, *, sys: System, ui: UI) -> int:
@@ -393,11 +404,18 @@ def ensure(cfg: Config, *, sys: System, ui: UI) -> link.BoxStatus | None:
     return box
 
 
+def _mirror_after_failure(host: str, *, sys: System) -> None:
+    """Save the default model `host` has now, if it will say: a command can have changed it
+    before it failed. That failure is what the user must see, so one here is dropped."""
+    with contextlib.suppress(FriendlyError, OSError):
+        record_hosted_model(host, box_status(host, sys=sys).model)
+
+
 def run_model(
     cfg: Config, action: link.Action, *, ref: str = "", quant: str = "", sys: System, ui: UI
 ) -> Config:
     """Run one of the box's own model commands on the user's terminal: `cfg` with the
-    default model the box has afterwards, which is saved too.
+    default model the box has afterwards, which is saved too, also when the command fails.
 
     `model-add` with no `ref` opens the box's picker. A command that fails there has said
     why, so it only ends this one, with the same exit code; the link stays open.
@@ -416,8 +434,15 @@ def run_model(
                 "Use a GGUF build: `lepika model add hf.co/<org>/<repo>-GGUF`.",
             )
         ui.say(f"On {host}:")
-        code = _call_on_box(host, command, sys=sys, ui=ui)
+        try:
+            code = _call_on_box(host, command, sys=sys, ui=ui)
+        except KeyboardInterrupt:
+            _mirror_after_failure(host, sys=sys)
+            raise
+        if code == _NOT_FOUND:
+            raise _not_installed(host)
         if code != 0:
+            _mirror_after_failure(host, sys=sys)
             raise SystemExit(code)
         after = box_status(host, sys=sys)
     record_hosted_model(host, after.model)

@@ -406,7 +406,8 @@ class SshSystem(FakeSystem):
     its `lepika up --engine` brings the engine up, unless `up_exits` gives the host another
     exit code. Its `lepika model add` and `model rm` change the default model as the real
     ones do, unless `model_exits` gives the host another exit code; with no ref, `model add`
-    takes what `picks` says the user picks there, or nothing.
+    takes what `picks` says the user picks there, or nothing. A host in `saves_first` has
+    changed its default by the time that exit code comes.
     The engine answers on `port` while it is up and the link forwards to the port it is on,
     unless its host is in `silent`.
     A link to a host in `stuck` never closes; one to a host in `unreachable` never opens,
@@ -422,6 +423,7 @@ class SshSystem(FakeSystem):
         up_exits: Mapping[str, int] | None = None,
         model_exits: Mapping[str, int] | None = None,
         picks: Mapping[str, str] | None = None,
+        saves_first: Collection[str] = (),
         boxes: Mapping[str, link.BoxStatus] | None = None,
         webui: bool = False,
         port: int = 11436,
@@ -435,6 +437,7 @@ class SshSystem(FakeSystem):
         self.up_exits = dict(up_exits or {})
         self.model_exits = dict(model_exits or {})
         self.picks = dict(picks or {})
+        self.saves_first = saves_first
         self.boxes = dict(boxes or {})
         self.webui = webui
         self.port = port
@@ -500,7 +503,7 @@ class SshSystem(FakeSystem):
 
     def _model(self, host: str, command: str) -> int:
         """Run one of `host`'s own model commands."""
-        if host in self.model_exits:
+        if host in self.model_exits and host not in self.saves_first:
             return self.model_exits[host]
         words, _, ref = command.partition(" -- ")
         box = self.box(host)
@@ -511,7 +514,7 @@ class SshSystem(FakeSystem):
             model = ""
         api = "openai" if box.mode == "server" and models.uses_vllm(model) else "ollama"
         self.boxes[host] = dataclasses.replace(box, model=model, engine_api=api)
-        return 0
+        return self.model_exits.get(host, 0)
 
     def _linked(self, cmd: Sequence[str]) -> str | None:
         """The host behind the shared connection `cmd` names, while that is open."""

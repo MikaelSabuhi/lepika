@@ -85,8 +85,10 @@ program has that port, set `link_port` in `~/.lepika/config.toml` and connect ag
 
 LePika runs three fixed commands of the box's own LePika, and nothing else there:
 
-- `lepika status --json`, to learn what the box has, when it opens the link and after a
-  model command.
+- `lepika status --json`, to learn what the box has: when it opens the link, after every
+  model command, before it sends a full-weight repo (a Server-mode box can't take one over
+  the link) unless it has just asked, and when you run `lepika connect` again over an open
+  link and no model is known yet.
 - `lepika up --engine`, if its engine is down, which starts it (on a Server-mode box, the
   whole stack, shared on the network again if `lepika expose` was on there).
 - `lepika model add`, `list` or `rm`, when you run that command on the laptop. Adding a
@@ -99,8 +101,8 @@ serves a full-weight repo on vLLM.
 
 The box's default model becomes yours, and a model you add or remove from the laptop
 changes the box's default too. If the box has none, `lepika connect` opens its model
-picker. The link does not repair itself: after your laptop sleeps or the box
-restarts, run `lepika up`.
+picker; without a terminal (a script) it only says how to add one. The link does not
+repair itself: after your laptop sleeps or the box restarts, run `lepika up`.
 
 On a box with no screen, `lepika up --engine` starts just the engine: no browser, no
 questions, and in Express mode no chat UI. In Server mode the engine is part of the stack,

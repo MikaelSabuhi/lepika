@@ -1051,3 +1051,47 @@ def test_a_box_out_of_reach_leaves_the_running_ui_alone(
     error = _refused(_run(sys, "connect", "gpu-box"))
     assert error.problem.startswith("Could not reach gpu-box over SSH")
     assert error.fix == "Check `ssh gpu-box` works without a password prompt, then run this again."
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        (
+            {"mode": "server", "engine_api": "openai", "model": "org/repo"},
+            "gpu-box serves org/repo on vLLM, which the link can't carry yet.",
+        ),
+        ({"engine_kind": "remote"}, "gpu-box uses another machine's engine."),
+    ],
+    ids=["vllm", "remote"],
+)
+def test_reconnecting_to_a_box_that_can_no_longer_serve_is_refused(
+    browsed: list[str], change: dict[str, Any], problem: str
+) -> None:
+    config.save(HOSTED)
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, **change)})
+    sys.link_up("gpu-box")
+    result = _run(sys, "connect", "gpu-box")
+    assert _refused(result).problem == problem
+    assert "Linked" not in result.output
+    assert config.load() == HOSTED
+    assert list(sys.open) == ["gpu-box"]
+
+
+def test_a_declined_picker_says_to_run_it_from_here(browsed: list[str]) -> None:
+    result = _run(SshSystem(), "connect", "gpu-box")
+    assert result.exit_code == 0, result.output
+    assert "No model on gpu-box yet — run `lepika model add`." in result.output
+    assert browsed == ["http://localhost:3000"]
+
+
+def test_a_refusal_shows_the_boxes_model_name_as_plain_text(
+    browsed: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    box = dataclasses.replace(BOX, mode="server", engine_api="openai", model="[/x][red]org/repo")
+    deps = fakes.deps(sys=SshSystem(boxes={"gpu-box": box}), machine=INFO)
+    monkeypatch.setattr(cli.Deps, "real", lambda: deps)
+    monkeypatch.setattr(sys, "argv", ["lepika", "connect", "gpu-box"])
+    with pytest.raises(SystemExit) as end:
+        cli.run()
+    assert end.value.code == 1
+    assert "gpu-box serves [/x][red]org/repo on vLLM" in capsys.readouterr().err

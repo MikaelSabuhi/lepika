@@ -372,10 +372,10 @@ LePika starts `ssh` for seven things:
 | When | What `ssh` is asked to do |
 | --- | --- |
 | `lepika connect <ssh-host>`, or a later command that needs the engine and finds the link closed (`lepika up`, `lepika`, `lepika model add`, `list` or `rm`) | Open one background connection to the machine. This is the only call that reads your `~/.ssh/config` and the only one that logs in |
-| Right after, before a full-weight repo is added, and after every model command | Run `lepika status --json` there: its LePika version, mode, engine, default model and kind of GPU |
+| Right after; after every model command, failed ones included; before a full-weight repo is sent, unless it was just asked (a Server-mode machine can't take one over the link); and on `lepika connect` over a link already open, when no model is known yet | Run `lepika status --json` there: its LePika version, mode, engine, default model and kind of GPU |
 | Then, only if the engine there is down | Run `lepika up --engine` there, on your terminal |
 | Then | Add one forward: `127.0.0.1:11436` on this computer (`link_port`) to the engine's port on the other's `127.0.0.1` (normally 11434) |
-| `lepika model add`, `list` or `rm`; also `lepika`, and a `lepika connect` to a machine with no model, which open its model picker | Run that `lepika model` command there, on your terminal |
+| `lepika model add`, `list` or `rm`; also `lepika`, and a `lepika connect` to a machine with no model, which open its model picker when you are at a terminal | Run that `lepika model` command there, on your terminal |
 | Before the connection is used or closed, and on `lepika doctor` | Ask whether the connection is still open |
 | `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
 

@@ -845,7 +845,7 @@ def test_a_repo_picked_there_that_moves_the_box_to_vllm_is_said() -> None:
     assert sys.open == {HOST: True}
 
 
-@pytest.mark.parametrize("code", [1, 2, 127])
+@pytest.mark.parametrize("code", [1, 2])
 def test_a_model_command_that_fails_ends_with_its_own_exit_code(
     capsys: pytest.CaptureFixture[str], code: int
 ) -> None:
@@ -881,3 +881,67 @@ def test_nothing_the_box_says_reaches_a_model_command() -> None:
     run_model(sys, "model-rm", "qwen3:8b")
     run_model(sys, "model-add")
     assert not any(odd in word for cmd in sys.ssh() for word in cmd)
+
+
+@pytest.mark.parametrize(
+    ("code", "ends"),
+    [
+        pytest.param(1, SystemExit, id="failed"),
+        pytest.param(130, KeyboardInterrupt, id="ctrl-c"),
+    ],
+)
+def test_a_default_saved_before_a_model_command_failed_is_mirrored(
+    code: int, ends: type[BaseException]
+) -> None:
+    sys = linked(model_exits={HOST: code}, saves_first={HOST})
+    with pytest.raises(ends):
+        run_model(sys, "model-add", "qwen3:8b")
+    assert load() == dataclasses.replace(HOSTED, model="qwen3:8b")
+
+
+def test_ctrl_c_pressed_here_still_mirrors_the_default() -> None:
+    """With no pseudo-terminal the key press ends this side, not only the box's."""
+    add = link.remote_cmd("model-add", ref="qwen3:8b")
+    sys = linked(boxes={HOST: dataclasses.replace(BOX, model="qwen3:14b")})
+    sys.raises = {" ".join(link.remote_argv(HOST, add, tty=False)): KeyboardInterrupt()}
+    with pytest.raises(KeyboardInterrupt):
+        run_model(sys, "model-add", "qwen3:8b", ui=FakeUI(no_terminal=True))
+    assert load().model == "qwen3:14b"
+
+
+@pytest.mark.parametrize(
+    ("code", "ends"),
+    [
+        pytest.param(3, SystemExit, id="failed"),
+        pytest.param(130, KeyboardInterrupt, id="ctrl-c"),
+    ],
+)
+def test_a_status_that_fails_after_a_failure_changes_nothing(
+    capsys: pytest.CaptureFixture[str], code: int, ends: type[BaseException]
+) -> None:
+    sys = linked(model_exits={HOST: code}, saves_first={HOST})
+    sys.raises = {" ".join(status_cmd()): _TIMED_OUT}
+    with pytest.raises(ends) as end:
+        run_model(sys, "model-add", "qwen3:8b")
+    if isinstance(end.value, SystemExit):
+        assert end.value.code == code
+    assert STATUS in commands(sys)
+    assert load() == HOSTED
+    assert capsys.readouterr().out == "On gpu-box:\n"
+
+
+def test_a_link_that_died_is_not_asked_again() -> None:
+    sys = linked(model_exits={HOST: _FAILED})
+    with pytest.raises(FriendlyError):
+        run_model(sys, "model-list")
+    assert STATUS not in commands(sys)
+
+
+def test_a_box_whose_lepika_is_gone_says_so() -> None:
+    sys = linked(model_exits={HOST: 127})
+    with pytest.raises(FriendlyError) as err:
+        run_model(sys, "model-list")
+    assert err.value.problem == "LePika isn't installed on gpu-box."
+    assert err.value.fix == (
+        "Install it there: log in with `ssh gpu-box`, then run `uv tool install lepika`."
+    )

@@ -5,7 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import config, engine, health, hosted, mlx, ollama, ollama_cloud, server, serving
+from lepika import (
+    config,
+    engine,
+    health,
+    hosted,
+    link,
+    mlx,
+    ollama,
+    ollama_cloud,
+    server,
+    serving,
+)
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
 from lepika.system import System
@@ -101,10 +112,8 @@ def _engine_fix(cfg: config.Config) -> str:
         case "managed":
             return "Run `lepika up` to start it; logs: `lepika logs`"
         case "hosted":
-            return (
-                "Run `lepika up` to reopen the link; if it stays down, "
-                f"`ssh {cfg.engine_host} lepika doctor`"
-            )
+            there = link.on_box(cfg.engine_host, "lepika doctor")
+            return f"Run `lepika up` to reopen the link; if it stays down, {there}"
         case "remote":
             # A rotated key and a dead box look identical from here, so name both.
             return (

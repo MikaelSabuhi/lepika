@@ -137,7 +137,13 @@ def _ready(cfg: config.Config, url: str, *, ui: UI) -> None:
     ui.say(f"[green]✓ Ready:[/green] {url}")
     if not cfg.model:
         # A chat UI with no model behind it looks broken; say what's missing.
-        ui.say("No model yet — run `lepika` or `lepika model add`.")
+        host = cfg.engine_host
+        ui.say(
+            f"No model on {host} yet — {link.on_box(host, 'lepika model add')}."
+            if host
+            else "No model yet — run `lepika` or `lepika model add`.",
+            soft_wrap=True,
+        )
     _open_browser(url)
 
 
@@ -200,7 +206,9 @@ def up(
     # so config.toml's context length cannot reach it.
     for note in chosen.notes(info, cfg):
         deps.ui.say(f"[yellow]{escape(note)}[/yellow]")
-    _ready(cfg, chosen.start(info, cfg), ui=deps.ui)
+    url = chosen.start(info, cfg)
+    # Read again: over SSH, the start saves the model the other machine reports.
+    _ready(config.load(), url, ui=deps.ui)
 
 
 @app.command()
@@ -430,10 +438,17 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
         )
     info = deps.machine()
     linked = cfg.engine_host == host
-    if cfg.engine_host and not linked:
-        # Both links would use the same local port. One that stays open stops the switch.
-        hosted.close_link(cfg.engine_host, sys=deps.sys)
+    if not linked:
+        if cfg.engine_host:
+            # Both links would use the same local port. One that stays open stops the switch.
+            hosted.close_link(cfg.engine_host, sys=deps.sys)
+        # One left over from an earlier command would answer, and the box not be asked.
+        hosted.close_link(host, sys=deps.sys)
+    # Outside the block below: a link it opened, it closes itself when it fails.
+    box = hosted.ensure_link(host, cfg.link_port, sys=deps.sys, ui=deps.ui)
     new = config.with_hosted_engine(cfg, host)
+    if box is not None:
+        new = dataclasses.replace(new, model=box.model)
     chosen = deps.backends(new)
 
     def switch() -> str:
@@ -442,11 +457,11 @@ def _connect_host(host: str, cfg: config.Config, deps: Deps) -> None:
 
     # A link must not outlive the config that names its box; one the config named already
     # is not this command's to close.
-    with hosted.closing_on_failure("" if linked else host, sys=deps.sys):
-        if not hosted.ensure_link(host, cfg.link_port, sys=deps.sys):
-            raise hosted.engine_silent(host, f"lepika connect {host}")
-        with _stopping_ui_on_failure(info, new, sys=deps.sys):
-            url = config.save_after(new, switch)
+    with (
+        hosted.closing_on_failure("" if linked else host, sys=deps.sys),
+        _stopping_ui_on_failure(info, new, sys=deps.sys),
+    ):
+        url = config.save_after(new, switch)
     log.get_logger().info("engine.connect", host=host)
     deps.ui.say(
         f"[green]✓ Linked to[/green] {host} through SSH. Nothing new listens on your network."

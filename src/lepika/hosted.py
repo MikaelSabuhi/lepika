@@ -1,4 +1,5 @@
-"""The SSH link to another machine's engine: opened, checked, forwarded through, closed.
+"""The SSH link to another machine's engine: opened, checked, forwarded through, closed,
+and used to ask that machine's own LePika for its status and to start its engine.
 
 `link` words every `ssh` command; this module runs them.
 """
@@ -11,12 +12,15 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Literal
 
+from rich.markup import escape
+
 from lepika import health, link, privacy
 from lepika.config import Config, config_path
 from lepika.errors import FriendlyError
 from lepika.log import get_logger, scrub
 from lepika.paths import logs_dir
 from lepika.system import System
+from lepika.ui import UI
 
 # What `ssh` exits with when nothing answers on the control socket.
 _NO_LINK = 255
@@ -25,6 +29,12 @@ _ANSWER_SECONDS = 5
 _CLOSE_SECONDS = 5
 # A control command only talks to a local socket; one that takes longer is stuck.
 _CONTROL_TIMEOUT = 5.0
+_STATUS_TIMEOUT = 20.0
+_ENGINE_SECONDS = 30
+# What a shell exits with for a command it cannot find, and a CLI for a flag it does not know.
+_NOT_FOUND = 127
+_USAGE = 2
+_GPU_NAMES = {"nvidia": "NVIDIA", "apple": "Apple"}
 
 
 class LinkUnreachable(FriendlyError):
@@ -212,13 +222,83 @@ def closing_on_failure(host: str, *, sys: System) -> Iterator[None]:
         raise
 
 
-def ensure_link(
-    host: str, local_port: int, *, remote_port: int = link.ENGINE_PORT, sys: System
-) -> bool:
-    """Have `host`'s engine answering on this machine's `local_port`.
+def box_status(host: str, *, sys: System) -> link.BoxStatus:
+    """What the LePika on `host` says it has, asked over the open link."""
+    before = _log_size()
+    no_status = FriendlyError(
+        f"LePika on {host} could not report its status.",
+        f"Run `ssh {host} lepika doctor` to see why.",
+    )
+    other_version = FriendlyError(
+        f"LePika on {host} is too old or too new for this one.",
+        f"Upgrade it there (`ssh {host} uv tool upgrade lepika`) or here "
+        "(`uv tool upgrade lepika`).",
+    )
+    argv = link.remote_argv(host, link.remote_cmd("status"), tty=False)
+    try:
+        result = sys.run(argv, check=False, log=False, timeout=_STATUS_TIMEOUT)
+    except FriendlyError as exc:
+        raise no_status from exc
+    except UnicodeDecodeError as exc:
+        raise other_version from exc
+    if result.returncode == _NO_LINK:
+        # Not what this `ssh` printed: that only names the undialable destination.
+        raise _unreachable(host, _last_line(before) or "the connection closed")
+    if result.returncode == _NOT_FOUND:
+        raise FriendlyError(
+            f"LePika isn't installed on {host}.", "Install it there: `uv tool install lepika`."
+        )
+    if result.returncode == _USAGE:
+        raise other_version
+    if result.returncode != 0:
+        raise no_status
+    try:
+        return link.parse_status(result.stdout)
+    except link.StatusUnreadable as exc:
+        raise other_version from exc
 
-    False when the link is up but the engine behind it stays silent: what to say about
-    that is the caller's."""
+
+def _summary(box: link.BoxStatus) -> str:
+    """The box's LePika in a few words; text from another machine, so escaped."""
+    parts = [f"LePika {box.lepika}", box.mode.capitalize()]
+    if box.gpu not in ("", "none"):
+        parts.append(_GPU_NAMES.get(box.gpu, box.gpu))
+    return escape(" · ".join(parts))
+
+
+def _refuse_unusable(host: str, box: link.BoxStatus) -> None:
+    """Refuse a box whose engine the link cannot use, before anything is started there."""
+    if not (box.configured and box.engine_installed):
+        raise FriendlyError(
+            f"LePika isn't set up on {host} yet.",
+            f"Run `lepika` there once (`ssh -t {host} lepika`).",
+        )
+    if box.engine_kind != "managed":
+        raise FriendlyError(
+            f"{host} uses another machine's engine.", "Connect to that machine instead."
+        )
+    if box.engine_api == "openai":
+        raise FriendlyError(
+            f"{host} serves {box.model} on vLLM, which the link can't carry yet.",
+            f"Pick a GGUF model there: `ssh -t {host} lepika model add`.",
+        )
+
+
+def _start_engine(host: str, *, sys: System, ui: UI) -> None:
+    """Have the box's own LePika start its engine, its output on the user's terminal."""
+    ui.say(f"Starting the engine on {host}…")
+    argv = link.remote_argv(host, link.remote_cmd("up"), tty=ui.interactive())
+    if sys.call(argv) != 0:
+        raise FriendlyError(
+            f"{host} could not start its engine.",
+            f"See its message above, or run `ssh {host} lepika doctor`.",
+        )
+
+
+def ensure_link(host: str, local_port: int, *, sys: System, ui: UI) -> link.BoxStatus | None:
+    """Have `host`'s engine answering on this machine's `local_port`, started if need be.
+
+    What the box said it has; None when the link was healthy and the box was not asked."""
     url = f"http://127.0.0.1:{local_port}"
 
     def answering() -> bool:
@@ -226,23 +306,28 @@ def ensure_link(
 
     if answering():
         if link.socket_path(host).exists():
-            return True
+            return None
         raise _port_in_use(host, local_port)
-    if not link_open(host, sys=sys):
-        open_link(host, sys=sys)
-    elif health.wait_until(answering, _ANSWER_SECONDS, sys=sys):
-        return True
-    else:
+    if link_open(host, sys=sys):
+        if health.wait_until(answering, _ANSWER_SECONDS, sys=sys):
+            return None
         # Alive to its socket but silent: the connection behind it is gone, as after sleep.
         close_link(host, sys=sys)
-        open_link(host, sys=sys)
-    try:
-        forward(host, local_port, remote_port, sys=sys)
-    except BaseException:
-        # Ctrl+C included: a link without its forward is of no use to anyone.
-        close_link(host, sys=sys)
-        raise
-    return health.wait_until(answering, _ANSWER_SECONDS, sys=sys)
+    open_link(host, sys=sys)
+    # Opened by this call from here on, so a failure closes it.
+    with closing_on_failure(host, sys=sys):
+        box = box_status(host, sys=sys)
+        ui.say(f"Checking {host} over SSH… {_summary(box)}")
+        _refuse_unusable(host, box)
+        if not box.engine_up:
+            _start_engine(host, sys=sys, ui=ui)
+        forward(host, local_port, box.engine_port, sys=sys)
+        if not health.wait_until(answering, _ENGINE_SECONDS, sys=sys):
+            raise FriendlyError(
+                f"{host}'s engine did not answer within {_ENGINE_SECONDS}s.",
+                f"Run `ssh {host} lepika doctor`.",
+            )
+    return box
 
 
 def refuse_windows(
@@ -256,24 +341,13 @@ def refuse_windows(
         raise FriendlyError("The SSH link isn't available on Windows yet.", fix)
 
 
-def engine_silent(host: str, again: str) -> FriendlyError:
-    """What to say when the link is up and nothing answers behind it; `again` is the
-    command to repeat."""
-    return FriendlyError(
-        f"{host}'s engine isn't answering.",
-        f"Start LePika there (`ssh {host} lepika up`), then run `{again}` again.",
-    )
-
-
-def ensure(cfg: Config, *, sys: System) -> None:
-    """Have the engine `cfg` reaches over SSH answering, its link reopened if need be."""
-    # The config names the box already, so out of reach the fix must offer a way back.
+def ensure(cfg: Config, *, sys: System, ui: UI) -> link.BoxStatus | None:
+    """`ensure_link` for the machine `cfg` already names."""
+    # Out of reach, the fix must offer a way back to an engine here.
     refuse_windows("Run `lepika connect --local` to go back to a local engine.", sys=sys)
     try:
-        answers = ensure_link(cfg.engine_host, cfg.link_port, sys=sys)
+        return ensure_link(cfg.engine_host, cfg.link_port, sys=sys, ui=ui)
     except LinkUnreachable as exc:
         raise FriendlyError(
             exc.problem, "Turn it on and run `lepika up` again, or `lepika connect --local`."
         ) from exc
-    if not answers:
-        raise engine_silent(cfg.engine_host, "lepika up")

@@ -33,7 +33,7 @@ yourself and chose to leave as it is still makes its own calls; see
 | `lepika update` | The same hosts as setup, for anything newer; raw.githubusercontent.com | Upgrades; the curated model list |
 | `lepika expose` | Your DNS resolver, only if the system can't resolve this machine's own name locally | This machine's own addresses, to print the URLs to share |
 | `lepika connect <url>` | The engine at that URL | Your chats, from then on; in plain text if the URL is `http://`, as `lepika expose`'s is |
-| `lepika connect <ssh-host>`, and any later command that finds the link closed (`lepika up`) | That machine, through your SSH client, and whatever your SSH config puts on the way (a jump host) | Your chats, inside the SSH connection ([below](#over-ssh)) |
+| `lepika connect <ssh-host>`, and any later command that finds the link closed (`lepika up`) | That machine, through your SSH client, and whatever your SSH config puts on the way (a jump host) | A question about its LePika, a request to start its engine if that is down, and your chats, all inside the SSH connection ([below](#over-ssh)) |
 
 A network check names more hosts than the table, because most downloads are served
 from the host's CDN: Hugging Face's files from cas-bridge.xethub.hf.co (and
@@ -357,20 +357,24 @@ key cross the network unencrypted.
 
 `lepika connect <ssh-host>` reaches the other machine's engine through your own SSH
 client and login. There is no LePika key on this path, and your chats are encrypted by
-SSH. The engine there is under that machine's own settings, as above.
+SSH. The engine there is under that machine's own settings, as above; when it is down,
+that machine's own LePika starts it, under its own config and privacy settings.
 
-LePika starts `ssh` for four things:
+LePika starts `ssh` for six things:
 
 | When | What `ssh` is asked to do |
 | --- | --- |
 | `lepika connect <ssh-host>`, or a later command that needs the engine and finds the link closed (`lepika up`, `lepika`, `lepika model add`) | Open one background connection to the machine. This is the only call that reads your `~/.ssh/config` and the only one that logs in |
-| Right after | Add one forward to it: `127.0.0.1:11436` on this computer (`link_port`) to `127.0.0.1:11434` on the other |
+| Right after | Run `lepika status --json` there: its LePika version, mode, engine, default model and kind of GPU |
+| Then, only if the engine there is down | Run `lepika up --engine` there, on your terminal |
+| Then | Add one forward: `127.0.0.1:11436` on this computer (`link_port`) to the engine's port on the other's `127.0.0.1` (normally 11434) |
 | Before the connection is used or closed, and on `lepika doctor` | Ask whether the connection is still open |
 | `lepika down`, `lepika connect` to anything else, or a link that stopped answering | Close it |
 
-- **It runs no command on the other machine**, opens no port there, and turns off
-  whatever your SSH config would add for that host: its port forwards, agent and X11
-  forwarding, a remote or local command.
+- **Those two commands are the only ones it runs on the other machine**, always word for
+  word the same. It installs, updates and stops nothing there, exposes nothing to the
+  network, and turns off whatever your SSH config would add for that host: its port
+  forwards, agent and X11 forwarding, a remote or local command.
 - **It never prompts and never loosens SSH's checks.** An unknown or changed host key ends
   in an error unless your own SSH config accepts it, and so does a key whose passphrase no
   agent holds, so log in with `ssh` yourself once first.
@@ -378,9 +382,10 @@ LePika starts `ssh` for four things:
   the first row of [the table above](#one-table-for-every-process) from its environment;
   the rest of your shell's environment is passed on.
 - **What is logged stays on this computer.** LePika's log, `~/.lepika/logs/lepika.log`,
-  records the machine's name when a link opens, closes or fails, the command that adds the
-  forward, and the output of a check, forward or close that fails. What the background
-  connection prints goes to `~/.lepika/logs/link.log`.
+  records the machine's name when a link opens, closes or fails, the commands that add the
+  forward and start the engine, and the output of a check, status question, forward or
+  close that fails. What the background connection prints goes to
+  `~/.lepika/logs/link.log`. The other machine's LePika keeps its own log there.
 - **This end has no key.** While the link is open, any program on this computer can use
   the engine at `127.0.0.1:11436`, as it could a local Ollama.
 - The connection stays open until `lepika down`, and sends a small keep-alive when idle.

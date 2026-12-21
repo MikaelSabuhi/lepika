@@ -68,11 +68,11 @@ The chat UI runs where you are; the models run where the GPU is.
 ### Over SSH
 
 If `ssh gpu-box` logs you in without a password prompt (a key or an agent), one command
-on your Mac or Linux laptop is all it takes there:
+on your Mac or Linux laptop is all it takes, once `lepika` has been set up on the box:
 
 ```sh
 lepika connect gpu-box       # an SSH alias, a host name or user@host; opens the chat
-lepika up                    # later: reopens the link when it is closed
+lepika up                    # later: reopens the link, and starts the box's engine if it is down
 lepika down                  # stops the UI here and closes the link
 lepika connect --local       # back to this machine
 ```
@@ -82,10 +82,17 @@ Docker, and LePika changes nothing about how its engine listens. Your chats trav
 inside the SSH connection, which ends on your laptop at `127.0.0.1:11436`. If another
 program has that port, set `link_port` in `~/.lepika/config.toml` and connect again.
 
-The box's Ollama has to be running already, on its usual port 11434: LePika runs no
-command there, so start it with `lepika up` on the box (`ssh gpu-box lepika up`). A box
-serving a full-weight repo on vLLM can't be used this way yet. The link does not repair
-itself: after your laptop sleeps or the box restarts, run `lepika up`.
+When it opens the link, LePika runs two fixed commands of the box's own LePika:
+`lepika status --json`, to learn what the box has, and, if its engine is down,
+`lepika up --engine`, which starts it (on a Server-mode box, the whole stack, shared on
+the network again if `lepika expose` was on there). It never installs or updates anything
+there. A box without LePika, or not set up yet, is refused
+with the command to run, and so is one that uses another machine's engine or serves a
+full-weight repo on vLLM.
+
+The box's default model becomes yours. If it has none, add one there:
+`ssh -t gpu-box lepika model add`. The link does not repair itself: after your laptop
+sleeps or the box restarts, run `lepika up`.
 
 On a box with no screen, `lepika up --engine` starts just the engine: no browser, no
 questions, and in Express mode no chat UI. In Server mode the engine is part of the stack,

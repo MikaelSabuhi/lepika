@@ -16,7 +16,7 @@ from typing import Any, Literal, TypeVar
 from lepika.errors import FriendlyError
 from lepika.paths import lepika_home
 
-# The box's engine port, until the box can report its own.
+# Ollama's own port: what an engine URL that names none means.
 ENGINE_PORT = 11434
 # What a reuse call names as its destination. With the shared connection gone, `ssh` would
 # quietly dial the destination itself; `.invalid` never resolves, so it fails instead.
@@ -88,7 +88,7 @@ def engine_refused(host: str) -> FriendlyError:
     """What the engine on `host` is when it wants a key: the link has none to give."""
     return FriendlyError(
         f"The engine on {host} asks for an API key, which the SSH link doesn't carry.",
-        f"Check what answers on port {ENGINE_PORT} there, then run `lepika up` — or "
+        f"Check which engine `ssh {host} lepika status` shows, then run `lepika up` — or "
         "`lepika connect --local` to go back to a local engine.",
     )
 

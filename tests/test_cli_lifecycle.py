@@ -8,7 +8,7 @@ from pathlib import Path
 
 import fakes
 import pytest
-from fakes import FakeResponse, FakeSystem, FakeUI, SshSystem, routes
+from fakes import BOX, FakeResponse, FakeSystem, FakeUI, SshSystem, routes
 from typer.testing import CliRunner, Result
 
 from lepika import cli, config, detect, health, link, ollama, openwebui, paths
@@ -434,14 +434,46 @@ def test_a_healthy_hosted_up_runs_no_ssh(hosted_ui: None) -> None:
     assert sys.ssh() == []
 
 
-def test_up_with_a_silent_box_says_to_start_it_there(hosted_ui: None) -> None:
+def test_up_after_a_box_reboot_starts_the_engine_again(hosted_ui: None) -> None:
+    sys = SshSystem()
+    sys.link_up("gpu-box")
+    sys.reboot("gpu-box")
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert sys.opened() == ["gpu-box"]
+    assert [cmd[-1] for cmd in sys.called] == [link.remote_cmd("up")]
+    assert sys.open == {"gpu-box": True}
+
+
+def test_up_after_a_reopen_saves_the_boxes_model(hosted_ui: None) -> None:
+    config.save(dataclasses.replace(HOSTED, context_length=8192))
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, model="qwen3:14b")})
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert result.exit_code == 0, result.output
+    assert config.load() == dataclasses.replace(HOSTED, model="qwen3:14b", context_length=8192)
+    assert "No model" not in result.output
+
+
+def test_a_hosted_up_with_no_model_points_at_the_box(hosted_ui: None) -> None:
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=SshSystem(), machine=INFO))
+    assert "No model on gpu-box yet — run `ssh -t gpu-box lepika model add`." in result.output
+
+
+def test_an_up_that_cannot_use_the_box_closes_the_link(hosted_ui: None) -> None:
+    sys = SshSystem(boxes={"gpu-box": dataclasses.replace(BOX, engine_kind="remote")})
+    result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
+    assert isinstance(result.exception, FriendlyError)
+    assert result.exception.problem == "gpu-box uses another machine's engine."
+    assert sys.open == {}
+    assert config.load() == HOSTED
+
+
+def test_up_with_a_silent_box_says_where_to_look(hosted_ui: None) -> None:
     sys = SshSystem(silent={"gpu-box"})
     result = runner.invoke(cli.app, ["up"], obj=fakes.deps(sys=sys, machine=INFO))
     assert isinstance(result.exception, FriendlyError)
-    assert result.exception.problem == "gpu-box's engine isn't answering."
-    assert result.exception.fix == (
-        "Start LePika there (`ssh gpu-box lepika up`), then run `lepika up` again."
-    )
+    assert result.exception.problem == "gpu-box's engine did not answer within 30s."
+    assert result.exception.fix == "Run `ssh gpu-box lepika doctor`."
 
 
 def test_down_closes_the_link_and_leaves_the_box_alone(hosted_ui: None) -> None:

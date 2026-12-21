@@ -4,6 +4,7 @@ the `Deps` a command is handed when built from them."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import subprocess
 import urllib.request
@@ -382,11 +383,29 @@ class FakeSystem:
         return found
 
 
+# A machine set up with LePika, its engine running and no model picked yet.
+BOX = link.BoxStatus(
+    lepika="0.4.0",
+    mode="express",
+    configured=True,
+    engine_kind="managed",
+    engine_api="ollama",
+    engine_port=11434,
+    engine_installed=True,
+    engine_up=True,
+    model="",
+    gpu="nvidia",
+)
+
+
 class SshSystem(FakeSystem):
     """A `FakeSystem` whose `ssh` works: it keeps each shared connection it was asked to
-    open, with its forward, until it is closed.
+    open, with its forward, until it is closed, and runs the other machine's `lepika`.
 
-    The engine behind a forwarded link answers on `port`, unless its host is in `silent`.
+    `boxes` is what each host's `lepika status --json` says (`BOX` for one not listed);
+    its `lepika up --engine` brings the engine up, unless the host is in `failing`. The
+    engine answers on `port` while it is up and the link forwards to the port it is on,
+    unless its host is in `silent`.
     A link to a host in `stuck` never closes; one to a host in `unreachable` never opens,
     because its `ssh` exits at once. `webui` is whether OpenWebUI answers.
     """
@@ -397,6 +416,8 @@ class SshSystem(FakeSystem):
         silent: Collection[str] = (),
         stuck: Collection[str] = (),
         unreachable: Collection[str] = (),
+        failing: Collection[str] = (),
+        boxes: Mapping[str, link.BoxStatus] | None = None,
         webui: bool = False,
         port: int = 11436,
         **kwargs: Any,
@@ -406,15 +427,29 @@ class SshSystem(FakeSystem):
         self.silent = silent
         self.stuck = stuck
         self.unreachable = unreachable
+        self.failing = failing
+        self.boxes = dict(boxes or {})
         self.webui = webui
         self.port = port
-        self.open: dict[str, bool] = {}  # host → does it forward the engine's port
+        self.open: dict[str, bool] = {}  # host → does it forward to its engine
         self.urls = self._answer
 
     def link_up(self, host: str) -> None:
         """A link to `host` an earlier command left open and forwarding."""
         link.socket_path(host).touch()
         self.open[host] = True
+
+    def box(self, host: str) -> link.BoxStatus:
+        return self.boxes.get(host, BOX)
+
+    def reboot(self, host: str) -> None:
+        """`host` restarted: its link is dead, the socket file still here, its engine down."""
+        self.open.pop(host, None)
+        self.boxes[host] = dataclasses.replace(self.box(host), engine_up=False)
+
+    def on_box(self) -> list[list[str]]:
+        """Every `ssh` that ran a command on the other machine."""
+        return [cmd for cmd in self.ssh() if "-M" not in cmd and "-O" not in cmd]
 
     def ssh(self) -> list[list[str]]:
         """Every `ssh` started, whichever way."""
@@ -439,21 +474,39 @@ class SshSystem(FakeSystem):
     def _code(self, cmd: Sequence[str]) -> int:
         if cmd[0] != "ssh":
             return super()._code(cmd)
-        socket = cmd[cmd.index("-S") + 1]
-        host = next((h for h in self.open if str(link.socket_path(h)) == socket), None)
+        host = self._linked(cmd)
         if host is None:
             return 255
-        if "forward" in cmd:
-            self.open[host] = True
+        if cmd[-1] == link.remote_cmd("up"):
+            if host in self.failing:
+                return 1
+            self.boxes[host] = dataclasses.replace(self.box(host), engine_up=True)
+        elif "forward" in cmd:
+            target = f":127.0.0.1:{self.box(host).engine_port}"
+            self.open[host] = cmd[cmd.index("-L") + 1].endswith(target)
         elif "exit" in cmd and host not in self.stuck:
             del self.open[host]
             link.socket_path(host).unlink()
         return 0
 
+    def _linked(self, cmd: Sequence[str]) -> str | None:
+        """The host behind the shared connection `cmd` names, while that is open."""
+        socket = cmd[cmd.index("-S") + 1]
+        return next((h for h in self.open if str(link.socket_path(h)) == socket), None)
+
+    def _output(self, cmd: Sequence[str]) -> str:
+        if cmd[0] == "ssh" and cmd[-1] == link.remote_cmd("status"):
+            host = self._linked(cmd)
+            return "" if host is None else link.describe(self.box(host)) + "\n"
+        return super()._output(cmd)
+
     def _answer(self, request: urllib.request.Request) -> Response:
         url = request.full_url
         if url == f"http://127.0.0.1:{self.port}/api/version":
-            up = any(there and host not in self.silent for host, there in self.open.items())
+            up = any(
+                there and host not in self.silent and self.box(host).engine_up
+                for host, there in self.open.items()
+            )
         elif url == "http://127.0.0.1:3000/health":
             up = self.webui
         else:

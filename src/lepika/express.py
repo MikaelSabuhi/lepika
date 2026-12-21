@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from lepika import health, hosted, log, offline_models, ollama, ollama_cloud, openwebui
+from lepika import config, health, hosted, log, offline_models, ollama, ollama_cloud, openwebui
 from lepika.config import Config
 from lepika.detect import Machine
 from lepika.errors import FriendlyError
@@ -149,12 +149,15 @@ class ExpressBackend:
         return True
 
     def ensure_engine(self, info: Machine, cfg: Config, *, engine_only: bool = False) -> None:
-        """Have the engine answering: ours started, a hosted one's link opened, a remote
-        one checked. Never more than the engine here, so `engine_only` changes nothing."""
+        """Have the engine answering: ours started, a hosted one reached over SSH and
+        started there, a remote one checked. Never more than the engine, so `engine_only`
+        changes nothing."""
         if cfg.engine_managed:
             self._ensure_ollama(info, cfg)
         elif cfg.engine_host:
-            hosted.ensure(cfg, sys=self.sys)
+            box = hosted.ensure(cfg, sys=self.sys, ui=self.ui)
+            if box is not None:
+                config.record_hosted_model(cfg.engine_host, box.model)
         else:
             # A remote engine is someone else's to run: check it, never install for it.
             health.check_remote_engine(cfg, sys=self.sys)

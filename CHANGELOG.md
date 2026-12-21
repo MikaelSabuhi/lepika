@@ -12,9 +12,10 @@ LePika follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `lepika status --json` prints the mode, engine, model and GPU as one line of JSON.
 - `lepika connect <ssh-host>` uses the engine on a machine you can SSH to, through your
   own SSH login: the chat UI stays here, the models run there, and nothing new listens on
-  the network. The other machine needs LePika (or Ollama) already running, and no Docker
-  or key. `lepika up` reopens the link, `lepika down` and `lepika connect --local` close
-  it, and `lepika status` and `lepika doctor` show it. From macOS and Linux.
+  the network. The other machine needs LePika set up, and no Docker or key: its engine is
+  started when it is down, and its default model becomes yours. `lepika up` does the same
+  again when the link is closed, `lepika down` and `lepika connect --local` close it, and
+  `lepika status` and `lepika doctor` show it. From macOS and Linux.
 - `lepika up --engine` starts only the engine (in Server mode, the stack's containers),
   with no browser or questions. It never downloads anything: when something is missing it
   says what to run instead.

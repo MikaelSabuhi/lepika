@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import signal
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import FakeResponse, FakeSystem, routes
+from fakes import BOX, FakeResponse, FakeSystem, FakeUI, SshSystem, routes
 
 from lepika import hosted, link, log, paths
 from lepika.config import Config, config_path, with_hosted_engine
@@ -35,16 +36,32 @@ def forward_cmd() -> list[str]:
     return link.forward_argv(HOST, PORT, link.ENGINE_PORT)
 
 
+def status_cmd() -> list[str]:
+    return link.remote_argv(HOST, link.remote_cmd("status"), tty=False)
+
+
 def machine(
-    *, check: int | list[int] = 0, forward: int = 0, engine: tuple[bool, ...] = (True,), **kw: Any
+    *,
+    check: int | list[int] = 0,
+    forward: int = 0,
+    engine: tuple[bool, ...] = (True,),
+    status: int = 0,
+    said: str = link.describe(BOX),
+    **kw: Any,
 ) -> FakeSystem:
-    """A machine with `ssh`: `check` and `forward` are what those control commands exit
-    with, `engine` whether the tunnel's port answers, probe by probe. Last answers repeat."""
-    said = [FakeResponse() if up else OSError("connection refused") for up in engine]
+    """A machine with `ssh`: `check`, `forward` and `status` are what those commands exit
+    with, `said` what the box's `lepika status --json` prints, `engine` whether the
+    tunnel's port answers, probe by probe. Last answers repeat."""
+    answers = [FakeResponse() if up else OSError("connection refused") for up in engine]
     return FakeSystem(
         which={"ssh": "/usr/bin/ssh"},
-        codes={" ".join(check_cmd()): check, " ".join(forward_cmd()): forward},
-        urls=routes({_VERSION: said}),
+        codes={
+            " ".join(check_cmd()): check,
+            " ".join(forward_cmd()): forward,
+            " ".join(status_cmd()): status,
+        },
+        stdout={" ".join(status_cmd()): said},
+        urls=routes({_VERSION: answers}),
         **kw,
     )
 
@@ -67,7 +84,7 @@ def events() -> list[dict[str, Any]]:
 def test_a_healthy_link_runs_no_ssh() -> None:
     leave_socket()
     sys = machine()
-    assert hosted.ensure_link(HOST, PORT, sys=sys)
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI()) is None
     assert sys.ran == []
     assert sys.spawned == []
 
@@ -75,7 +92,7 @@ def test_a_healthy_link_runs_no_ssh() -> None:
 def test_a_port_that_answers_without_our_socket_is_someone_elses() -> None:
     sys = machine()
     with pytest.raises(FriendlyError) as err:
-        hosted.ensure_link(HOST, PORT, sys=sys)
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert err.value.problem == "Port 11436 is in use here."
     assert (
         err.value.fix == f"Set link_port in {config_path()} and run `lepika connect gpu-box` again."
@@ -86,17 +103,18 @@ def test_a_port_that_answers_without_our_socket_is_someone_elses() -> None:
 
 def test_a_dead_link_is_opened_and_forwarded() -> None:
     sys = machine(check=[_FAILED, _FAILED, 0], engine=(False, True))
-    assert hosted.ensure_link(HOST, PORT, sys=sys)
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI()) == BOX
     assert [(cmd, path) for cmd, _, path in sys.spawned] == [(link.open_argv(HOST), link_log())]
-    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [forward_cmd()]
+    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [status_cmd(), forward_cmd()]
     opened = [e for e in events() if e["event"] == "link.open"]
     assert [e["host"] for e in opened] == [HOST]
 
 
-def test_the_forward_names_the_port_the_box_reported() -> None:
-    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False, True))
-    assert hosted.ensure_link(HOST, PORT, remote_port=8000, sys=sys)
-    assert sys.ran[-1] == link.forward_argv(HOST, PORT, 8000)
+def test_the_forward_targets_the_port_the_box_reports() -> None:
+    moved = link.describe(dataclasses.replace(BOX, engine_port=11500))
+    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False, True), said=moved)
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert sys.ran[-1] == link.forward_argv(HOST, 11436, 11500)
 
 
 def test_a_stale_socket_file_is_removed_before_opening() -> None:
@@ -107,7 +125,7 @@ def test_a_stale_socket_file_is_removed_before_opening() -> None:
         engine=(False, True),
         while_spawning=lambda _cmd, _log: there_at_spawn.append(socket.exists()),
     )
-    assert hosted.ensure_link(HOST, PORT, sys=sys)
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert there_at_spawn == [False]
 
 
@@ -122,23 +140,31 @@ def test_a_live_socket_with_a_dead_connection_is_reopened_once() -> None:
     sys = machine(
         check=[0, 0, _FAILED, _FAILED, 0], engine=(False,) * 6 + (True,), while_running=closes
     )
-    assert hosted.ensure_link(HOST, PORT, sys=sys)
-    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [exit_cmd(), forward_cmd()]
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [
+        exit_cmd(),
+        status_cmd(),
+        forward_cmd(),
+    ]
     assert [cmd for cmd, _, _ in sys.spawned] == [link.open_argv(HOST)]
 
 
 def test_a_live_link_whose_engine_wakes_up_is_kept() -> None:
     leave_socket()
     sys = machine(engine=(False, False, True))
-    assert hosted.ensure_link(HOST, PORT, sys=sys)
-    assert exit_cmd() not in sys.ran
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI()) is None
+    assert set(map(tuple, sys.ran)) == {tuple(check_cmd())}
     assert sys.spawned == []
 
 
-def test_a_silent_engine_is_false_not_an_error() -> None:
-    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False,))
-    assert not hosted.ensure_link(HOST, PORT, sys=sys)
-    assert sys.slept == [1] * 5
+def test_a_silent_engine_is_waited_for_then_named_and_its_link_closed() -> None:
+    sys = SshSystem(silent={HOST})
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert err.value.problem == "gpu-box's engine did not answer within 30s."
+    assert err.value.fix == "Run `ssh gpu-box lepika doctor`."
+    assert sys.slept == [1] * 30
+    assert sys.open == {}
 
 
 def test_a_refused_forward_says_the_port_is_in_use() -> None:
@@ -176,8 +202,12 @@ def test_a_link_whose_forward_fails_is_closed() -> None:
         while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
     )
     with pytest.raises(FriendlyError, match=r"Port 11436 is in use here\."):
-        hosted.ensure_link(HOST, PORT, sys=sys)
-    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [forward_cmd(), exit_cmd()]
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert [cmd for cmd in sys.ran if cmd != check_cmd()] == [
+        status_cmd(),
+        forward_cmd(),
+        exit_cmd(),
+    ]
     assert not link.socket_path(HOST).exists()
 
 
@@ -189,7 +219,7 @@ def test_a_link_interrupted_during_its_forward_is_closed() -> None:
         while_spawning=lambda _cmd, _log: link.socket_path(HOST).touch(),
     )
     with pytest.raises(KeyboardInterrupt):
-        hosted.ensure_link(HOST, PORT, sys=sys)
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
     assert sys.ran[-3:] == [check_cmd(), exit_cmd(), check_cmd()]
     assert not link.socket_path(HOST).exists()
 
@@ -424,28 +454,255 @@ def test_the_ssh_child_gets_no_token() -> None:
 def test_ensure_is_quiet_when_the_engine_answers() -> None:
     leave_socket()
     sys = machine()
-    hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+    hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys, ui=FakeUI())
     assert sys.ran == []
 
 
 def test_ensure_uses_the_configured_port() -> None:
     leave_socket()
     sys = FakeSystem(urls=routes({"http://127.0.0.1:12000/api/version": FakeResponse()}))
-    hosted.ensure(with_hosted_engine(Config(link_port=12000), HOST), sys=sys)
+    hosted.ensure(with_hosted_engine(Config(link_port=12000), HOST), sys=sys, ui=FakeUI())
     assert len(sys.requested) == 1
-
-
-def test_ensure_names_a_silent_engine() -> None:
-    sys = machine(check=[_FAILED, _FAILED, 0], engine=(False,))
-    with pytest.raises(FriendlyError) as err:
-        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
-    assert err.value.problem == "gpu-box's engine isn't answering."
-    assert "`lepika up` again" in err.value.fix
 
 
 def test_ensure_refuses_windows_before_any_ssh() -> None:
     """A config file copied from another machine: this module's process checks are POSIX's."""
     sys = machine(platform="win32")
     with pytest.raises(FriendlyError, match="isn't available on Windows yet"):
-        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys)
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys, ui=FakeUI())
     assert (sys.ran, sys.spawned, sys.signals) == ([], [], [])
+
+
+UP = link.remote_cmd("up")
+DOWN = dataclasses.replace(BOX, engine_up=False)
+
+
+def test_a_stopped_engine_is_started_on_the_users_terminal(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sys = SshSystem(boxes={HOST: DOWN})
+    assert hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI()) is not None
+    assert sys.called == [link.remote_argv(HOST, UP, tty=True)]
+    assert sys.open == {HOST: True}
+    assert capsys.readouterr().out.splitlines() == [
+        "Checking gpu-box over SSH… LePika 0.4.0 · Express · NVIDIA",
+        "Starting the engine on gpu-box…",
+    ]
+
+
+def test_no_terminal_means_no_pty() -> None:
+    sys = SshSystem(boxes={HOST: DOWN})
+    hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI(no_terminal=True))
+    assert sys.called == [link.remote_argv(HOST, UP, tty=False)]
+    assert not any("-t" in cmd for cmd in sys.ssh())
+
+
+def test_a_running_engine_is_not_started() -> None:
+    sys = SshSystem()
+    hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert sys.on_box() == [status_cmd()]
+
+
+def test_asking_the_box_is_a_bounded_read_that_logs_nothing() -> None:
+    sys = machine()
+    assert hosted.box_status(HOST, sys=sys) == BOX
+    [kwargs] = sys.ran_kwargs
+    assert (kwargs["check"], kwargs["log"], kwargs["timeout"]) == (False, False, 20)
+    assert events() == []
+
+
+_TOO_OLD = (
+    "LePika on gpu-box is too old or too new for this one.",
+    "Upgrade it there (`ssh gpu-box uv tool upgrade lepika`) or here (`uv tool upgrade lepika`).",
+)
+_NO_STATUS = (
+    "LePika on gpu-box could not report its status.",
+    "Run `ssh gpu-box lepika doctor` to see why.",
+)
+
+
+@pytest.mark.parametrize(
+    ("code", "said", "expected"),
+    [
+        pytest.param(
+            127,
+            "",
+            ("LePika isn't installed on gpu-box.", "Install it there: `uv tool install lepika`."),
+            id="not-installed",
+        ),
+        pytest.param(2, "", _TOO_OLD, id="no-such-flag"),
+        pytest.param(0, "Welcome to gpu-box", _TOO_OLD, id="unreadable"),
+        pytest.param(0, "", _TOO_OLD, id="nothing"),
+        pytest.param(0, '{"schema":2}', _TOO_OLD, id="another-schema"),
+        pytest.param(1, "", _NO_STATUS, id="its-config-is-broken"),
+        pytest.param(-9, "", _NO_STATUS, id="killed"),
+    ],
+)
+def test_a_box_that_cannot_say_what_it_has(code: int, said: str, expected: tuple[str, str]) -> None:
+    with pytest.raises(FriendlyError) as err:
+        hosted.box_status(HOST, sys=machine(status=code, said=said))
+    assert (err.value.problem, err.value.fix) == expected
+
+
+@pytest.mark.parametrize(
+    ("raised", "expected"),
+    [
+        pytest.param(_TIMED_OUT, _NO_STATUS, id="timeout"),
+        pytest.param(UnicodeDecodeError("utf-8", b"\xe9", 0, 1, "bad"), _TOO_OLD, id="not-utf-8"),
+    ],
+)
+def test_a_box_whose_answer_never_arrives_whole(
+    raised: BaseException, expected: tuple[str, str]
+) -> None:
+    with pytest.raises(FriendlyError) as err:
+        hosted.box_status(HOST, sys=machine(raises={" ".join(status_cmd()): raised}))
+    assert (err.value.problem, err.value.fix) == expected
+
+
+def test_a_link_that_dies_before_the_box_answers_is_out_of_reach() -> None:
+    """Not quoting `ssh`, which then only says it cannot find `lepika-link.invalid`."""
+    sys = machine(
+        status=_FAILED,
+        stderr={" ".join(status_cmd()): "ssh: Could not resolve hostname lepika-link.invalid"},
+    )
+    with pytest.raises(hosted.LinkUnreachable) as err:
+        hosted.box_status(HOST, sys=sys)
+    assert err.value.problem == "Could not reach gpu-box over SSH: the connection closed"
+
+
+_NOT_SET_UP = (
+    "LePika isn't set up on gpu-box yet.",
+    "Run `lepika` there once (`ssh -t gpu-box lepika`).",
+)
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        pytest.param({"configured": False}, _NOT_SET_UP, id="not-configured"),
+        pytest.param({"engine_installed": False}, _NOT_SET_UP, id="no-engine"),
+        pytest.param(
+            {"engine_kind": "remote"},
+            ("gpu-box uses another machine's engine.", "Connect to that machine instead."),
+            id="remote",
+        ),
+        pytest.param(
+            {"engine_kind": "hosted"},
+            ("gpu-box uses another machine's engine.", "Connect to that machine instead."),
+            id="hosted",
+        ),
+        pytest.param(
+            {"mode": "server", "engine_api": "openai", "model": "org/repo"},
+            (
+                "gpu-box serves org/repo on vLLM, which the link can't carry yet.",
+                "Pick a GGUF model there: `ssh -t gpu-box lepika model add`.",
+            ),
+            id="vllm",
+        ),
+    ],
+)
+def test_a_box_that_cannot_serve_is_refused_and_its_link_closed(
+    change: dict[str, Any], expected: tuple[str, str]
+) -> None:
+    # Down as well: a refusal must come before anything is started there.
+    sys = SshSystem(boxes={HOST: dataclasses.replace(DOWN, **change)})
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert (err.value.problem, err.value.fix) == expected
+    assert sys.on_box() == [status_cmd()]
+    assert sys.open == {}
+
+
+def test_the_refusals_have_an_order() -> None:
+    worst = dataclasses.replace(
+        DOWN, configured=False, engine_kind="remote", engine_api="openai", model="org/repo"
+    )
+    problems = []
+    for box in (
+        worst,
+        dataclasses.replace(worst, configured=True),
+        dataclasses.replace(worst, configured=True, engine_kind="managed"),
+    ):
+        with pytest.raises(FriendlyError) as err:
+            hosted.ensure_link(HOST, PORT, sys=SshSystem(boxes={HOST: box}), ui=FakeUI())
+        problems.append(err.value.problem)
+    assert ["set up" in problems[0], "another machine" in problems[1], "vLLM" in problems[2]] == [
+        True
+    ] * 3
+
+
+def test_an_engine_the_box_cannot_start_closes_the_link() -> None:
+    sys = SshSystem(boxes={HOST: DOWN}, failing={HOST})
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert err.value.problem == "gpu-box could not start its engine."
+    assert err.value.fix == "See its message above, or run `ssh gpu-box lepika doctor`."
+    assert sys.open == {}
+
+
+@pytest.mark.parametrize("action", ["status", "up"])
+def test_ctrl_c_while_the_box_works_closes_the_link(action: link.Action) -> None:
+    argv = link.remote_argv(HOST, link.remote_cmd(action), tty=action == "up")
+    sys = SshSystem(boxes={HOST: DOWN}, raises={" ".join(argv): KeyboardInterrupt()})
+    with pytest.raises(KeyboardInterrupt):
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert sys.on_box()[-1] == argv
+    assert sys.open == {}
+
+
+def test_a_link_that_will_not_close_does_not_hide_the_refusal() -> None:
+    sys = SshSystem(boxes={HOST: dataclasses.replace(BOX, configured=False)}, stuck={HOST})
+    with pytest.raises(FriendlyError, match="isn't set up"):
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert [e["event"] for e in events()][-1] == "link.close_failed"
+
+
+def test_ctrl_c_while_an_open_link_is_given_time_leaves_it_open() -> None:
+    sys = SshSystem(silent={HOST})
+    sys.link_up(HOST)
+
+    def interrupted(_seconds: float) -> None:
+        raise KeyboardInterrupt
+
+    sys.sleep = interrupted  # type: ignore[method-assign]
+    with pytest.raises(KeyboardInterrupt):
+        hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert sys.open == {HOST: True}
+
+
+@pytest.mark.parametrize(
+    ("change", "line"),
+    [
+        pytest.param({"gpu": ""}, "LePika 0.4.0 · Express", id="unknown-gpu"),
+        pytest.param({"gpu": "none"}, "LePika 0.4.0 · Express", id="no-gpu"),
+        pytest.param({"gpu": "apple"}, "LePika 0.4.0 · Express · Apple", id="apple"),
+        pytest.param({"mode": "server"}, "LePika 0.4.0 · Server · NVIDIA", id="server"),
+        pytest.param(
+            {"lepika": "[bold]1[/bold]", "mode": "[red]x", "gpu": "[/]"},
+            "LePika [bold]1[/bold] · [red]x · [/]",
+            id="markup",
+        ),
+    ],
+)
+def test_what_the_box_says_is_shown_as_plain_text(
+    capsys: pytest.CaptureFixture[str], change: dict[str, Any], line: str
+) -> None:
+    sys = SshSystem(boxes={HOST: dataclasses.replace(BOX, **change)})
+    hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert capsys.readouterr().out == f"Checking gpu-box over SSH… {line}\n"
+
+
+def test_nothing_the_box_says_reaches_a_command_but_its_port() -> None:
+    odd = "x;touch$IFS/tmp/x"
+    box = dataclasses.replace(DOWN, lepika=odd, mode=odd, model=odd, gpu=odd, engine_port=11500)
+    sys = SshSystem(boxes={HOST: box})
+    hosted.ensure_link(HOST, PORT, sys=sys, ui=FakeUI())
+    assert not any(odd in word for cmd in sys.ssh() for word in cmd)
+    assert [cmd[-1] for cmd in sys.on_box()] == [link.remote_cmd("status"), UP]
+
+
+def test_ensure_offers_the_way_back_when_the_link_dies_under_the_status() -> None:
+    sys = machine(check=[_FAILED, _FAILED, 0, 0, _FAILED], status=_FAILED, engine=(False,))
+    with pytest.raises(FriendlyError) as err:
+        hosted.ensure(with_hosted_engine(Config(), HOST), sys=sys, ui=FakeUI())
+    assert err.value.fix == ("Turn it on and run `lepika up` again, or `lepika connect --local`.")

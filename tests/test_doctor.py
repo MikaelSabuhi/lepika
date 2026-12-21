@@ -560,7 +560,7 @@ def test_no_hosted_hint_points_at_the_tunnel_url(
         SshSystem(which={}),
     ):
         with pytest.raises(FriendlyError) as err:
-            hosted.ensure(cfg, sys=broken)
+            hosted.ensure(cfg, sys=broken, ui=FakeUI())
         lines.append(f"{err.value.problem} {err.value.fix}")
         if broken.platform_tag == "win32":
             assert "`lepika connect --local`" in err.value.fix

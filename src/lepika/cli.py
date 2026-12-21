@@ -150,7 +150,7 @@ def _engine_program(deps: Deps, cfg: config.Config) -> str | None:
 
 def _up_engine(deps: Deps) -> None:
     """Have this machine's own engine answering, and nothing else: another machine's
-    LePika runs this over SSH, so it installs nothing, pulls no image and asks nothing."""
+    LePika runs this over SSH, so it installs nothing, downloads nothing and asks nothing."""
     if not config.config_path().exists():
         raise FriendlyError(
             "LePika isn't set up on this machine yet.",
@@ -166,11 +166,14 @@ def _up_engine(deps: Deps) -> None:
     if _engine_program(deps, cfg) is None or (
         cfg.mode == "server" and not server.images_present(cfg, sys=deps.sys)
     ):
+        raise server.engine_not_installed()
+    if serving.vllm_active(cfg) and cfg.vllm_cached_model != cfg.model:
+        # vLLM would start online and download the full weights.
         raise FriendlyError(
-            "The engine isn't installed on this machine yet.",
-            "Run `lepika` here once.",
+            "This machine's model isn't downloaded yet.",
+            "Run `lepika up` here once.",
         )
-    deps.backends(cfg).ensure_engine(deps.machine(), cfg)
+    deps.backends(cfg).ensure_engine(deps.machine(), cfg, engine_only=True)
     deps.ui.say("[green]✓ Engine is up.[/green]")
 
 
@@ -180,7 +183,8 @@ def up(
     engine_only: bool = typer.Option(
         False,
         "--engine",
-        help="Start only the engine, and never install it (Server mode: the whole stack).",
+        help="Start only the engine (Server mode: the stack's containers); never downloads "
+        "anything.",
     ),
 ) -> None:
     """Start the local AI stack and open the browser."""

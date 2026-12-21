@@ -339,8 +339,17 @@ def _missing_images(base: list[str], *, sys: System) -> list[str] | None:
     return missing
 
 
+def engine_not_installed() -> FriendlyError:
+    """What `lepika up --engine` says instead of installing or pulling anything."""
+    return FriendlyError(
+        "The engine isn't installed on this machine yet.",
+        "Run `lepika` here once.",
+    )
+
+
 def images_present(cfg: Config, *, sys: System) -> bool:
-    """Is every image the stack for `cfg` needs on this machine? Pulls and starts nothing.
+    """Is every image the stack for `cfg` needs on this machine? Asked by `lepika up
+    --engine`; pulls and starts nothing.
 
     False too when compose cannot say: a start fills in .env first, so it could read the
     project after all, and pull.
@@ -348,7 +357,7 @@ def images_present(cfg: Config, *, sys: System) -> bool:
     if not (stack_dir() / stack_env.ENV_FILE).exists():
         return False  # every start writes it: this stack never had one
     # Before the images: with Docker stopped, every one of them would look missing.
-    ensure_docker(sys=sys)
+    ensure_docker(retry="lepika up --engine", sys=sys)
     # The files the start will use, not those an older LePika left. The GPU overlay
     # names no image.
     base = compose_cmd(install_stack(), profiles(cfg), gpu_overlay=False)
@@ -496,6 +505,19 @@ class ServerBackend:
         changed, and is what makes `connect`/`expose` edits take effect. `after_engine`
         runs once the engine answers — for vLLM, as soon as `compose up` has succeeded.
         """
+        return self._start(info, cfg, after_engine)
+
+    def _start(
+        self,
+        info: Machine,
+        cfg: Config,
+        after_engine: Callable[[], None] | None = None,
+        *,
+        engine_only: bool = False,
+    ) -> str:
+        """`start`; `engine_only` is done once the engine answers: a missing image is
+        refused rather than pulled, and OpenWebUI is neither waited for nor given its
+        models."""
         ensure_docker(sys=self.sys)
         stack = install_stack()
         # Asked now, not taken from detection: the wizard may have just stopped the Ollama
@@ -569,6 +591,8 @@ class ServerBackend:
         # otherwise ask a registry about every image on every start. Newer images are
         # `lepika update`'s job, which the user runs on purpose.
         missing = _missing_images(base, sys=self.sys)
+        if missing and engine_only:
+            raise engine_not_installed()
         if missing:
             self.ui.say("Downloading container images…")
             # Streamed, not captured: gigabytes of images and a silent terminal for
@@ -636,6 +660,8 @@ class ServerBackend:
             # After the engine answers: the wizard pulls a model inside the hook.
             if after_engine is not None:
                 after_engine()
+        if engine_only:
+            return health.webui_url(cfg.webui_port)
         health.wait_for(
             lambda: health.webui_up(cfg.webui_port, sys=self.sys), 180, "OpenWebUI", sys=self.sys
         )
@@ -774,9 +800,11 @@ class ServerBackend:
         self.start(info, cfg)
         return True
 
-    def ensure_engine(self, info: Machine, cfg: Config) -> None:
+    def ensure_engine(self, info: Machine, cfg: Config, *, engine_only: bool = False) -> None:
         """Have the engine ready to pull a model into: the stack started for `cfg`."""
-        if cfg.engine_managed:
+        if cfg.engine_managed and engine_only:
+            self._start(info, cfg, engine_only=True)
+        elif cfg.engine_managed:
             # In Server mode the engine is a container: it has to be up before there is
             # anything to pull into.
             self.start(info, cfg)

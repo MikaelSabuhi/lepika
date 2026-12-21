@@ -40,8 +40,11 @@ class Backend(Protocol):
         """Make a running stack use the engine the config now names; did anything restart?"""
         ...
 
-    def ensure_engine(self, info: Machine, cfg: Config) -> None:
-        """Have the engine `cfg` names ready to pull a model into."""
+    def ensure_engine(self, info: Machine, cfg: Config, *, engine_only: bool = False) -> None:
+        """Have the engine `cfg` names ready to pull a model into.
+
+        `engine_only`: done once the engine answers, and nothing is downloaded on the way.
+        """
         ...
 
     def release(self, info: Machine, cfg: Config) -> str | None:

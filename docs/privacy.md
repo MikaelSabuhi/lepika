@@ -43,6 +43,9 @@ Homebrew's formula list from formulae.brew.sh and its bottles from ghcr.io and i
 download CDN, Ollama models from registry.ollama.ai and its download CDN, and Docker
 Hub's images from its download CDN.
 
+`lepika up --engine` downloads nothing: where a row above says `lepika up` would, it
+refuses, or, for the models behind document uploads and voice input, leaves them out.
+
 The curated model list ships with LePika; only `lepika update` refreshes it, from
 raw.githubusercontent.com. Before `lepika update` downloads Ollama again — the
 install script on Linux, LePika's own build on Windows — it asks which release is the

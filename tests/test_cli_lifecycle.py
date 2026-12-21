@@ -624,7 +624,11 @@ def test_up_engine_passes_on_the_refusal_of_an_address_it_cannot_start_on(no_ui:
         urls=routes({"http://gpu-box:11434/api/version": urllib.error.URLError("refused")}),
     )
     result = up_engine(sys)
-    assert isinstance(result.exception, FriendlyError)
+    problem, _ = refusal(result)
+    assert problem == (
+        "engine_url (http://gpu-box:11434) must be a loopback address with a port "
+        "for an engine LePika starts."
+    )
     assert "Engine is up" not in result.output
     assert sys.spawned == []
 
